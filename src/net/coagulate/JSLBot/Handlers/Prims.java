@@ -68,11 +68,19 @@ public class Prims extends Handler {
 		RezGroupRequest(Connection connection) { this.connection=connection; }
 	}
 	private volatile RezGroupRequest rezGroupRequest;
-	public record Options(boolean execute,boolean confirmTopology,boolean confirmDelete,boolean pauseScripts) {
+	public record Options(boolean execute,boolean confirmTopology,boolean confirmDelete,boolean pauseScripts,
+	                      boolean allowReindex,Path migrationFile) {
+		public Options(boolean execute,boolean confirmTopology,boolean confirmDelete,boolean pauseScripts) {
+			this(execute,confirmTopology,confirmDelete,pauseScripts,false,null);
+		}
 		public static Options preview() { return new Options(false,false,false,false); }
 	}
 	public record ApplyResult(boolean preview,List<Layout.Change> changes,Layout.Snapshot snapshot,
-	                          List<String> requiredConfirmations,List<String> executionBlockers) {
+	                          List<String> requiredConfirmations,List<String> executionBlockers,Reindex.Recovery migration) {
+		public ApplyResult(boolean preview,List<Layout.Change> changes,Layout.Snapshot snapshot,
+		                   List<String> requiredConfirmations,List<String> executionBlockers) {
+			this(preview,changes,snapshot,requiredConfirmations,executionBlockers,null);
+		}
 		public ApplyResult(boolean preview,List<Layout.Change> changes,Layout.Snapshot snapshot,List<String> requiredConfirmations) {
 			this(preview,changes,snapshot,requiredConfirmations,List.of());
 		}
@@ -1097,6 +1105,12 @@ public class Prims extends Handler {
 		if (selected) { manualSelections.add(object.fullid.toUUIDString()); } else { manualSelections.remove(object.fullid.toUUIDString()); }
 	}
 	public synchronized RezResult rezPrim(Layout.Edit spec,boolean execute) {
+		return rezPrimInternal(spec,execute,null);
+	}
+	protected RezResult rezReindexPrim(Layout.Edit spec,java.util.function.Consumer<String> identified) {
+		return rezPrimInternal(spec,true,identified);
+	}
+	private RezResult rezPrimInternal(Layout.Edit spec,boolean execute,java.util.function.Consumer<String> identified) {
 		if (!"add".equals(spec.action())) { throw new IllegalArgumentException("Rez requires an add specification"); }
 		if (spec.text()!=null||spec.faces()!=null&&!spec.faces().isEmpty()) {
 			throw new IllegalArgumentException("Rez geometry/labels first, then capture/link and apply measured appearance");
@@ -1109,9 +1123,16 @@ public class Prims extends Handler {
 		      "Rez not observed; do not retry blindly because a prim may have been created");
 		sleep(750);
 		List<ObjectData> candidates=newPrims(region,before,spec.position());
-		if (candidates.size()!=1) { throw new IllegalStateException("Ambiguous rez result; inspect prims before continuing"); }
+		if (candidates.size()!=1) { throw new IllegalStateException("Ambiguous rez result; inspect prims before continuing: "+
+			candidates.stream().map(p->p.fullid.toUUIDString()).toList()); }
 		ObjectData object=candidates.get(0); String uuid=object.fullid.toUUIDString();
 		editable(region,uuid);
+		if (identified!=null) {
+			if (!object.fullProperties.owner().equalsIgnoreCase(bot.getUUID().toUUIDString())) {
+				throw new IllegalStateException("Reindex rez candidate is not bot-owned: "+uuid+"; candidate was not labelled or linked");
+			}
+			identified.accept(uuid);
+		}
 		Layout.Edit label=new Layout.Edit("update",1,uuid,spec.name(),spec.description(),null,null,null,null,null,null);
 		for (Message packet: PrimPackets.edit(identity(),object.id.value,label,object.primState,6)) { sendChecked(region,packet,object,uuid); }
 		refresh(region,List.of(object));
@@ -1146,9 +1167,203 @@ public class Prims extends Handler {
 		return "Derez disappearance verified";
 	}
 	public synchronized ApplyResult apply(Layout.Snapshot baseline,Layout.Document layout,Options options) {
+		if (options.allowReindex()) {
+			List<Layout.Change> changes=Reindex.plan(baseline,layout);
+			List<String> confirmations=List.of("execute true","confirmTopology true","pauseScripts true",
+			                                   "allowReindex true","migrationFile <new JSONL path>");
+			if (!options.execute()) {
+				return new ApplyResult(true,changes,baseline,confirmations,List.of(),
+				                       Reindex.recovery("preview-runtime-migration-required",baseline,baseline,Map.of(),List.of(),false,null));
+			}
+			require(options.confirmTopology(),"confirmTopology"); require(options.pauseScripts(),"pauseScripts");
+			if (options.migrationFile()==null||Files.exists(options.migrationFile())) {
+				throw new IllegalArgumentException("allowReindex requires a new, nonexistent migrationFile; inspect prior journals before retrying");
+			}
+			return withSession(()->applyReindexed(baseline,changes,options));
+		}
+		if (options.migrationFile()!=null) { throw new IllegalArgumentException("migrationFile requires explicit allowReindex true"); }
 		if (!options.execute()) { return applyInternal(baseline,layout,options); }
 		requireAppendSupported(baseline,Layout.diff(baseline,layout).stream().filter(c->c.action().equals("add")).count());
 		return withSession(()->applyInternal(baseline,layout,options));
+	}
+	private static void journal(Path file,Reindex.Recovery state,boolean create) {
+		String json=new com.google.gson.GsonBuilder().serializeNulls().create().toJson(state)+"\n";
+		try {
+			Files.writeString(file,json,StandardCharsets.UTF_8,create?StandardOpenOption.CREATE_NEW:StandardOpenOption.APPEND,
+			                  StandardOpenOption.WRITE);
+		} catch (IOException e) {
+			throw new IllegalStateException("Cannot persist migration journal "+file+"; recovery state: "+Layout.JSON.toJson(state),e);
+		}
+	}
+	private ApplyResult applyReindexed(Layout.Snapshot baseline,List<Layout.Change> changes,Options options) {
+		Layout.Snapshot current=captureHUD(Reindex.id(baseline.root()),baseline.runtimeState());
+		Reindex.verify(baseline,current,List.of());
+		Layout.Snapshot before=current;
+		Map<Integer,String> created=new TreeMap<>();
+		List<Reindex.Script> scripts=new ArrayList<>();
+		String phase="prepared-no-mutations";
+		journal(options.migrationFile(),Reindex.recovery(phase,before,current,created,scripts,false,null),true);
+		try {
+			checkReindexEditable(current);
+			TaskInventory.Item helper=null;
+			for (Layout.Prim p: current.prims()) {
+				for (TaskInventory.Item item: taskList(p.uuid())) {
+					if (!item.script()) { continue; }
+					if (p.uuid().equalsIgnoreCase(current.root())&&item.name().equals("JSLPrimCapture")) {
+						if (helper!=null||item.asset()==null) { throw new IllegalStateException("Capture helper inventory identity is ambiguous or unknown"); }
+						helper=item;
+					} else {
+						scripts.add(new Reindex.Script(p.uuid(),item.id(),item.name(),item.asset(),scriptRunning(p.uuid(),item.id())));
+					}
+				}
+			}
+			if (helper==null||!scriptRunning(current.root(),helper.id())) { throw new IllegalStateException("Unchanged root capture helper must remain running"); }
+			journal(options.migrationFile(),Reindex.recovery("script-stop-plan",before,current,created,scripts,false,null),false);
+			for (Reindex.Script script: scripts) {
+				if (!script.originallyRunning()) { continue; }
+				phase="stopping-script:"+script.prim()+":"+script.item();
+				journal(options.migrationFile(),Reindex.recovery(phase,before,current,created,scripts,false,null),false);
+				setScriptRunning(script.prim(),script.item(),false,true);
+			}
+			verifyReindexScripts(current,helper,scripts,options.migrationFile(),before,created);
+			current=captureHUD(before.root(),baseline.runtimeState());
+			Reindex.verify(before,current,List.of());
+			for (Layout.Change change: changes) {
+				Layout.Snapshot protectedBefore=current;
+				verifyReindexScripts(current,helper,scripts,options.migrationFile(),before,created);
+				checkReindexEditable(current);
+				Layout.Prim root=current.byLink(1); Layout.Edit e=change.edit();
+				Layout.Vec rotated=PrimTracking.rotate(root.rotation(),e.position());
+				Layout.Edit world=new Layout.Edit("add",e.link(),null,e.name(),e.description(),
+					new Layout.Vec(root.position().x()+rotated.x(),root.position().y()+rotated.y(),root.position().z()+rotated.z()),
+					PrimTracking.worldRotation(root.rotation(),e.rotation()),e.scale(),e.shape(),null,null);
+				phase="rez-pending-plan:"+change.link();
+				journal(options.migrationFile(),Reindex.recovery(phase,before,current,created,scripts,false,null),false);
+				String uuid=Reindex.id(rezReindexPrim(world,identified->{
+					String id=Reindex.id(identified);
+					if (Reindex.index(protectedBefore).containsKey(id)||created.containsValue(id)) {
+						throw new IllegalStateException("New rez UUID is not a distinct identity");
+					}
+					created.put(change.link(),id);
+					journal(options.migrationFile(),Reindex.recovery("rez-identified-plan:"+change.link(),
+					        before,protectedBefore,created,scripts,false,null),false);
+				}).uuid());
+				if (!uuid.equals(created.get(change.link()))) { throw new IllegalStateException("Rez identity changed after identification"); }
+				phase="link-pending-plan:"+change.link();
+				journal(options.migrationFile(),Reindex.recovery(phase,before,current,created,scripts,false,null),false);
+				List<Reindex.Script> unexpected=new ArrayList<>();
+				for (TaskInventory.Item item: taskList(uuid)) {
+					if (item.script()) { unexpected.add(new Reindex.Script(uuid,item.id(),item.name(),item.asset(),scriptRunning(uuid,item.id()))); }
+				}
+				if (!unexpected.isEmpty()) {
+					scripts.addAll(unexpected); phase="unexpected-new-scripts-stop-plan:"+uuid;
+					journal(options.migrationFile(),Reindex.recovery(phase,before,current,created,scripts,false,null),false);
+					for (Reindex.Script script: unexpected) {
+						if (script.originallyRunning()) { setScriptRunning(uuid,script.item(),false,true); }
+					}
+					throw new IllegalStateException("Unexpected scripts in newly rezzed prim; stopped before linking");
+				}
+				verifyReindexScripts(current,helper,scripts,options.migrationFile(),before,created);
+				try { linkReindexPrim(current.root(),uuid); }
+				catch (RuntimeException linkFailure) {
+					try { verifyReindexScripts(protectedBefore,helper,scripts,options.migrationFile(),before,created); }
+					catch (RuntimeException scriptFailure) { linkFailure.addSuppressed(scriptFailure); }
+					throw linkFailure;
+				}
+				verifyReindexScripts(protectedBefore,helper,scripts,options.migrationFile(),before,created);
+				phase="linked-awaiting-capture-plan:"+change.link();
+				current=captureHUD(before.root(),baseline.runtimeState());
+				verifyReindexScripts(current,helper,scripts,options.migrationFile(),before,created);
+				Reindex.verify(protectedBefore,current,List.of(uuid));
+				Layout.Prim observed=Reindex.index(current).get(uuid);
+				Layout.Edit geometry=new Layout.Edit("update",observed.link(),uuid,e.name(),e.description(),
+					e.position(),e.rotation(),e.scale(),e.shape()==null?PrimPackets.boxShape():e.shape(),null,null);
+				verifyEdit(observed,geometry);
+				phase="configuring-new-uuid:"+uuid;
+				journal(options.migrationFile(),Reindex.recovery(phase,before,current,created,scripts,false,null),false);
+				configureReindexPrim(uuid,e,current);
+				verifyReindexScripts(current,helper,scripts,options.migrationFile(),before,created);
+				current=captureHUD(before.root(),baseline.runtimeState());
+				verifyReindexScripts(current,helper,scripts,options.migrationFile(),before,created);
+				Reindex.verify(protectedBefore,current,List.of(uuid));
+				verifyEdit(Reindex.index(current).get(uuid),e);
+				checkReindexEditable(current);
+				verifyReindexScripts(current,helper,scripts,options.migrationFile(),before,created);
+				phase="verified-plan:"+change.link();
+				journal(options.migrationFile(),Reindex.recovery(phase,before,current,created,scripts,false,null),false);
+			}
+			Reindex.verify(before,current,created.values());
+			for (Layout.Change c: changes) { verifyEdit(Reindex.index(current).get(created.get(c.link())),c.edit()); }
+			current=new Layout.Snapshot(current.version(),current.root(),current.wearer(),current.attachmentPoint(),current.region(),
+			                            "reindexed-awaiting-script-migration",current.capturedAt(),current.primCount(),current.prims());
+			Reindex.Recovery result=Reindex.recovery("complete-runtime-scripts-remain-stopped",before,current,created,scripts,true,null);
+			journal(options.migrationFile(),result,false);
+			return new ApplyResult(false,changes,current,List.of(),List.of(),result);
+		} catch (RuntimeException failure) {
+			Reindex.Recovery recovery=Reindex.recovery(phase,before,current,created,scripts,false,failure.getMessage());
+			try { journal(options.migrationFile(),recovery,false); }
+			catch (IllegalStateException journalFailure) { failure.addSuppressed(journalFailure); }
+			throw new IllegalStateException("Reindex stopped; no rollback/retry or script resume. Inspect migration journal "+
+				options.migrationFile()+" and recapture before recovery; state: "+Layout.JSON.toJson(recovery),failure);
+		}
+	}
+	protected void checkReindexEditable(Layout.Snapshot snapshot) {
+		Regional region=bot.getRegional(); ObjectData root=editable(region,snapshot.root());
+		if (root.primState.parentId()!=0||root.primState.attachmentState()!=0) {
+			throw new IllegalArgumentException("Reindex requires an unparented, unattached standalone root");
+		}
+		for (Layout.Prim p: snapshot.prims()) {
+			ObjectData object=editable(region,p.uuid());
+			if (!object.fullProperties.owner().equalsIgnoreCase(bot.getUUID().toUUIDString())||
+			    (object.fullProperties.ownerMask()&0x4000)==0||
+			    object.primState.parentId()!=(p.uuid().equalsIgnoreCase(snapshot.root())?0:root.id.value)) {
+				throw new IllegalStateException("Reindex requires bot-owned Modify prims in the measured standalone linkset");
+			}
+		}
+	}
+	protected void linkReindexPrim(String rootId,String uuid) {
+		Regional region=bot.getRegional(); ObjectData root=editable(region,rootId),child=editable(region,uuid);
+		if (root.primState.parentId()!=0||root.primState.attachmentState()!=0||child.primState.parentId()!=0||child.primState.attachmentState()!=0||
+		    !root.fullProperties.owner().equalsIgnoreCase(bot.getUUID().toUUIDString())||
+		    !child.fullProperties.owner().equalsIgnoreCase(bot.getUUID().toUUIDString())||
+		    region.getObjects().stream().anyMatch(id->region.getObject(id).primState!=null&&region.getObject(id).primState.parentId()==child.id.value)) {
+			throw new IllegalStateException("Reindex target/child ceased to be distinct owned standalone objects");
+		}
+		sendChecked(region,PrimPackets.topology(identity(),List.of(root.id.value,child.id.value),true),root,rootId);
+		await(()->child.primState!=null&&child.primState.parentId()==root.id.value,15000,"Reindex link not observed; inspect journal before retry");
+	}
+	protected void configureReindexPrim(String uuid,Layout.Edit e,Layout.Snapshot snapshot) {
+		Regional region=bot.getRegional(); ObjectData p=editable(region,uuid);
+		Layout.Prim actual=Reindex.index(snapshot).get(Reindex.id(uuid));
+		Layout.Edit update=new Layout.Edit("update",actual.link(),uuid,e.name(),e.description(),e.position(),e.rotation(),e.scale(),null,e.faces(),null);
+		for (Message packet: PrimPackets.edit(identity(),p.id.value,update,p.primState,actual.faceCount())) { sendChecked(region,packet,p,uuid); }
+	}
+	private static boolean sameAsset(String a,String b) { return a==null?b==null:b!=null&&a.equalsIgnoreCase(b); }
+	private void verifyReindexScripts(Layout.Snapshot snapshot,TaskInventory.Item helper,List<Reindex.Script> scripts,
+	                                 Path file,Layout.Snapshot before,Map<Integer,String> created) {
+		Set<String> found=new HashSet<>(); boolean helperFound=false,drift=false;
+		for (Layout.Prim p: snapshot.prims()) {
+			for (TaskInventory.Item item: taskList(p.uuid())) {
+				if (!item.script()) { continue; }
+				if (p.uuid().equalsIgnoreCase(snapshot.root())&&item.id().equalsIgnoreCase(helper.id())) {
+					if (!item.name().equals(helper.name())||!sameAsset(item.asset(),helper.asset())||!scriptRunning(p.uuid(),item.id())) { drift=true; }
+					helperFound=true; continue;
+				}
+				String key=Reindex.id(p.uuid())+":"+Reindex.id(item.id()); found.add(key);
+				Reindex.Script expected=scripts.stream().filter(s->s.prim().equalsIgnoreCase(p.uuid())&&s.item().equalsIgnoreCase(item.id())).findFirst().orElse(null);
+				boolean running=scriptRunning(p.uuid(),item.id());
+				if (expected==null) { scripts.add(new Reindex.Script(p.uuid(),item.id(),item.name(),item.asset(),running)); }
+				if (running) {
+					journal(file,Reindex.recovery("runtime-script-drift-stop:"+key,before,snapshot,created,scripts,false,null),false);
+					setScriptRunning(p.uuid(),item.id(),false,true);
+				}
+				if (expected==null||!item.name().equals(expected.name())||!sameAsset(item.asset(),expected.asset())||running) { drift=true; }
+			}
+		}
+		if (drift||!helperFound||scripts.stream().anyMatch(s->!found.contains(Reindex.id(s.prim())+":"+Reindex.id(s.item())))) {
+			throw new IllegalStateException("Script/helper inventory or running-state drift; observed running runtime scripts were stopped, "+
+				"helper was not altered. Do not continue topology or resume stale scripts");
+		}
 	}
 	private static List<String> appendBlockers(Layout.Snapshot baseline,long additions) {
 		if (additions==0||baseline.primCount()==1&&additions==1) { return List.of(); }
@@ -1344,7 +1559,7 @@ public class Prims extends Handler {
 		if (edit.faces()!=null) {
 			for (Layout.Face face: edit.faces()) {
 				Layout.Face got=actual.faces().stream().filter(f->f.face()==face.face()).findFirst().orElseThrow();
-				if (face.texture()!=null&&!face.texture().equals(got.texture())||
+				if (face.texture()!=null&&!face.texture().equalsIgnoreCase(got.texture())||
 				    face.colour()!=null&&!near(face.colour(),got.colour(),.01)||
 				    face.fullbright()!=null&&!face.fullbright().equals(got.fullbright())||
 				    !nearNullable(face.alpha(),got.alpha(),.01)||!nearNullable(face.glow(),got.glow(),.01)||
@@ -1630,10 +1845,13 @@ public class Prims extends Handler {
 	                              @Param(name="execute",description="true to execute, omitted/false previews") String execute,
 	                              @Param(name="confirmTopology",description="Explicit true for link/delink/rez layout operations") String topology,
 	                              @Param(name="confirmDelete",description="Explicit true for layout deletions") String delete,
-	                              @Param(name="pauseScripts",description="Explicit true to pause/restore runtime scripts; required for topology") String pause) throws IOException {
+	                              @Param(name="pauseScripts",description="Explicit true to stop runtime scripts; reindex never restores them") String pause,
+	                              @Param(name="allowReindex",description="Explicit true for additions-only UUID-verified migration; scripts remain stopped") String reindex,
+	                              @Param(name="migrationFile",description="New local JSONL recovery journal required for executing reindex") String migration) throws IOException {
 		Layout.Snapshot before=baseline(event,baseline);
 		Layout.Document patch=Layout.parse(Files.readString(Path.of(layout)),Layout.Document.class);
-		return Layout.JSON.toJson(apply(before,patch,options(execute,topology,delete,pause)));
+		return Layout.JSON.toJson(apply(before,patch,new Options(flag(execute),flag(topology),flag(delete),flag(pause),
+		                                                     flag(reindex),migration==null?null:Path.of(migration))));
 	}
 	@CmdHelp(description="Preview/set prim properties from an update patch; face/text changes require baseline")
 	public String primSetCommand(CommandEvent event,@Param(name="target",description="Prim selector") String target,
