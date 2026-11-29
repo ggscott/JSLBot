@@ -217,6 +217,31 @@ class InventoryHandoffTest {
 		assertEquals(1,f.service.sent.stream().filter(m->m instanceof ObjectDetach).count());
 		assertFalse(f.service.sent.stream().anyMatch(m->m instanceof RezSingleAttachmentFromInv));
 	}
+	@Test void temporaryDetachDoesNotReadBackRootOrMissingInventoryIdentity() throws Exception {
+		for (String originalItem:new String[]{HudReadTest.ROOT.toLowerCase(Locale.ROOT),null}) {
+			Fixture f=fixture();
+			f.service.root(HudReadTest.ROOT,42,38,HudReadTest.WEARER,originalItem);
+			String preview=f.service.detachAttachment(HudReadTest.ROOT,ITEM,false,false,false);
+			String result=f.service.detachAttachment(HudReadTest.ROOT,ITEM,true,true,false);
+			assertTrue(result.contains("Detachment verified"));
+			assertTrue(result.contains("not returned to inventory"));
+			assertTrue(preview.contains("original inventory item=none"));
+			assertTrue(preview.contains("temporary"));
+			assertEquals(2,f.bot.inventory.queries); // Preview and execution only refresh the replacement.
+			assertFalse(f.bot.region.hasObject(42));
+			assertEquals(1,f.service.sent.stream().filter(m->m instanceof ObjectDetach).count());
+			assertFalse(f.service.sent.stream().anyMatch(m->m instanceof RezSingleAttachmentFromInv));
+		}
+	}
+	@Test void ownedInventoryBackedDetachStillRefreshesOriginalInventoryItem() throws Exception {
+		Fixture f=fixture(); f.service.root(HudReadTest.ROOT,42,38,HudReadTest.WEARER,ITEM);
+		String result=f.service.detachAttachment(HudReadTest.ROOT,ITEM,true,true,false);
+		assertTrue(result.contains("Detachment verified"));
+		assertTrue(result.contains("original inventory item="+ITEM.toLowerCase(Locale.ROOT)));
+		assertEquals(2,f.bot.inventory.queries); // Replacement before detach, original item afterward.
+		assertFalse(f.bot.region.hasObject(42));
+		assertFalse(f.service.sent.stream().anyMatch(m->m instanceof RezSingleAttachmentFromInv));
+	}
 	@Test void detachedResultTimeoutReportsRecoveryAndLeavesCurrentHudAlone() throws Exception {
 		Fixture f=fixture(); f.service.detachReply=false;
 		String error=assertThrows(IOException.class,()->f.service.detachAttachment(HudReadTest.ROOT,ITEM,true,true,true)).getMessage();

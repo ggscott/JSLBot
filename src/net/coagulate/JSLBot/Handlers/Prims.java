@@ -402,13 +402,14 @@ public class Prims extends Handler {
 		refresh(connection.region(),List.of(target));
 		if (target.primState.parentId()!=wearer(connection).id.value) { throw new IllegalArgumentException("Detach only a specifically selected root worn by the bot"); }
 		String uuid=target.fullid.toUUIDString(),originalItem=target.attachmentItemId;
+		boolean inventoryBacked=originalItem!=null&&!originalItem.equalsIgnoreCase(uuid);
 		int local=target.id.value;
 		String owner=target.fullProperties.owner();
 		int point=attachmentPoint(target.primState.attachmentState());
 		if (point<31||point>38) { throw new IllegalArgumentException("This interface detaches only specifically selected HUD roots at points 31..38"); }
 		boolean foreign=!target.fullProperties.owner().equalsIgnoreCase(connection.agent());
-		String recovery="replacement item="+copy.id()+", previous root="+uuid+", point="+point+", original inventory item="+originalItem+
-			(originalItem==null?"; original inventory identity unknown; inventory recovery is not guaranteed":"")+
+		String recovery="replacement item="+copy.id()+", previous root="+uuid+", point="+point+", original inventory item="+(inventoryBacked?originalItem:"none")+
+			(inventoryBacked?"":"; temporary/unmapped attachment; not returned to inventory")+
 			(foreign?"; foreign/temporary attachment may disappear without a bot inventory copy; owner must reissue it":"; no automatic reattach");
 		if (!execute) { return "Preview: detach "+uuid+" ("+target.fullProperties.name()+"); "+recovery; }
 		require(confirmDetach,"confirmDetach");
@@ -434,7 +435,7 @@ public class Prims extends Handler {
 				if (System.nanoTime()>=deadline) { throw new IllegalStateException("Detach not observed; target may still be worn"); }
 				sleep(50);
 			}
-			if (!foreign&&originalItem!=null) {
+			if (!foreign&&inventoryBacked) {
 				inventory().refreshPrimItem(new LLUUID(originalItem)); connected(connection);
 			}
 			return "Detachment verified; no new item attached. "+recovery;
