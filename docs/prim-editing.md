@@ -61,6 +61,8 @@ primDetach target <current-LSCS-root-UUID> replacement <verified-working-copy-in
 
 Detach targets one unambiguous root worn by the bot at a HUD point. The replacement is freshly verified before any removal, but is **not attached automatically**. Foreign-owned/temporary attachments require the additional `confirmForeignDetach` acknowledgment: removing one may make it disappear without putting a copy in the bot's inventory, and the owner may need to reissue it. This wearer-only, explicitly confirmed removal does not permit foreign script/task inspection or prim edits. Owned attachments do not require that extra flag. Other attachments must remain present at their original points.
 
+The production LSCS HUD can be reissued on every login or region entry. Discover attachments again and explicitly detach the newly issued production root after verifying the working copy; do not assume an earlier detach persists or reuse its old UUID. The module does not automatically detach it. Select the copy by its known inventory item mapping rather than an ambiguous LSCS name.
+
 An absent `AttachItemID`, or one equal to the in-world root UUID, is not a usable inventory identity. Such temporary/unmapped attachments are verified detached when the root disappears from the bot's attachments, without requesting inventory for the root UUID. The result reports no inventory return and does not promise recovery. Owned inventory-backed attachments retain the original-item inventory refresh after detachment.
 
 Failures report selected inventory/root IDs, points, prior attachments and recovery limits; they never trigger automatic detach, replace, reattach, trash or retry. If attach times out, it may already have worn the copy: inspect `hudDiscover`, `primRead` and `inventoryItem` before repeating. If detach times out, the old HUD may still be worn. Saved original inventory identity is reported when available; no rollback or recovery of a foreign temporary HUD is promised.
@@ -95,7 +97,21 @@ primHelperInstall target <working-copy-root-UUID> execute true confirmInstall tr
 hudCapture target <working-copy-root-UUID> file "C:\hud\expanded.json" state expanded
 ```
 
-The first command only previews. Installation uses the viewer's legacy Contents/New Script flow: `RezScript` creates a stopped default LSL task item with null item/asset/transaction IDs, then fresh task inventory supplies its assigned item UUID. `UpdateScriptTask` compiles the bundled helper as Mono and enables it; running-state readback must agree. No agent inventory source item or `NewFileAgentInventory` upload is needed. Only a single newly created, bot-owned, modifiable helper is uploaded; existing same-named helpers are never overwritten. Partial creation/compile failures report the root and created task item (if known) and do not automatically remove/retry anything. Inspect `primTaskList`; an unfinished stopped helper requires an explicitly confirmed removal before reinstalling. Paid uploads are rejected. The module does not install it during discovery, read or capture.
+The first command only previews. Installation uses the viewer's legacy Contents/New Script flow: `RezScript` creates a stopped default LSL task item with null item/asset/transaction IDs, then fresh task inventory supplies its assigned item UUID. `UpdateScriptTask` compiles the bundled helper as Mono and enables it. Running-state readback and an authenticated metadata probe must both succeed before installation is reported verified. No agent inventory source item or `NewFileAgentInventory` upload is needed. Only a single newly created, bot-owned, modifiable helper is uploaded; installation never overwrites existing same-named helpers. Partial failures report the root and created task item (if known) and do not automatically remove/retry anything. Inspect `primTaskList` and use the selected existing-helper recovery below instead of blindly reinstalling. Paid uploads are rejected. The module does not install it during discovery, read or capture.
+
+`GetScriptRunning` is a UDP request, but Second Life delivers `ScriptRunningReply` as an EventQueue LLSD `Script` array; older grids may send UDP replies. Both are correlated by object/item UUID and region. A timeout means the state is **unknown**, not stopped. A `compiled=true` CAPS result does not prove execution or listener response. Bundled helper BOT/OWNER bindings are canonical lowercase UUIDs, also normalized at script startup, without relaxing root/account authentication.
+
+To diagnose or recover an already-created helper, first select the current working-copy root and the exact task item from `primTaskList`. Reads require no write confirmation:
+
+```text
+primScriptRunning target <working-copy-root-UUID> item <existing-helper-task-UUID>
+primHelperProbe target <working-copy-root-UUID>
+primHelperRecover target <working-copy-root-UUID> item <existing-helper-task-UUID>
+primHelperRecover target <working-copy-root-UUID> item <existing-helper-task-UUID> execute true confirmRecover true
+hudCapture target <working-copy-root-UUID> file "C:\hud\expanded-recovered.json" state expanded
+```
+
+The recovery preview only reads metadata. Its confirmed execution recompiles/enables **only the selected single bot-owned, modifiable JSLPrimCapture script** from the bundled source; it creates/removes no items and does not touch unrelated or restricted scripts. It verifies compilation, running state, then the authenticated probe. `primHelperProbe` is a one-shot metadata handshake, not a full capture or a source upload; older helper versions may not support it. Probe/capture timeouts do not prove absence or stopped state. A complete structured snapshot is produced only by successful `hudCapture`, never by the probe or compile result. Recovery is a write and requires its own explicit confirmation.
 
 Script CAPS errors include bounded simulator state/error/message/compile-error fields, with capability/uploader URLs redacted. The unchanged `Auditor` handler can independently print XML parsing errors for legacy text task-inventory Xfers; Prims uses its separate correlated transfer and legacy-text parser, not Auditor's XML result.
 
@@ -118,6 +134,7 @@ Aliases at a link number are allowed. Numeric coverage is checked; a constant su
 ```java
 var prims = bot.api().prims(); // bot is already normally logged in; this does not start a login
 var candidates = prims.discoverHUDs();
+var helper = prims.probeHelper("<current-working-copy-root-UUID>"); // read-only metadata, not a snapshot
 var measured = prims.captureHUD(null, "expanded"); // one worn, bot-owned helper-equipped working copy
 Files.writeString(Path.of("C:\\hud\\expanded.json"), Layout.JSON.toJson(measured),
                   StandardOpenOption.CREATE_NEW);

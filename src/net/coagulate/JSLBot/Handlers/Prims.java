@@ -537,20 +537,35 @@ public class Prims extends Handler {
 	}
 	public boolean scriptRunning(String selector,String item) {
 		safeWaitThread();
-		Layout.uuid(item); Regional region=bot.getRegional(); ObjectData object=resolve(region,selector);
+		InventoryHandoff.id(item); Connection connection=connection();
+		Regional region=connection.region(); ObjectData object=resolve(region,selector);
 		refresh(region,List.of(object)); requireAttachmentOwner(region,object);
 		String key=object.fullid.toUUIDString()+":"+new LLUUID(item).toUUIDString(); ScriptReply pending=new ScriptReply(region);
 		if (scriptReplies.putIfAbsent(key,pending)!=null) { throw new IllegalStateException("Script query already active"); }
 		try {
 			GetScriptRunning request=new GetScriptRunning(); request.bscript.vobjectid=object.fullid; request.bscript.vitemid=new LLUUID(item);
-			send(region,request); await(()->pending.running!=null,15000,"Script state unavailable");
+			guardedSend(connection,request,()->connected(connection));
+			await(()->{ connected(connection); return pending.running!=null; },refreshTimeoutMillis,
+				"Script state unavailable for root="+object.fullid.toUUIDString()+", item="+item+
+				"; no matching UDP/EventQueue ScriptRunningReply; running state is unknown, not assumed stopped");
 			return pending.running;
 		} finally { scriptReplies.remove(key,pending); }
 	}
 	public void scriptRunningReplyUDPImmediate(UDPEvent event) {
 		ScriptRunningReply_bScript data=((ScriptRunningReply)event.body()).bscript;
-		ScriptReply pending=scriptReplies.get(data.vobjectid.toUUIDString()+":"+data.vitemid.toUUIDString());
-		if (pending!=null&&pending.region==event.region()) { pending.running=data.vrunning.value!=0; }
+		scriptReply(event.region(),data.vobjectid.toUUIDString(),data.vitemid.toUUIDString(),data.vrunning.value!=0);
+	}
+	public void scriptRunningReplyXMLImmediate(XMLEvent event) throws IOException {
+		if (!(event.body() instanceof LLSDMap body)||!(body.get("Script") instanceof LLSDArray blocks)||
+		    blocks.get().size()!=1||!(blocks.get().get(0) instanceof LLSDMap script)||
+		    !(script.get("Running") instanceof LLSDBoolean running)) {
+			throw new IOException("Invalid EventQueue ScriptRunningReply Script block/Running boolean");
+		}
+		scriptReply(event.region(),Inventory.primUUID(script,"ObjectID"),Inventory.primUUID(script,"ItemID"),running.get());
+	}
+	private void scriptReply(Regional region,String object,String item,boolean running) {
+		ScriptReply pending=scriptReplies.get(new LLUUID(object).toUUIDString()+":"+new LLUUID(item).toUUIDString());
+		if (pending!=null&&pending.region==region) { pending.running=running; }
 	}
 	public synchronized String setScriptRunning(String selector,String item,boolean running,boolean execute) {
 		Layout.uuid(item);
@@ -612,25 +627,80 @@ public class Prims extends Handler {
 	protected LLSDMap uploadTaskScript(Regional region,LLSDMap request,byte[] source) throws IOException {
 		return region.circuit().getCAPS().uploadScript("UpdateScriptTask",request,source);
 	}
-	public synchronized String installHelper(String selector,boolean execute,boolean confirmInstall) throws IOException {
-		String source;
+	private static String helperSource(String agent,String owner) throws IOException {
 		try (var in=Prims.class.getResourceAsStream("/JSLPrimCapture.lsl")) {
 			if (in==null) { throw new IOException("Capture helper resource missing"); }
-			source=new String(in.readAllBytes(),StandardCharsets.UTF_8);
+			String source=new String(in.readAllBytes(),StandardCharsets.UTF_8)
+				.replace("key BOT = NULL_KEY;","key BOT = \""+InventoryHandoff.id(agent)+"\";")
+				.replace("key OWNER = NULL_KEY;","key OWNER = \""+InventoryHandoff.id(owner)+"\";");
+			source(source); return source;
 		}
-		if (!execute) { return "Preview: create and install JSLPrimCapture script, then enable it"; }
-		require(confirmInstall,"confirmInstall"); Connection connection=connection();
-		Regional region=connection.region(); ObjectData target=editable(region,selector);
+	}
+	private ObjectData helperRoot(Connection connection,String selector,boolean modify) {
+		Regional region=connection.region();
+		ObjectData target=modify?editable(region,selector):resolve(region,selector);
+		if (!modify) { refresh(region,List.of(target)); }
+		connected(connection);
 		ObjectData avatar=region.getObject(bot.getUUID());
 		if (target.primState.parentId()!=0&&(avatar==null||target.primState.parentId()!=avatar.id.value)) {
-			throw new IllegalArgumentException("Capture helper must be installed in a root, not a child prim");
+			throw new IllegalArgumentException("Capture helper target must be a root, not a child or another avatar's attachment");
 		}
-		if (!target.fullProperties.owner().equalsIgnoreCase(bot.getUUID().toUUIDString())) {
-			throw new IllegalArgumentException("Install the helper only on a bot-owned editable working copy");
+		if (!target.fullProperties.owner().equalsIgnoreCase(connection.agent())) {
+			throw new IllegalArgumentException("Use the helper only on a bot-owned working copy");
 		}
+		return target;
+	}
+	public Capture.Meta probeHelper(String selector) {
+		safeWaitThread(); Connection connection=connection();
+		ObjectData root=helperRoot(connection,selector,false);
+		String uuid=Layout.uuid(root.fullid.toUUIDString()),token=UUID.randomUUID().toString();
+		int parent=root.primState.parentId(),point=parent==0?0:attachmentPoint(root.primState.attachmentState());
+		Capture pending=new Capture(uuid,token);
+		if (captures.putIfAbsent(uuid,pending)!=null) { throw new IllegalStateException("Helper probe/capture already active"); }
+		try {
+			ChatFromViewer request=new ChatFromViewer(bot);
+			request.bchatdata.vchannel=new S32(-782190); request.bchatdata.vtype=new U8(1);
+			request.bchatdata.vmessage=new Variable2("JSLPRIM|"+token+"|probe|"+uuid);
+			guardedSend(connection,request,()->connected(connection));
+			Capture.Meta meta=pending.awaitMetadata(helperTimeoutMillis); connected(connection);
+			if (resolve(connection.region(),uuid)!=root||root.primState==null||root.primState.parentId()!=parent||
+			    (parent==0?0:attachmentPoint(root.primState.attachmentState()))!=point||
+			    !root.fullProperties.owner().equalsIgnoreCase(connection.agent())||
+			    !meta.wearer().equalsIgnoreCase(connection.agent())||meta.attachmentPoint()!=point) {
+				throw new IllegalStateException("Helper probe root/account/attachment identity mismatch");
+			}
+			return meta;
+		} finally { captures.remove(uuid,pending); }
+	}
+	public synchronized String recoverHelper(String selector,String item,boolean execute,boolean confirmRecover) throws IOException {
+		Connection connection=connection(); ObjectData root=helperRoot(connection,selector,true);
+		String uuid=root.fullid.toUUIDString(),selected=InventoryHandoff.id(item);
+		List<TaskInventory.Item> helpers=taskList(uuid).stream().filter(i->i.name().equals("JSLPrimCapture")).toList();
+		if (helpers.size()!=1||!helpers.get(0).id().equalsIgnoreCase(selected)) {
+			throw new IllegalArgumentException("Select the exact UUID of the single existing JSLPrimCapture helper; no creation/removal was sent");
+		}
+		TaskInventory.Item helper=helpers.get(0);
+		if (!helper.parent().equalsIgnoreCase(uuid)||!helper.script()||!helper.owner().equalsIgnoreCase(connection.agent())||helper.groupOwned()||
+		    (helper.baseMask()&helper.ownerMask()&0x4000)==0) {
+			throw new IllegalArgumentException("Existing helper script ownership/Modify permission is missing");
+		}
+		if (!execute) { return "Preview: recompile/enable only existing JSLPrimCapture "+selected+" in root "+uuid+"; no creation/removal"; }
+		require(confirmRecover,"confirmRecover"); connected(connection);
+		try {
+			uploadScript(uuid,selected,helperSource(connection.agent(),root.fullProperties.owner()),true,true,true);
+			connected(connection); Capture.Meta meta=probeHelper(uuid); connected(connection);
+			return "Existing helper recompiled; running state and authenticated response verified; task item="+selected+"; metadata="+Layout.JSON.toJson(meta);
+		} catch (IOException|RuntimeException e) {
+			throw new IOException("Existing helper recovery incomplete for root "+uuid+", task item="+selected+
+				"; no creation/removal/retry. Compilation, running state and response are separate checks. "+e.getMessage(),e);
+		}
+	}
+	public synchronized String installHelper(String selector,boolean execute,boolean confirmInstall) throws IOException {
+		if (!execute) { return "Preview: create and install JSLPrimCapture script, then enable it"; }
+		require(confirmInstall,"confirmInstall"); Connection connection=connection();
+		Regional region=connection.region(); ObjectData target=helperRoot(connection,selector,true);
 		selector=target.fullid.toUUIDString();
-		source=source.replace("key BOT = NULL_KEY;","key BOT = \""+bot.getUUID().toUUIDString()+"\";")
-		             .replace("key OWNER = NULL_KEY;","key OWNER = \""+target.fullProperties.owner()+"\";");
+		String source=helperSource(connection.agent(),target.fullProperties.owner());
 		List<TaskInventory.Item> before=taskList(selector);
 		if (before.stream().anyMatch(i->i.name().equals("JSLPrimCapture"))) {
 			throw new IllegalArgumentException("Capture helper already exists; inspect it rather than overwrite");
@@ -666,7 +736,9 @@ public class Prims extends Handler {
 				sleep(100);
 			}
 			connected(connection); uploadScript(root,createdItem,source,true,true,true); connected(connection);
-			return "Read-only helper installed and compiled explicitly; task script item="+createdItem+"; no agent inventory source item created";
+			Capture.Meta meta=probeHelper(root); connected(connection);
+			return "Read-only helper installed; compilation, running state and authenticated response verified; task script item="+createdItem+
+				"; no agent inventory source item created; metadata="+Layout.JSON.toJson(meta);
 		} catch (IOException|RuntimeException e) {
 			throw new IOException("Helper creation/upload attempted for root "+root+", created task item="+createdItem+
 				"; inspect primTaskList before retrying. No automatic removal/retry; an unfinished helper may remain stopped. "+e.getMessage(),e);
@@ -1357,7 +1429,18 @@ public class Prims extends Handler {
 	                                       @Param(name="confirmInstall",description="Explicit true helper installation confirmation") String confirm) throws IOException {
 		return installHelper(target,flag(execute),flag(confirm));
 	}
-	@CmdHelp(description="Explicitly remove the interrogation helper, leaving its agent inventory source item intact")
+	@CmdHelp(description="Read-only authenticated helper metadata probe; not a complete capture or installation")
+	public String primHelperProbeCommand(CommandEvent event,@Param(name="target",description="Exact working-copy root selector") String target) {
+		return Layout.JSON.toJson(probeHelper(target));
+	}
+	@CmdHelp(description="Explicitly recompile/enable only the selected existing helper; no duplicate creation/removal")
+	public String primHelperRecoverCommand(CommandEvent event,@Param(name="target",description="Working-copy root selector") String target,
+		@Param(name="item",description="Exact existing JSLPrimCapture task item UUID") String item,
+		@Param(name="execute",description="Explicit true to recompile; default preview") String execute,
+		@Param(name="confirmRecover",description="Explicit confirmation to replace only this helper source and enable it") String confirm) throws IOException {
+		return recoverHelper(target,item,flag(execute),flag(confirm));
+	}
+	@CmdHelp(description="Explicitly remove the interrogation helper only; no agent inventory item is changed")
 	public String primHelperRemoveCommand(CommandEvent event,@Param(name="target",description="HUD root selector") String target,
 	                                      @Param(name="execute",description="Explicit true to remove") String execute,
 	                                      @Param(name="confirmRemove",description="Explicit true helper removal confirmation") String confirm) {

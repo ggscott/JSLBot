@@ -22,6 +22,8 @@ class HelperInstallTest {
 	static class Service extends InventoryHandoffTest.Service {
 		final List<TaskInventory.Item> items=new ArrayList<>();
 		boolean createReply=true,failCompile,changeSessionOnCreate,running;
+		boolean stateReply=true,udpReply,helperReply=true,wrongReplyItem,wrongProbeWearer,changeProbePoint;
+		Regional replyRegion;
 		int newMask=0xe000,uploads;
 		LLSDMap request;
 		byte[] source;
@@ -34,11 +36,43 @@ class HelperInstallTest {
 				if (changeSessionOnCreate) { client.session=LLUUID.random(); }
 			} else if (message instanceof GetScriptRunning query) {
 				sent.add(message);
-				ScriptRunningReply reply=new ScriptRunningReply();
-				reply.bscript.vobjectid=query.bscript.vobjectid; reply.bscript.vitemid=query.bscript.vitemid;
-				reply.bscript.vrunning=PrimPackets.bool(running);
-				scriptRunningReplyUDPImmediate(new UDPEvent(client,region,reply,"ScriptRunningReply"));
+				if (!stateReply) { return; }
+				Regional from=replyRegion==null?region:replyRegion;
+				if (udpReply) {
+					ScriptRunningReply reply=new ScriptRunningReply();
+					reply.bscript.vobjectid=query.bscript.vobjectid; reply.bscript.vitemid=query.bscript.vitemid;
+					reply.bscript.vrunning=PrimPackets.bool(running);
+					scriptRunningReplyUDPImmediate(new UDPEvent(client,from,reply,"ScriptRunningReply"));
+				} else {
+					LLSDMap body=new LLSDMap(),script=new LLSDMap(); LLSDArray blocks=new LLSDArray();
+					script.put("ObjectID",new LLSDUUID(query.bscript.vobjectid));
+					script.put("ItemID",new LLSDString(wrongReplyItem?InventoryHandoffTest.COPY:query.bscript.vitemid.toUUIDString().toLowerCase(Locale.ROOT)));
+					script.put("Running",new LLSDBoolean(running)); script.put("Mono",new LLSDBoolean(true));
+					blocks.add(script); body.put("Script",blocks);
+					try { scriptRunningReplyXMLImmediate(new XMLEvent(client,from,body,"ScriptRunningReply")); }
+					catch (IOException e) { throw new IllegalStateException(e); }
+				}
+			} else if (message instanceof ChatFromViewer request) {
+				sent.add(message);
+				if (!helperReply) { return; }
+				String[] fields=PrimTracking.string(request.bchatdata.vmessage.value).split("\\|",4);
+				if (changeProbePoint) { root(HudReadTest.ROOT,42,37,HudReadTest.WEARER,InventoryHandoffTest.ITEM); }
+				helperMessage("JSLPRIM|"+fields[1]+"|meta|"+Layout.JSON.toJson(
+					new Capture.Meta(HudReadTest.ROOT,wrongProbeWearer?HudReadTest.OWNER:HudReadTest.WEARER,38,1)));
+				if (fields[2].equals("capture")) {
+					var state=client.region.getObject(42).primState; List<Layout.Face> faces=new ArrayList<>();
+					for (int face=0;face<6;face++) {
+						faces.add(new Layout.Face(face,HudReadTest.ROOT.toLowerCase(Locale.ROOT),new Layout.Vec(1,1,1),1.0,0.0,false,1.0,1.0,0.0,0.0,0.0));
+					}
+					helperMessage("JSLPRIM|"+fields[1]+"|data|1|0|1|"+Layout.JSON.toJson(
+						new Capture.Probe(1,HudReadTest.ROOT,"LSCS","",state.position(),state.rotation(),state.scale(),6,faces,state.text())));
+				}
 			} else { super.send(region,message); }
+		}
+		void helperMessage(String text) {
+			ChatFromSimulator reply=new ChatFromSimulator();
+			reply.bchatdata.vsourceid=new LLUUID(HudReadTest.ROOT); reply.bchatdata.vmessage=new Variable2(text);
+			chatFromSimulatorUDPImmediate(new UDPEvent(client,client.region,reply,"ChatFromSimulator"));
 		}
 		@Override protected LLSDMap uploadTaskScript(Regional region,LLSDMap request,byte[] source) throws IOException {
 			uploads++; this.request=request; this.source=source.clone();
@@ -90,8 +124,8 @@ class HelperInstallTest {
 		assertEquals("mono",service.request.get("target").toString());
 		assertTrue(((LLSDBoolean)service.request.get("is_script_running")).get());
 		String source=new String(service.source,StandardCharsets.UTF_8);
-		assertTrue(source.contains("key BOT = \""+HudReadTest.WEARER+"\";"));
-		assertTrue(source.contains("key OWNER = \""+HudReadTest.WEARER+"\";"));
+		assertTrue(source.contains("key BOT = \""+HudReadTest.WEARER.toLowerCase(Locale.ROOT)+"\";"));
+		assertTrue(source.contains("key OWNER = \""+HudReadTest.WEARER.toLowerCase(Locale.ROOT)+"\";"));
 		assertTrue(service.sent.stream().anyMatch(m->m instanceof GetScriptRunning));
 		assertEquals(0,service.client.inventory.queries);
 	}
@@ -116,5 +150,64 @@ class HelperInstallTest {
 		assertTrue(assertThrows(IOException.class,()->service.installHelper(HudReadTest.ROOT,true,true)).getMessage().contains("Modify permission"));
 		assertEquals(0,service.uploads); assertFalse(service.running);
 		assertEquals(1,service.items.size());
+	}
+	@Test void eventQueueAndLegacyUdpStateRepliesCorrelateIdsAndKeepFalseDistinctFromUnknown() throws Exception {
+		Service service=fixture();
+		assertFalse(service.scriptRunning(HudReadTest.ROOT,SCRIPT));
+		service.running=true;
+		assertTrue(service.scriptRunning(HudReadTest.ROOT,SCRIPT.toUpperCase(Locale.ROOT)));
+		service.udpReply=true;
+		assertTrue(service.scriptRunning(HudReadTest.ROOT,SCRIPT));
+		service.udpReply=false; service.wrongReplyItem=true;
+		String error=assertThrows(IllegalStateException.class,()->service.scriptRunning(HudReadTest.ROOT,SCRIPT)).getMessage();
+		assertTrue(error.contains("running state is unknown")); assertTrue(error.contains(SCRIPT));
+		service.wrongReplyItem=false;
+		service.replyRegion=new Circuit(service.client,"127.0.0.1",0,2L,null).regional();
+		assertThrows(IllegalStateException.class,()->service.scriptRunning(HudReadTest.ROOT,SCRIPT));
+	}
+	@Test void recoverSelectsExistingHelperWithoutCreatingRemovingOrOverwritingRestrictedItemsThenCaptures() throws Exception {
+		Service service=fixture();
+		TaskInventory.Item helper=script(SCRIPT,"JSLPrimCapture",0x7fffffff);
+		TaskInventory.Item restricted=script("11111111-2222-3333-4444-555555555555","Restricted script",0x8000);
+		service.items.addAll(List.of(helper,restricted));
+		assertTrue(service.recoverHelper(HudReadTest.ROOT,SCRIPT,false,false).startsWith("Preview"));
+		assertThrows(IllegalArgumentException.class,()->service.recoverHelper(HudReadTest.ROOT,SCRIPT,true,false));
+		assertThrows(IllegalArgumentException.class,()->service.recoverHelper(HudReadTest.ROOT,restricted.id(),true,true));
+		assertEquals(0,service.uploads);
+		String result=service.recoverHelper(HudReadTest.ROOT,SCRIPT,true,true);
+		assertTrue(result.contains("running state and authenticated response verified")); assertEquals(1,service.uploads);
+		assertEquals(List.of(helper,restricted),service.items);
+		assertFalse(service.sent.stream().anyMatch(m->m instanceof RezScript||m instanceof RemoveTaskInventory||m instanceof ScriptReset));
+		String source=new String(service.source,StandardCharsets.UTF_8);
+		assertTrue(source.contains("key BOT = \""+HudReadTest.WEARER.toLowerCase(Locale.ROOT)+"\";"));
+		assertTrue(source.contains("BOT = (key)llToLower((string)BOT);"));
+		assertEquals(1,service.captureHUD(HudReadTest.ROOT,"expanded").primCount());
+	}
+	@Test void compiledRunningAndAuthenticatedResponseAreSeparateRequirements() throws Exception {
+		Service service=fixture(); service.stateReply=false;
+		String error=assertThrows(IOException.class,()->service.installHelper(HudReadTest.ROOT,true,true)).getMessage();
+		assertTrue(error.contains("running state is unknown")); assertTrue(service.running);
+		assertEquals(1,service.probeHelper(HudReadTest.ROOT).count());
+		service.stateReply=true; service.helperReply=false;
+		error=assertThrows(IOException.class,()->service.recoverHelper(HudReadTest.ROOT,SCRIPT,true,true)).getMessage();
+		assertTrue(error.contains("does not prove the helper is absent or stopped"));
+		service.helperReply=true; service.wrongProbeWearer=true;
+		assertThrows(IllegalStateException.class,()->service.probeHelper(HudReadTest.ROOT));
+		service.wrongProbeWearer=false; service.changeProbePoint=true;
+		assertThrows(IllegalStateException.class,()->service.probeHelper(HudReadTest.ROOT));
+	}
+	@Test void recoveryRejectsRestrictedOrAmbiguousHelpersAndMalformedEventReplies() throws Exception {
+		Service service=fixture();
+		service.items.add(script(SCRIPT,"JSLPrimCapture",0x8000));
+		assertThrows(IllegalArgumentException.class,()->service.recoverHelper(HudReadTest.ROOT,SCRIPT,true,true));
+		service.items.clear(); service.items.add(script(SCRIPT,"JSLPrimCapture",0xe000));
+		service.items.add(script(InventoryHandoffTest.COPY,"JSLPrimCapture",0xe000));
+		assertThrows(IllegalArgumentException.class,()->service.recoverHelper(HudReadTest.ROOT,SCRIPT,true,true));
+		assertEquals(0,service.uploads);
+		LLSDMap body=new LLSDMap(),script=new LLSDMap(); LLSDArray blocks=new LLSDArray();
+		script.put("ObjectID",new LLSDString(HudReadTest.ROOT)); script.put("ItemID",new LLSDString(SCRIPT));
+		script.put("Running",new LLSDString("true")); blocks.add(script); body.put("Script",blocks);
+		assertThrows(IOException.class,()->service.scriptRunningReplyXMLImmediate(
+			new XMLEvent(service.client,service.client.region,body,"ScriptRunningReply")));
 	}
 }

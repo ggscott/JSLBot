@@ -18,6 +18,11 @@ key linkKey(integer link) {
     if (link == 1 && llGetNumberOfPrims() == 1) return llGetKey();
     return llGetLinkKey(link);
 }
+sendMetadata(string token) {
+    llRegionSayTo(BOT, 0, "JSLPRIM|" + token + "|meta|" +
+        llList2Json(JSON_OBJECT, ["root", rootKey(), "wearer", BOT,
+                                 "attachmentPoint", llGetAttached(), "count", llGetNumberOfPrims()]));
+}
 
 string vectorJSON(vector v) {
     return llList2Json(JSON_OBJECT, ["x", v.x, "y", v.y, "z", v.z]);
@@ -61,6 +66,8 @@ default {
     state_entry() {
         if (BOT == NULL_KEY) BOT = llGetOwner();
         if (OWNER == NULL_KEY) OWNER = llGetOwner();
+        BOT = (key)llToLower((string)BOT);
+        OWNER = (key)llToLower((string)OWNER);
         llListen(CHANNEL, "", BOT, "");
     }
     on_rez(integer start) { llResetScript(); }
@@ -75,6 +82,10 @@ default {
         string token = llList2String(fields, 1);
         if (llStringLength(token) != 36) return;
         string action = llList2String(fields, 2);
+        if (action == "probe") {
+            sendMetadata(token);
+            return;
+        }
         if (action == "text") {
             string json = llDumpList2String(llList2List(fields, 4, -1), "|");
             integer link = (integer)llJsonGetValue(json, ["link"]);
@@ -98,9 +109,7 @@ default {
         count = llGetNumberOfPrims();
         currentLink = 1;
         payload = "";
-        llRegionSayTo(BOT, 0, "JSLPRIM|" + request + "|meta|" +
-            llList2Json(JSON_OBJECT, ["root", rootKey(), "wearer", BOT,
-                                     "attachmentPoint", llGetAttached(), "count", count]));
+        sendMetadata(request);
         llSetTimerEvent(0.25);
     }
     timer() {

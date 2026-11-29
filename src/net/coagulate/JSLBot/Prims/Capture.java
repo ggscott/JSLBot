@@ -75,7 +75,9 @@ public final class Capture {
 			long left=deadline-System.nanoTime();
 			if (left<=0) {
 				throw new IllegalStateException("Capture helper metadata unavailable for "+root+
-					"; fresh prim/properties read completed, but authoritative links/faces/text require the explicitly installed helper on a bot-owned editable working copy; nothing was installed");
+					"; fresh prim/properties read completed, but no authenticated helper response arrived. "+
+					"This does not prove the helper is absent or stopped; inspect primTaskList/primScriptRunning and probe or explicitly recover the existing helper. "+
+					"Nothing was installed or changed by this read");
 			}
 			try { wait(Math.max(1,left/1_000_000)); }
 			catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IllegalStateException("Capture interrupted",e); }
