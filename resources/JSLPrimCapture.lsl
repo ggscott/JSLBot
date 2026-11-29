@@ -2,6 +2,7 @@
 integer CHANNEL = -782190;
 key BOT = NULL_KEY;
 key OWNER = NULL_KEY;
+string STARTUP_TOKEN = "";
 string request;
 integer currentLink;
 integer count;
@@ -18,8 +19,11 @@ key linkKey(integer link) {
     if (link == 1 && llGetNumberOfPrims() == 1) return llGetKey();
     return llGetLinkKey(link);
 }
-sendMetadata(string token) {
-    llRegionSayTo(BOT, 0, "JSLPRIM|" + token + "|meta|" +
+privateReply(string message) {
+    if (llGetOwner() == BOT && llGetOwner() == OWNER) llOwnerSay(message);
+}
+sendMetadata(string token, string kind) {
+    privateReply("JSLPRIM|" + token + "|" + kind + "|" +
         llList2Json(JSON_OBJECT, ["root", rootKey(), "wearer", BOT,
                                  "attachmentPoint", llGetAttached(), "count", llGetNumberOfPrims()]));
 }
@@ -68,7 +72,9 @@ default {
         if (OWNER == NULL_KEY) OWNER = llGetOwner();
         BOT = (key)llToLower((string)BOT);
         OWNER = (key)llToLower((string)OWNER);
+        if (llGetOwner() != BOT || llGetOwner() != OWNER) return;
         llListen(CHANNEL, "", BOT, "");
+        if (llStringLength(STARTUP_TOKEN) == 36) sendMetadata(STARTUP_TOKEN, "ready");
     }
     on_rez(integer start) { llResetScript(); }
     changed(integer changes) {
@@ -83,7 +89,7 @@ default {
         if (llStringLength(token) != 36) return;
         string action = llList2String(fields, 2);
         if (action == "probe") {
-            sendMetadata(token);
+            sendMetadata(token, "meta");
             return;
         }
         if (action == "text") {
@@ -101,7 +107,7 @@ default {
                 llSetLinkPrimitiveParamsFast(queryLink, [PRIM_TEXT, llJsonGetValue(json, ["text", "value"]),
                     colour, (float)llJsonGetValue(json, ["text", "alpha"])]);
             }
-            llRegionSayTo(BOT, 0, "JSLPRIMWRITE|" + token + "|" + error);
+            privateReply("JSLPRIMWRITE|" + token + "|" + error);
             return;
         }
         if (action != "capture") return;
@@ -109,7 +115,7 @@ default {
         count = llGetNumberOfPrims();
         currentLink = 1;
         payload = "";
-        sendMetadata(request);
+        sendMetadata(request, "meta");
         llSetTimerEvent(0.25);
     }
     timer() {
@@ -130,7 +136,7 @@ default {
             }
             total = (llStringLength(payload) + chunkSize - 1) / chunkSize;
         }
-        llRegionSayTo(BOT, 0, "JSLPRIM|" + request + "|data|" + (string)currentLink +
+        privateReply("JSLPRIM|" + request + "|data|" + (string)currentLink +
             "|" + (string)part + "|" + (string)total + "|" + llGetSubString(payload, part * chunkSize, part * chunkSize + chunkSize - 1));
         ++part;
         if (part >= total) { payload = ""; ++currentLink; }

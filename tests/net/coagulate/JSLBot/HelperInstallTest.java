@@ -24,7 +24,10 @@ class HelperInstallTest {
 		boolean createReply=true,failCompile,changeSessionOnCreate,running;
 		boolean stateReply=true,udpReply,helperReply=true,wrongReplyItem,wrongProbeWearer,changeProbePoint;
 		boolean xmlChatReply,wrongProbeSource,wrongProbeToken;
+		boolean startupReply=true,staleStartupToken,startupAsMetadata;
+		int chatType=8;
 		Regional replyRegion;
+		Regional startupRegion;
 		int newMask=0xe000,uploads;
 		LLSDMap request;
 		byte[] source;
@@ -84,14 +87,14 @@ class HelperInstallTest {
 			if (xmlChatReply) {
 				LLSDMap body=new LLSDMap(),chat=new LLSDMap(); LLSDArray blocks=new LLSDArray();
 				chat.put("SourceID",new LLSDUUID(new LLUUID(from)));
-				chat.put("Message",new LLSDString(text)); chat.put("ChatType",new LLSDInteger(1));
+				chat.put("Message",new LLSDString(text)); chat.put("ChatType",new LLSDInteger(chatType));
 				blocks.add(chat); body.put("ChatData",blocks);
 				try { chatFromSimulatorXMLImmediate(new XMLEvent(client,region,body,"ChatFromSimulator")); }
 				catch (IOException e) { throw new IllegalStateException(e); }
 			} else {
 				ChatFromSimulator reply=new ChatFromSimulator();
 				reply.bchatdata.vsourceid=new LLUUID(from); reply.bchatdata.vmessage=new Variable2(text);
-				reply.bchatdata.vchattype=new U8(1);
+				reply.bchatdata.vchattype=new U8(chatType);
 				chatFromSimulatorUDPImmediate(new UDPEvent(client,region,reply,"ChatFromSimulator"));
 			}
 		}
@@ -99,6 +102,18 @@ class HelperInstallTest {
 			uploads++; this.request=request; this.source=source.clone();
 			if (failCompile) { throw new IOException("Script compilation failed: syntax error"); }
 			running=true;
+			var nonce=java.util.regex.Pattern.compile("(?m)^string STARTUP_TOKEN = \"([^\"]+)\";")
+				.matcher(new String(source,StandardCharsets.UTF_8));
+			assertTrue(nonce.find()); InventoryHandoff.id(nonce.group(1));
+			if (startupReply) {
+				String token=staleStartupToken?UUID.randomUUID().toString():nonce.group(1);
+				Regional previous=replyRegion;
+				try {
+					if (startupRegion!=null) { replyRegion=startupRegion; }
+					helperMessage("JSLPRIM|"+token+"|"+(startupAsMetadata?"meta":"ready")+"|"+Layout.JSON.toJson(
+						new Capture.Meta(HudReadTest.ROOT,HudReadTest.WEARER,38,1)));
+				} finally { replyRegion=previous; }
+			}
 			LLSDMap result=new LLSDMap(); result.put("state",new LLSDString("complete")); result.put("compiled",new LLSDBoolean(true));
 			return result;
 		}
@@ -147,6 +162,7 @@ class HelperInstallTest {
 		String source=new String(service.source,StandardCharsets.UTF_8);
 		assertTrue(source.contains("key BOT = \""+HudReadTest.WEARER.toLowerCase(Locale.ROOT)+"\";"));
 		assertTrue(source.contains("key OWNER = \""+HudReadTest.WEARER.toLowerCase(Locale.ROOT)+"\";"));
+		assertTrue(result.contains("startup/listener acknowledgement verified"));
 		assertTrue(service.sent.stream().anyMatch(m->m instanceof GetScriptRunning));
 		assertEquals(0,service.client.inventory.queries);
 	}
@@ -203,7 +219,45 @@ class HelperInstallTest {
 		String source=new String(service.source,StandardCharsets.UTF_8);
 		assertTrue(source.contains("key BOT = \""+HudReadTest.WEARER.toLowerCase(Locale.ROOT)+"\";"));
 		assertTrue(source.contains("BOT = (key)llToLower((string)BOT);"));
+		assertTrue(source.contains("llOwnerSay(message)")); assertFalse(source.contains("llRegionSayTo"));
+		assertTrue(source.indexOf("llListen(CHANNEL")<source.indexOf("sendMetadata(STARTUP_TOKEN, \"ready\")"));
+		assertTrue(result.contains("startup/listener acknowledgement verified"));
 		assertEquals(1,service.captureHUD(HudReadTest.ROOT,"expanded").primCount());
+	}
+	@Test void startupMustMatchThisCompilationSourceRegionAndReadyKindWithoutRetrying() throws Exception {
+		for (int mode=0;mode<6;mode++) {
+			Service service=fixture(); service.xmlChatReply=mode%2==0;
+			service.items.add(script(SCRIPT,"JSLPrimCapture",0x7fffffff));
+			service.startupReply=mode!=0; service.staleStartupToken=mode==1; service.startupAsMetadata=mode==2;
+			service.wrongProbeSource=mode==3;
+			if (mode==4) { service.startupRegion=new Circuit(service.client,"127.0.0.1",0,2L,null).regional(); }
+			if (mode==5) { service.chatType=1; }
+			String error=assertThrows(IOException.class,()->service.recoverHelper(HudReadTest.ROOT,SCRIPT,true,true)).getMessage();
+			assertTrue(service.running); assertEquals(1,service.uploads);
+			assertEquals(1,service.items.size());
+			assertTrue(error.contains("no creation/removal/retry"));
+			if (mode==0||mode==1||mode==3||mode==4) { assertTrue(error.contains("startup/listener acknowledgement unavailable")); }
+			if (mode==1) { assertTrue(error.contains("matchingToken=0")); }
+			if (mode==3) { assertTrue(error.contains("wrongSource=1")); }
+			if (mode==4) { assertTrue(error.contains("wrongRegion=1")); }
+			if (mode==5) { assertTrue(error.contains("not private owner-say")); }
+			assertFalse(service.sent.stream().anyMatch(m->m instanceof RezScript||m instanceof RemoveTaskInventory||m instanceof ScriptReset));
+			service.wrongProbeSource=false; service.replyRegion=null;
+			assertEquals(1,service.probeHelper(HudReadTest.ROOT).count());
+		}
+	}
+	@Test void eachConfirmedRecoveryGetsAFreshStartupNonceDistinctFromItsProbe() throws Exception {
+		Service service=fixture(); service.items.add(script(SCRIPT,"JSLPrimCapture",0x7fffffff));
+		Set<String> nonces=new HashSet<>();
+		for (int i=0;i<2;i++) {
+			assertTrue(service.recoverHelper(HudReadTest.ROOT,SCRIPT,true,true).contains("startup/listener acknowledgement verified"));
+			var nonce=java.util.regex.Pattern.compile("(?m)^string STARTUP_TOKEN = \"([^\"]+)\";")
+				.matcher(new String(service.source,StandardCharsets.UTF_8));
+			assertTrue(nonce.find()); assertTrue(nonces.add(nonce.group(1)));
+			ChatFromViewer probe=(ChatFromViewer)service.sent.stream().filter(m->m instanceof ChatFromViewer).reduce((a,b)->b).orElseThrow();
+			assertNotEquals(nonce.group(1),PrimTracking.string(probe.bchatdata.vmessage.value).split("\\|")[1]);
+		}
+		assertEquals(2,service.uploads); assertEquals(1,service.items.size());
 	}
 	@Test void compiledRunningAndAuthenticatedResponseAreSeparateRequirements() throws Exception {
 		Service service=fixture(); service.stateReply=false;

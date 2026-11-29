@@ -190,14 +190,9 @@ public final class Circuit extends Thread implements Closeable {
 			lastacks=new Date();
 		}
 		
-		int acksize=0;
-		// acks are 4 bytes each plus a byte 'counter'
-		if (!sending.isEmpty()) {
-			acksize=(4*sending.size())+1;
-			p.setAck(true);
-		}
-		// claim message+ack size
-		@Nonnull final ByteBuffer buffer=ByteBuffer.allocate(p.size()+acksize);
+		p.setAck(!sending.isEmpty());
+		// ACKs are appended after optional zero coding, never reserved in the message buffer.
+		@Nonnull final ByteBuffer buffer=ByteBuffer.allocate(p.size());
 		if (buffer.capacity()>1500) {
 			log.log(Level.WARNING,"Message size is {0} which is quite large",buffer.capacity());
 		}

@@ -43,4 +43,19 @@ class CaptureTest {
 		c.receiveChat(LayoutTest.ROOT.toUpperCase(java.util.Locale.ROOT),meta,true,true,1);
 		assertEquals(1,c.awaitMetadata(1).count());
 	}
+	@Test void privateStartupRequiresAFreshReadyFrameAndDoesNotRetainItsNonceInDiagnostics() {
+		Capture c=new Capture(LayoutTest.ROOT,TOKEN,true);
+		String payload=Layout.JSON.toJson(new Capture.Meta(LayoutTest.ROOT,LayoutTest.ROOT,31,1));
+		c.receiveChat(LayoutTest.ROOT,"JSLPRIM|old-compilation|ready|"+payload,true,false,8);
+		String error=assertThrows(IllegalStateException.class,()->c.awaitMetadata(1)).getMessage();
+		assertTrue(error.contains("startup/listener acknowledgement unavailable"));
+		assertTrue(error.contains("rootOwnerSay=1")); assertTrue(error.contains("matchingToken=0"));
+		assertFalse(error.contains(TOKEN)); assertFalse(error.contains("old-compilation"));
+		c.receiveChat(LayoutTest.ROOT,"JSLPRIM|"+TOKEN+"|ready|"+payload,true,true,8);
+		assertEquals(1,c.awaitMetadata(1).count());
+		Capture probe=new Capture(LayoutTest.ROOT,TOKEN);
+		probe.receiveChat(LayoutTest.ROOT,"JSLPRIM|"+TOKEN+"|ready|"+payload,true,false,8);
+		assertThrows(IllegalStateException.class,()->probe.awaitMetadata(1));
+		assertNull(probe.metadata());
+	}
 }

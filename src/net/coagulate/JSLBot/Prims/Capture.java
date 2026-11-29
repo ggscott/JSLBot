@@ -11,27 +11,34 @@ public final class Capture {
 	public record Meta(String root,String wearer,int attachmentPoint,int count) {
 		public Meta { root=Layout.uuid(root); wearer=Layout.uuid(wearer); }
 	}
-	private final String root,token;
+	private final String root,token,metadataKind;
 	private final Map<Integer,Map<Integer,String>> chunks=new HashMap<>();
 	private final Map<Integer,Integer> sizes=new HashMap<>();
 	private Meta meta;
 	private String error;
 	private int bytes;
-	private int rootChatUDP,rootChatLLSD,rootDebug,rootProtocol,matchingToken,wrongSource,wrongRegion;
-	public Capture(String root,String token) { this.root=Layout.uuid(root); this.token=token; }
+	private int rootChatUDP,rootChatLLSD,rootOwnerSay,rootDebug,rootProtocol,matchingToken,wrongSource,wrongRegion;
+	public Capture(String root,String token) { this(root,token,false); }
+	public Capture(String root,String token,boolean startup) {
+		this.root=Layout.uuid(root); this.token=token; metadataKind=startup?"ready":"meta";
+	}
 	public synchronized void receiveChat(String source,String message,boolean sameRegion,boolean xml,int type) {
 		boolean fromRoot=root.equalsIgnoreCase(source),matches=message.startsWith("JSLPRIM|"+token+"|");
 		if (!fromRoot&&!matches) { return; }
 		if (!sameRegion) { wrongRegion++; return; }
 		if (!fromRoot) { wrongSource++; return; }
 		if (xml) { rootChatLLSD++; } else { rootChatUDP++; }
+		if (type==8) { rootOwnerSay++; }
 		if (type==6) { rootDebug++; }
 		if (message.startsWith("JSLPRIM|")) { rootProtocol++; }
 		if (matches) { matchingToken++; }
+		if ("ready".equals(metadataKind)&&matches&&type!=8) {
+			error="Helper startup acknowledgement was not private owner-say"; notifyAll(); return;
+		}
 		accept(source,message);
 	}
 	private String transport() {
-		return "transport{rootChatUDP="+rootChatUDP+", rootChatLLSD="+rootChatLLSD+", rootDebug="+rootDebug+
+		return "transport{rootChatUDP="+rootChatUDP+", rootChatLLSD="+rootChatLLSD+", rootOwnerSay="+rootOwnerSay+", rootDebug="+rootDebug+
 			", rootProtocol="+rootProtocol+", matchingToken="+matchingToken+", wrongSource="+wrongSource+
 			", wrongRegion="+wrongRegion+"}";
 	}
@@ -39,14 +46,14 @@ public final class Capture {
 		if (!root.equalsIgnoreCase(source)||!message.startsWith("JSLPRIM|"+token+"|")) { return false; }
 		try {
 			String[] parts=message.split("\\|",7);
-			if ("meta".equals(parts[2])) {
-				Meta received=Layout.parse(message.substring(("JSLPRIM|"+token+"|meta|").length()),Meta.class);
+			if (metadataKind.equals(parts[2])) {
+				Meta received=Layout.parse(message.substring(("JSLPRIM|"+token+"|"+metadataKind+"|").length()),Meta.class);
 				if (!root.equals(received.root)||received.count<1||received.count>256) {
 					throw new IllegalArgumentException("Invalid helper root/count");
 				}
 				if (meta!=null&&!meta.equals(received)) { throw new IllegalArgumentException("Changed helper metadata"); }
 				meta=received;
-			} else if ("data".equals(parts[2])) {
+			} else if ("data".equals(parts[2])&&"meta".equals(metadataKind)) {
 				int link=Integer.parseInt(parts[3]),part=Integer.parseInt(parts[4]),total=Integer.parseInt(parts[5]);
 				if (link<1||link>256||total<1||total>64||part<0||part>=total||parts.length!=7) {
 					throw new IllegalArgumentException("Invalid capture chunk");
@@ -91,6 +98,12 @@ public final class Capture {
 		while (meta==null&&error==null) {
 			long left=deadline-System.nanoTime();
 			if (left<=0) {
+				if ("ready".equals(metadataKind)) {
+					throw new IllegalStateException("Helper startup/listener acknowledgement unavailable for "+root+
+						"; no authenticated ready frame for this compilation nonce. "+transport()+
+						"; compilation and running state do not prove initialization/listener execution or private reply delivery. "+
+						"The existing helper may already be updated; no automatic reupload, installation or removal");
+				}
 				throw new IllegalStateException("Capture helper metadata unavailable for "+root+
 					"; fresh prim/properties read completed, but no authenticated helper response arrived. "+
 					"This does not prove the helper is absent or stopped; inspect primTaskList/primScriptRunning and probe or explicitly recover the existing helper. "+
