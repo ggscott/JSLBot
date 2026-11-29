@@ -71,7 +71,12 @@ public class Prims extends Handler {
 	public record Options(boolean execute,boolean confirmTopology,boolean confirmDelete,boolean pauseScripts) {
 		public static Options preview() { return new Options(false,false,false,false); }
 	}
-	public record ApplyResult(boolean preview,List<Layout.Change> changes,Layout.Snapshot snapshot,List<String> requiredConfirmations) {}
+	public record ApplyResult(boolean preview,List<Layout.Change> changes,Layout.Snapshot snapshot,
+	                          List<String> requiredConfirmations,List<String> executionBlockers) {
+		public ApplyResult(boolean preview,List<Layout.Change> changes,Layout.Snapshot snapshot,List<String> requiredConfirmations) {
+			this(preview,changes,snapshot,requiredConfirmations,List.of());
+		}
+	}
 	public record RezResult(boolean preview,String uuid,String result) {}
 	private record Paused(String prim,String item) {}
 	public Prims(JSLBot bot,Configuration config) {
@@ -1142,7 +1147,19 @@ public class Prims extends Handler {
 	}
 	public synchronized ApplyResult apply(Layout.Snapshot baseline,Layout.Document layout,Options options) {
 		if (!options.execute()) { return applyInternal(baseline,layout,options); }
+		requireAppendSupported(baseline,Layout.diff(baseline,layout).stream().filter(c->c.action().equals("add")).count());
 		return withSession(()->applyInternal(baseline,layout,options));
+	}
+	private static List<String> appendBlockers(Layout.Snapshot baseline,long additions) {
+		if (additions==0||baseline.primCount()==1&&additions==1) { return List.of(); }
+		return List.of("Protected append unsupported: ObjectLink has no desired link index; insertion into an existing "+
+		               "multi-prim root or sequential additions cannot be proven to preserve existing/requested indices. "+
+		               "Only one child linked to a standalone single-prim root is supported. Confirmations cannot override "+
+		               "this block; no script pause, rez or topology mutation has started.");
+	}
+	private static void requireAppendSupported(Layout.Snapshot baseline,long additions) {
+		List<String> blockers=appendBlockers(baseline,additions);
+		if (!blockers.isEmpty()) { throw new IllegalArgumentException(String.join("; ",blockers)); }
 	}
 	private <T> T withSession(java.util.function.Supplier<T> operation) {
 		String old=operationSession.get(),current=bot.getSession().toUUIDString();
@@ -1153,12 +1170,15 @@ public class Prims extends Handler {
 	}
 	private ApplyResult applyInternal(Layout.Snapshot baseline,Layout.Document layout,Options options) {
 		List<Layout.Change> changes=Layout.diff(baseline,layout);
+		long additions=changes.stream().filter(c->c.action().equals("add")).count();
+		List<String> blockers=appendBlockers(baseline,additions);
 		boolean topology=changes.stream().anyMatch(c->!c.action().equals("update"));
 		List<String> confirmations=new ArrayList<>();
 		if (!changes.isEmpty()) { confirmations.add("execute true"); }
 		if (topology) { confirmations.add("confirmTopology true"); confirmations.add("pauseScripts true"); }
 		if (changes.stream().anyMatch(c->c.action().equals("remove"))) { confirmations.add("confirmDelete true"); }
-		if (!options.execute()) { return new ApplyResult(true,changes,baseline,List.copyOf(confirmations)); }
+		if (!options.execute()) { return new ApplyResult(true,changes,baseline,List.copyOf(confirmations),blockers); }
+		requireAppendSupported(baseline,additions);
 		if (changes.isEmpty()) { return new ApplyResult(false,changes,baseline,List.of()); }
 		if (topology) { require(options.confirmTopology(),"confirmTopology"); require(options.pauseScripts(),"pauseScripts"); }
 		for (Layout.Change c: changes) {
@@ -1179,6 +1199,7 @@ public class Prims extends Handler {
 		String trashFolder=plannedRemovals.isEmpty()?null:((Inventory)bot.getHandler("Inventory")).folderForType(14).toUUIDString();
 		Layout.Snapshot current=captureHUD(baseline.root(),baseline.runtimeState());
 		checkBaseline(baseline,current);
+		requireAppendSupported(current,additions);
 		Regional region=bot.getRegional();
 		if (topology&&current.attachmentPoint()!=0) { throw new IllegalArgumentException("Structural apply requires a rezzed editable copy"); }
 		for (Layout.Change change: changes) {
@@ -1369,12 +1390,18 @@ public class Prims extends Handler {
 		return "Prim properties read back and verified";
 	}
 	public synchronized String linkExisting(Layout.Snapshot baseline,String child,Options options) {
-		if (!options.execute()) { return "Preview: link standalone prim "+child+" to root "+baseline.root()+" and verify append ordering"; }
+		List<String> blockers=appendBlockers(baseline,1);
+		if (!options.execute()) {
+			if (!blockers.isEmpty()) { return "BLOCKED preview: "+String.join("; ",blockers); }
+			return "Preview: link standalone prim "+child+" to single-prim root "+baseline.root()+" at link 2; verify root/child identities";
+		}
+		requireAppendSupported(baseline,1);
 		return withSession(()->linkExistingInternal(baseline,child,options));
 	}
 	private String linkExistingInternal(Layout.Snapshot baseline,String child,Options options) {
 		require(options.confirmTopology(),"confirmTopology"); require(options.pauseScripts(),"pauseScripts");
 		Layout.Snapshot before=captureHUD(baseline.root(),baseline.runtimeState()); checkBaseline(baseline,before);
+		requireAppendSupported(before,1);
 		if (before.attachmentPoint()!=0) { throw new IllegalArgumentException("Linking requires a rezzed copy"); }
 		Regional region=bot.getRegional(); ObjectData root=editable(region,baseline.root()),p=editable(region,child);
 		if (p==root||p.primState.parentId()!=0||region.getObjects().stream().anyMatch(id->{

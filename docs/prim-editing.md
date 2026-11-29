@@ -333,7 +333,11 @@ Direct geometry/name/description patches can use `primSet target <UUID> file "C:
 
 Structural apply additionally requires `confirmTopology true`; removals require `confirmDelete true`. It rejects structure changes on worn attachments: construct an explicitly rezzed editable copy. New layout prim positions/rotations are root-relative; `primRez` specifications are world-space. New links must be consecutive requested postconditions, not assumed packet-assigned numbers.
 
-The root UUID and existing source-addressed links are protected. Layout removal cannot touch links 1..78 (or all existing links in a smaller baseline); only trailing unprotected children may be removed. Every topology change re-reads the map before proceeding. Safe standalone linking uses `primLink baseline ... child <UUID> execute true confirmTopology true pauseScripts true`. `primDelink baseline ... link <final-child-link> execute true confirmTopology true pauseScripts true` is restricted to the final child and intentionally leaves runtime scripts paused for explicit review/recovery.
+**Protected append is blocked before any script pause, rez or topology send.** `hudApply` preview retains the declarative diff but exposes nonempty `executionBlockers` for additions to a multi-prim baseline or multiple sequential additions. `execute`, `confirmTopology` and `pauseScripts` cannot override this block. `hudDiff` is only a declarative comparison, not proof that its topology is executable. Position-only updates are unaffected.
+
+The [ObjectLink message](https://wiki.secondlife.com/wiki/ObjectLink) has agent/session and object local IDs, but no requested index. The pinned [official viewer sends only selected roots](https://github.com/secondlife/viewer/blob/cf5868712b8a6cad93f7bdca550206a318f6c7fa/indra/newview/llselectmgr.cpp#L5185-L5198); its [packet-splitting code repeats the first root](https://github.com/secondlife/viewer/blob/cf5868712b8a6cad93f7bdca550206a318f6c7fa/indra/newview/llselectmgr.cpp#L5834-L5877), not an ordered list of existing children. [llCreateLink explicitly inserts at link 2](https://wiki.secondlife.com/wiki/LlCreateLink#Specification). That LSL specification alone does not prove identical simulator handling of viewer ObjectLink, but no supported protected-index append is established. A post-send mismatch check would discover damage too late.
+
+The root UUID and existing source-addressed links are protected. Layout removal cannot touch links 1..78 (or all existing links in a smaller baseline); only trailing unprotected children may be removed. Every topology change re-reads the map before proceeding. `primLink baseline ... child <UUID> execute true confirmTopology true pauseScripts true` is supported only for one standalone child and a standalone single-prim root (resulting links 1/2), with fresh identity/permission checks and unchanged post-send verification. Multi-prim `primLink` previews explicitly say `BLOCKED`. `primDelink baseline ... link <final-child-link> execute true confirmTopology true pauseScripts true` is restricted to the final child and intentionally leaves runtime scripts paused for explicit review/recovery.
 
 Apply checks the baseline against fresh measured state before writing. Explicit script pausing records originally running task scripts, excludes the capture helper, and restores changed running states only after postconditions pass. A mismatch/timeout/compile failure stops the operation; it is not atomic and there is no promised rollback. Partial errors report created UUIDs, observed link maps and scripts still needing recovery. Do not blindly retry rez, no-copy transfer, derez, or topology after a timeout.
 
@@ -367,16 +371,18 @@ Only document these proposed links/names; they are not implemented equipment com
 | 81 | `Equipment.menu Armor` | Armor plate |
 | 82 | `Equipment.menu Accessory` | Accessory plate |
 
-Create four `add` edits with those links/names, `uuid: null`, and **measured** root-relative `position`, `rotation` and `scale`. Use a box shape (default for new prims), then face texture/UV patches from real art UUIDs. For example, the Weapon edit has this deliberately unbound planning form:
+Four `add` edits with those links/names, `uuid: null`, and **measured** root-relative transforms express a design only: adding 79..82 to the existing 78-prim HUD is blocked. Do not execute an old geometry-only preflight or interpret consecutive link numbers as an insertion mechanism. Keep actual button names inactive until separately approved runtime integration. For example, the Weapon edit has this deliberately unbound planning form:
 
 ```json
 {"action":"add","link":80,"uuid":null,"name":"Equipment.menu Weapon",
  "position":null,"rotation":null,"scale":null,"shape":null,"faces":[],"text":null}
 ```
 
-It intentionally fails validation until measurements replace all required null transforms/scale. Build the analogous background/Armor/Accessory entries at 79/81/82; append any extra measured panel prims after them. Category labels, hex outlines and honeycomb detailing can be baked into manually uploaded texture art. No texture upload, invented dimensions or actual equipment geometry is performed by this module.
+It intentionally fails validation until measurements replace all required null transforms/scale. Analogous background/Armor/Accessory design entries use 79/81/82, but remain non-executable protected topology. Category labels, hex outlines and honeycomb detailing can be baked into manually uploaded texture art. No texture upload, invented dimensions or actual equipment geometry is performed by this module.
 
 Keep links 1..78 and popup links 62..78 unchanged. `Equipment.menu` and equipment item/texture state are proposed GPHUD-side contracts, not implemented server APIs. Runtime layout, minimization/fading and popup anchoring still require separate HUD work.
+
+A separately authorized disposable linkset control could observe the current grid's viewer ObjectLink behavior before considering a narrowly verified approach; it is not authorization to test on the HUD or a universal append guarantee. Rebuilding/relinking protected children, migrating script link references, or using a separately coordinated equipment object are materially different approaches requiring review. None is an automatic fallback, and this module provides no bypass for protected append.
 
 ## Verification boundary
 
