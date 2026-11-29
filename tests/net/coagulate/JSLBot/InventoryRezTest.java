@@ -33,6 +33,12 @@ class InventoryRezTest {
 			var update=new ObjectUpdate(); update.bobjectdata=List.of(data);
 			objects().objectUpdateUDPImmediate(new UDPEvent(client,client.region,update,"ObjectUpdate"));
 		}
+		void platform(int local,String uuid,int parent,Layout.Vec position,Layout.Rotation rotation) {
+			update(local,uuid,parent,9,position,rotation);
+			var data=geometry.get(local); data.vscale=new LLVector3(4,4,.2f);
+			PrimPackets.shape(data,PrimPackets.boxShape()); data.vextraparams.value=new byte[]{0};
+			deliver(data);
+		}
 		@Override protected void send(Regional region,Message message) {
 			sent.add(message);
 			if (message instanceof RequestMultipleObjects request) {
@@ -86,8 +92,8 @@ class InventoryRezTest {
 		assertEquals(0,f.service.rezCount());
 		assertThrows(IllegalArgumentException.class,()->f.service.rezInventory(InventoryHandoffTest.ITEM,null,2,true,false));
 		assertEquals(0,f.service.rezCount());
-		assertThrows(IllegalArgumentException.class,()->f.service.inventoryRezCommand(null,InventoryHandoffTest.ITEM,null,null,null,null,"true","true"));
-		assertThrows(IllegalArgumentException.class,()->f.service.inventoryRezCommand(null,InventoryHandoffTest.ITEM,"2","130",null,null,null,null));
+		assertThrows(IllegalArgumentException.class,()->f.service.inventoryRezCommand(null,InventoryHandoffTest.ITEM,null,null,null,null,null,"true","true"));
+		assertThrows(IllegalArgumentException.class,()->f.service.inventoryRezCommand(null,InventoryHandoffTest.ITEM,"2",null,"130",null,null,null,null));
 	}
 	@Test void freshInventoryPermissionsAndWornOrLateWornSourcesAreRejected() throws Exception {
 		var f=fixture();
@@ -214,6 +220,57 @@ class InventoryRezTest {
 			};
 			String failure=assertThrows(IOException.class,()->f.service.rezInventory(InventoryHandoffTest.ITEM,null,2,true,true)).getMessage();
 			assertTrue(failure.contains(InventoryHandoffTest.COPY)); assertEquals(1,f.service.rezCount());
+		}
+	}
+	@Test void surfacePreviewAndSingleRezTargetFreshExistingPlatformWithoutEditingIt() throws Exception {
+		var f=fixture();
+		f.service.platform(20,HudReadTest.ROOT,0,new Layout.Vec(130,139,900),new Layout.Rotation(0,0,0,1));
+		var before=f.bot.region.getObject(20).primState;
+		String preview=f.service.rezInventory(InventoryHandoffTest.ITEM,null,2,HudReadTest.ROOT,false,false);
+		assertTrue(preview.contains("verified box surface")); assertTrue(preview.contains("\"contact\""));
+		assertEquals(0,f.service.rezCount());
+		assertTrue(f.service.rezInventory(InventoryHandoffTest.ITEM,null,2,HudReadTest.ROOT,true,true).contains("links 2"));
+		var packet=(RezObject)f.service.sent.stream().filter(p->p instanceof RezObject).findFirst().orElseThrow();
+		ByteBuffer wire=ByteBuffer.allocate(packet.size()); packet.writeBytes(wire); wire.flip();
+		var decoded=new RezObject(); decoded.readBytes(wire);
+		assertEquals(new LLUUID(HudReadTest.ROOT),decoded.brezdata.vraytargetid);
+		assertEquals(901.1,decoded.brezdata.vraystart.z,.0001); assertEquals(899.1,decoded.brezdata.vrayend.z,.0001);
+		assertEquals(0,decoded.brezdata.vbypassraycast.value); assertEquals(0,decoded.brezdata.vrayendisintersection.value);
+		assertEquals(before.position(),f.bot.region.getObject(20).primState.position());
+		assertEquals(before.scale(),f.bot.region.getObject(20).primState.scale()); assertEquals(1,f.service.rezCount());
+		assertTrue(f.service.sent.stream().allMatch(m->m instanceof RequestMultipleObjects||m instanceof ObjectSelect||
+			m instanceof ObjectDeselect||m instanceof AgentDataUpdateRequest||m instanceof RezObject));
+	}
+	@Test void surfaceRequiresKnownPlainGeometryAndStillRejectsWornSource() throws Exception {
+		var f=fixture();
+		assertThrows(IllegalArgumentException.class,()->f.service.rezInventory(InventoryHandoffTest.ITEM,null,2,HudReadTest.ROOT,true,true));
+		f.service.platform(20,HudReadTest.ROOT,0,new Layout.Vec(130,139,900),new Layout.Rotation(0,0,0,1));
+		f.service.geometry.get(20).vextraparams.value=new byte[]{1,0,0};
+		assertThrows(IllegalArgumentException.class,()->f.service.rezInventory(InventoryHandoffTest.ITEM,null,2,HudReadTest.ROOT,true,true));
+		f.service.geometry.get(20).vextraparams.value=new byte[]{0};
+		f.service.root(InventoryHandoffTest.COPY,42,38,HudReadTest.WEARER,InventoryHandoffTest.ITEM);
+		assertTrue(assertThrows(IllegalArgumentException.class,
+			()->f.service.rezInventory(InventoryHandoffTest.ITEM,null,2,HudReadTest.ROOT,true,true)).getMessage().contains("currently worn"));
+		assertEquals(0,f.service.rezCount());
+	}
+	@Test void changedSurfaceGeometryBeforeSendCannotUseStalePreview() throws Exception {
+		for (boolean extra:List.of(false,true)) {
+			var f=fixture();
+			f.service.platform(20,HudReadTest.ROOT,0,new Layout.Vec(130,139,900),new Layout.Rotation(0,0,0,1));
+			f.bot.inventory=new InventoryHandoffTest.FakeInventory(f.bot,HudReadTest.config()) {
+				@Override public TaskInventory.Item refreshPrimItem(LLUUID id) throws IOException {
+					TaskInventory.Item result=super.refreshPrimItem(id);
+					if (queries==2) {
+						if (extra) {
+							f.service.geometry.get(20).vextraparams.value=new byte[]{1,0,0};
+							f.service.deliver(f.service.geometry.get(20));
+						} else { f.service.platform(20,HudReadTest.ROOT,0,new Layout.Vec(130,139,900.1),new Layout.Rotation(0,0,0,1)); }
+					}
+					return result;
+				}
+			};
+			assertThrows(IOException.class,()->f.service.rezInventory(InventoryHandoffTest.ITEM,null,2,HudReadTest.ROOT,true,true));
+			assertEquals(0,f.service.rezCount());
 		}
 	}
 }

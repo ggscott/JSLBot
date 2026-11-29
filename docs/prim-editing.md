@@ -123,7 +123,71 @@ start. Only standard 256m regions are supported. Coordinates describe the ray,
 and may shift the root for the inventory object's bounds. Inspect the preview;
 do not reuse stale chair coordinates after the avatar moves.
 
-Readback requires one newly selected standalone root within 5m of the ray end,
+### Existing platform surface placement
+
+A terrain-directed ray at sky-platform height may be rejected with
+`RezPositionNotFound`; do not repeat it blindly or assume it targets the floor.
+Use an explicitly identified existing surface instead. No platform, seat,
+attachment or script is edited by this path.
+
+Select the actual platform prim in the viewer and copy its UUID, then use the
+read-only `primRead target <platform-prim-UUID>`. Do not substitute an old control
+cube, a name guess, or a bounding box inferred from a screenshot. Check fresh
+geometry: pcode 9, a complete standalone/linked in-world parent chain, and
+`noExtraParams: true`. The target must be an uncut, unsheared, unhollowed
+ordinary box, with its local +Z face facing world +Z. Mesh/sculpt/extra-parameter,
+tilted, missing and attachment surfaces are deliberately unsupported. For a
+linked child, `state.position` is local: inspect ancestors with
+`primRead target local:<parentId>` until parent 0; do not treat child coordinates
+as region coordinates. The command itself refreshes and composes this chain.
+Surface ownership/Modify is not required to use it as a ray target; land rez
+permissions still apply.
+
+After separately managing/confirming that the inventory source is unworn:
+
+```text
+inventoryRez item <unworn-inventory-object-UUID> expectedLinks 78 surface <platform-prim-UUID>
+```
+
+This preview computes a contact **on that measured top plane** at 2m east of the
+fresh avatar world position. It refuses a point outside the top or within 5cm
+of an edge; it does not automatically choose another surface. The contact must
+be within 5m and at least 0.5m horizontally from the avatar. If necessary,
+explicit `x`, `y`, `z` select a different region contact on the verified top
+(within 1mm plane tolerance), not arbitrary sky coordinates. For an upright,
+unparented box its top Z is `position.z + scale.z/2`; linked/yaw-rotated boxes
+require the composed world transform.
+
+```text
+inventoryRez item <unworn-inventory-object-UUID> expectedLinks 78 surface <platform-prim-UUID> x <contact-X> y <contact-Y> z <top-Z>
+```
+
+The preview includes `target`, `contact`, `start` and `end`. The packet matches
+the [viewer's object-targeted drop](https://github.com/secondlife/viewer/blob/cf5868712b8a6cad93f7bdca550206a318f6c7fa/indra/newview/lltooldraganddrop.cpp#L2524-L2527):
+`RayTargetID` is the chosen prim, `BypassRaycast=0`,
+`RayEndIsIntersection=false`, and the ray extends through the contact
+([packet construction](https://github.com/secondlife/viewer/blob/cf5868712b8a6cad93f7bdca550206a318f6c7fa/indra/newview/lltooldraganddrop.cpp#L1880-L1949)).
+Here it starts 1m above the contact and ends 1m below. The simulator still
+raycasts/positions the copied object; a preview is not live rez success.
+Immediately before submission, source/worn checks and the surface's identity,
+shape, size, pose, parent chain and extra-parameter status are rechecked. A
+changed surface aborts; no bypass, automatic retarget or retry occurs.
+
+Only after inspecting a successful preview and obtaining explicit live
+authorization, repeat that exact selection with `execute true confirmRez true`:
+
+```text
+inventoryRez item <unworn-inventory-object-UUID> expectedLinks 78 surface <platform-prim-UUID> execute true confirmRez true
+```
+
+Use one live operator and inspect for any created copy before a separately
+authorized retry. The API overload adds the surface UUID before the two
+booleans: `rezInventory(item, optionalContact, expectedLinks, surfaceUUID,
+execute, confirmRez)`. Omitting `surface` preserves the original ground path;
+neither path edits existing surface objects.
+
+Readback requires one newly selected standalone root within 5m of the ground-ray
+end or verified surface contact,
 new local/UUID identities, a fresh `ObjectProperties` owner/Modify/source-name
 check and exactly the expected number of new linkset members, quiet for 750ms.
 Zero owner fields in object updates are not treated as permission denials.

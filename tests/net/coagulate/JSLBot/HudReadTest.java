@@ -182,6 +182,16 @@ class HudReadTest {
 		var result=com.google.gson.JsonParser.parseString(f.prims.primFindCommand(f.event(),ROOT)).getAsJsonObject();
 		assertEquals(OWNER,result.get("owner").getAsString()); assertEquals(rawOwner,result.get("updateOwner").getAsString());
 		assertEquals("ObjectProperties",result.get("propertiesSource").getAsString());
+		assertTrue(result.get("noExtraParams").getAsBoolean());
+		// Insert one extra parameter at the compressed count byte, retaining the same primitive shape.
+		byte[] withExtra=new byte[data.vdata.value.length+6];
+		System.arraycopy(data.vdata.value,0,withExtra,0,88);
+		withExtra[88]=1; withExtra[89]=0x30;
+		System.arraycopy(data.vdata.value,89,withExtra,95,data.vdata.value.length-89);
+		data.vdata.value=withExtra;
+		((net.coagulate.JSLBot.Handlers.Objects)f.bot.getHandler("Objects")).objectUpdateCompressedUDPImmediate(
+			new UDPEvent(f.bot,f.bot.region,packet,"ObjectUpdateCompressed"));
+		assertFalse(f.bot.region.getObject(42).noExtraParams);
 		var request=net.coagulate.JSLBot.Prims.PrimPackets.propertiesFamily(
 			new net.coagulate.JSLBot.Prims.PrimPackets.Identity(WEARER,ROOT),ROOT);
 		assertEquals(ROOT,request.bobjectdata.vobjectid.toUUIDString()); assertEquals(0,request.bobjectdata.vrequestflags.value);

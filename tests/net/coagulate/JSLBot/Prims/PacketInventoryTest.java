@@ -10,6 +10,32 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class PacketInventoryTest {
 	static PrimPackets.Identity identity() { return new PrimPackets.Identity(LayoutTest.ROOT,LayoutTest.CHILD); }
+	static PrimTracking.State surface(int id,String uuid,int parent,Layout.Vec position,Layout.Rotation rotation) {
+		return new PrimTracking.State(uuid,id,parent,9,0,0,position,rotation,new Layout.Vec(4,4,.2),
+			PrimPackets.boxShape(),"",new Layout.Text("",new Layout.Vec(1,1,1),0),"",0);
+	}
+	@Test void surfaceRayUsesRotatedParentWorldCoordinatesAndRealTopContact() {
+		double half=Math.sqrt(.5);
+		var parent=surface(88,LayoutTest.ROOT,0,new Layout.Vec(128,139,900),new Layout.Rotation(0,0,half,half));
+		var child=surface(89,LayoutTest.CHILD,88,new Layout.Vec(0,-2,0),new Layout.Rotation(0,0,0,1));
+		var ray=InventoryRez.surfaceRay(new Layout.Vec(128,139,901),null,List.of(child,parent),true);
+		assertEquals(LayoutTest.CHILD,ray.target()); assertEquals(130,ray.contact().x(),1e-9);
+		assertEquals(139,ray.contact().y(),1e-9); assertEquals(900.1,ray.contact().z(),1e-9);
+		assertEquals(901.1,ray.start().z(),1e-9); assertEquals(899.1,ray.end().z(),1e-9);
+	}
+	@Test void surfaceRayRejectsOffPlaneEdgeFarTiltedAndUnknownSurfaces() {
+		var avatar=new Layout.Vec(128,139,901);
+		var box=surface(88,LayoutTest.ROOT,0,new Layout.Vec(130,139,900),new Layout.Rotation(0,0,0,1));
+		assertThrows(IllegalArgumentException.class,()->InventoryRez.surfaceRay(avatar,null,List.of(box),false));
+		assertThrows(IllegalArgumentException.class,()->InventoryRez.surfaceRay(avatar,new Layout.Vec(130,139,900.102),List.of(box),true));
+		assertThrows(IllegalArgumentException.class,()->InventoryRez.surfaceRay(avatar,new Layout.Vec(131.96,139,900.1),List.of(box),true));
+		assertEquals(131.94,InventoryRez.surfaceRay(avatar,new Layout.Vec(131.94,139,900.1),List.of(box),true).contact().x());
+		assertThrows(IllegalArgumentException.class,()->InventoryRez.surfaceRay(new Layout.Vec(120,139,901),new Layout.Vec(130,139,900.1),List.of(box),true));
+		var tilted=surface(88,LayoutTest.ROOT,0,box.position(),new Layout.Rotation(0,.1,0,Math.sqrt(.99)));
+		assertThrows(IllegalArgumentException.class,()->InventoryRez.surfaceRay(avatar,null,List.of(tilted),true));
+		var attached=surface(88,LayoutTest.ROOT,7,box.position(),box.rotation());
+		assertThrows(IllegalStateException.class,()->InventoryRez.surfaceRay(avatar,null,List.of(attached),true));
+	}
 	@Test void inventoryRezCopiesExactItemPermissionsAndCrcWithoutRemovingOrAttaching() {
 		var item=new TaskInventory.Item(LayoutTest.CHILD,LayoutTest.ROOT,"00000000-0000-0000-0000-000000000000",
 			LayoutTest.ROOT,LayoutTest.ROOT,LayoutTest.CHILD,0x7fffffff,0xe000,7,8,0x8000,false,6,6,256,0,0,"HUD","copy",123);

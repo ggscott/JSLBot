@@ -14,11 +14,20 @@ public final class PrimTracking {
 	                    Map<String,Integer> shape,String textureEntry,Layout.Text text,String mediaUrl,
 	                    long updatedAt) {}
 	public static Layout.Vec worldPosition(State parent,Layout.Vec local) {
-		Layout.Rotation q=parent.rotation();
+		Layout.Vec rotated=rotate(parent.rotation(),local);
+		return new Layout.Vec(parent.position().x()+rotated.x(),parent.position().y()+rotated.y(),parent.position().z()+rotated.z());
+	}
+	public static Layout.Vec rotate(Layout.Rotation q,Layout.Vec local) {
 		double tx=2*(q.y()*local.z()-q.z()*local.y()),ty=2*(q.z()*local.x()-q.x()*local.z()),tz=2*(q.x()*local.y()-q.y()*local.x());
-		return new Layout.Vec(parent.position().x()+local.x()+q.w()*tx+q.y()*tz-q.z()*ty,
-		                      parent.position().y()+local.y()+q.w()*ty+q.z()*tx-q.x()*tz,
-		                      parent.position().z()+local.z()+q.w()*tz+q.x()*ty-q.y()*tx);
+		return new Layout.Vec(local.x()+q.w()*tx+q.y()*tz-q.z()*ty,
+		                      local.y()+q.w()*ty+q.z()*tx-q.x()*tz,
+		                      local.z()+q.w()*tz+q.x()*ty-q.y()*tx);
+	}
+	public static Layout.Rotation worldRotation(Layout.Rotation a,Layout.Rotation b) {
+		return new Layout.Rotation(a.w()*b.x()+a.x()*b.w()+a.y()*b.z()-a.z()*b.y(),
+		                           a.w()*b.y()-a.x()*b.z()+a.y()*b.w()+a.z()*b.x(),
+		                           a.w()*b.z()+a.x()*b.y()-a.y()*b.x()+a.z()*b.w(),
+		                           a.w()*b.w()-a.x()*b.x()-a.y()*b.y()-a.z()*b.z());
 	}
 
 	public static State full(ObjectUpdate_bObjectData data) {
@@ -34,7 +43,9 @@ public final class PrimTracking {
 		                 new Layout.Text(string(data.vtext.value),new Layout.Vec((c[0]&255)/255.0,(c[1]&255)/255.0,
 		                 (c[2]&255)/255.0),(c[3]&255)/255.0),string(data.vmediaurl.value),System.currentTimeMillis());
 	}
-	public record Compressed(State state,String nameValues) {}
+	public record Compressed(State state,String nameValues,boolean noExtraParams) {
+		public Compressed(State state,String nameValues) { this(state,nameValues,false); }
+	}
 	public static State compressed(ObjectUpdateCompressed_bObjectData data) { return decodeCompressed(data).state(); }
 	public static Compressed decodeCompressed(ObjectUpdateCompressed_bObjectData data) {
 		ByteBuffer b=ByteBuffer.wrap(data.vdata.value).order(ByteOrder.LITTLE_ENDIAN);
@@ -71,7 +82,7 @@ public final class PrimTracking {
 		if (length<0||length>b.remaining()) { throw new IllegalArgumentException("Invalid texture length"); }
 		byte[] texture=new byte[length]; b.get(texture);
 		return new Compressed(new State(uuid,id,parent,pcode,state,data.vupdateflags.value,position,rotation,scale,Map.copyOf(shape),
-		                 Base64.getEncoder().encodeToString(texture),text,media,System.currentTimeMillis()),nameValues);
+		                 Base64.getEncoder().encodeToString(texture),text,media,System.currentTimeMillis()),nameValues,extras==0);
 	}
 	public static State terse(State old,byte[] raw,byte[] texture) {
 		if (old==null) { return null; }

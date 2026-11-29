@@ -42,6 +42,8 @@ public class Objects extends Handler {
 				od.attachmentItemId=net.coagulate.JSLBot.Prims.InventoryHandoff.attachmentItem(
 					net.coagulate.JSLBot.Prims.PrimTracking.string(obj.vnamevalue.value));
 				od.primState=net.coagulate.JSLBot.Prims.PrimTracking.full(obj);
+				od.noExtraParams=obj.vextraparams.value.length==0||
+					(obj.vextraparams.value.length==1&&obj.vextraparams.value[0]==0);
 				od.completePrimAt=od.primState.updatedAt();
 				od.primError=null;
 				od.scale=obj.vscale;
@@ -49,6 +51,7 @@ public class Objects extends Handler {
 				od.completePrimRevision++;
 			} catch (IllegalArgumentException|java.nio.BufferUnderflowException e) {
 				od.primState=null;
+				od.noExtraParams=false;
 				od.completePrimAt=0;
 				od.primError=e.getMessage();
 				log.log(java.util.logging.Level.WARNING,"Cannot decode complete prim "+obj.vid.value,e);
@@ -223,6 +226,7 @@ public class Objects extends Handler {
 				if (object.fullid==null||!object.fullid.toUUIDString().equalsIgnoreCase(state.uuid())) { object.attachmentItemId=null; }
 				if (decoded.nameValues()!=null) { object.attachmentItemId=net.coagulate.JSLBot.Prims.InventoryHandoff.attachmentItem(decoded.nameValues()); }
 				object.primState=state;
+				object.noExtraParams=decoded.noExtraParams();
 				object.completePrimAt=state.updatedAt();
 				object.primError=null;
 				object.fullid=new LLUUID(state.uuid());

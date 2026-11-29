@@ -376,11 +376,14 @@ public class Prims extends Handler {
 		} finally { rezGroupRequest=null; }
 	}
 	private List<ObjectData> rezAvatarChain(Connection connection) {
-		List<ObjectData> chain=new ArrayList<>(); ObjectData node=wearer(connection);
+		return rezGeometryChain(connection,wearer(connection));
+	}
+	private List<ObjectData> rezGeometryChain(Connection connection,ObjectData start) {
+		List<ObjectData> chain=new ArrayList<>(); ObjectData node=start;
 		Set<Integer> seen=new HashSet<>();
 		while (true) {
 			if (chain.size()>=16||!seen.add(node.id.value)||node.fullid==null) {
-				throw new IllegalStateException("Avatar parent geometry unavailable or cyclic; no rez sent");
+				throw new IllegalStateException("Object parent geometry unavailable or cyclic; no rez sent");
 			}
 			ObjectData target=node; String uuid=node.fullid.toUUIDString(); long revision=node.completePrimRevision;
 			RequestMultipleObjects packet=new RequestMultipleObjects(bot);
@@ -390,14 +393,14 @@ public class Prims extends Handler {
 			await(()->{
 				connected(connection);
 				if (target.fullid==null||!uuid.equals(target.fullid.toUUIDString())||connection.region().getObject(new LLUUID(uuid))!=target) {
-					throw new IllegalStateException("Avatar/seat identity changed; no rez sent");
+					throw new IllegalStateException("Object/parent identity changed; no rez sent");
 				}
 				return target.primState!=null&&target.completePrimRevision>revision;
-			},refreshTimeoutMillis,"Fresh avatar/seat geometry unavailable: "+uuid+"; no rez sent");
+			},refreshTimeoutMillis,"Fresh object/parent geometry unavailable: "+uuid+"; no rez sent");
 			chain.add(node);
 			if (node.primState.parentId()==0) { return chain; }
 			int parent=node.primState.parentId();
-			if (!connection.region().getObjects().contains(parent)) { throw new IllegalStateException("Avatar seat parent not cached; no rez sent"); }
+			if (!connection.region().getObjects().contains(parent)) { throw new IllegalStateException("Object parent not cached; no rez sent"); }
 			node=connection.region().getObject(parent);
 		}
 	}
@@ -426,6 +429,9 @@ public class Prims extends Handler {
 		return result;
 	}
 	public synchronized String rezInventory(String item,Layout.Vec position,int expectedLinks,boolean execute,boolean confirmRez) throws IOException {
+		return rezInventory(item,position,expectedLinks,null,execute,confirmRez);
+	}
+	public synchronized String rezInventory(String item,Layout.Vec position,int expectedLinks,String surface,boolean execute,boolean confirmRez) throws IOException {
 		if (expectedLinks<1||expectedLinks>256) { throw new IllegalArgumentException("Specify expectedLinks 1..256 from a verified source linkset"); }
 		Connection connection=connection(); TaskInventory.Item source=inventoryObject(item);
 		InventoryRez.copyableObject(source,connection.agent());
@@ -434,11 +440,16 @@ public class Prims extends Handler {
 		Map<String,Integer> before=attachmentMap(connection); requireUnworn(connection,source.id());
 		List<ObjectData> chain=rezAvatarChain(connection);
 		List<PrimTracking.State> poses=chain.stream().map(p->p.primState).toList();
-		Layout.Vec avatar=InventoryRez.worldPosition(poses); InventoryRez.Ray ray=InventoryRez.ray(avatar,position);
+		Layout.Vec avatar=InventoryRez.worldPosition(poses);
+		List<ObjectData> surfaceChain=surface==null?List.of():
+			rezGeometryChain(connection,resolve(connection.region(),InventoryHandoff.id(surface)));
+		List<PrimTracking.State> surfacePoses=surfaceChain.stream().map(p->p.primState).toList();
+		InventoryRez.Ray ray=surface==null?InventoryRez.ray(avatar,position):
+			InventoryRez.surfaceRay(avatar,position,surfacePoses,surfaceChain.get(0).noExtraParams);
 		String group=rezGroup(connection);
 		RezObject packet=InventoryRez.packet(connection.identity(),source,group,ray);
 		if (!execute) { return "Preview: copy-only inventory rez item "+source.id()+", expectedLinks "+expectedLinks+
-			", activeGroup "+group+", ground ray "+Layout.JSON.toJson(ray)+
+			", activeGroup "+group+", "+(surface==null?"ground":"verified box surface")+" ray "+Layout.JSON.toJson(ray)+
 			"; preserves attachments, no RezObject sent. Existing object scripts may run on rez"; }
 		require(confirmRez,"confirmRez");
 		if (!source.equals(inventoryObject(source.id()))) { throw new IllegalStateException("Inventory metadata changed during preflight; no rez sent"); }
@@ -463,6 +474,21 @@ public class Prims extends Handler {
 				}
 				if (InventoryRez.distance(avatar,InventoryRez.worldPosition(chain.stream().map(p->p.primState).toList()))>.5) {
 					throw new IllegalStateException("Avatar moved during preflight; no rez sent");
+				}
+				if (surface!=null) {
+					for (int i=0;i<surfaceChain.size();i++) {
+						ObjectData node=surfaceChain.get(i); var old=surfacePoses.get(i); var now=node.primState;
+						if (now==null||node.fullid==null||!old.uuid().equals(node.fullid.toUUIDString())||
+						    connection.region().getObject(node.fullid)!=node||!old.uuid().equals(now.uuid())||old.localId()!=now.localId()||
+						    old.parentId()!=now.parentId()||!old.position().equals(now.position())||!old.rotation().equals(now.rotation())||
+						    !old.scale().equals(now.scale())||!old.shape().equals(now.shape())) {
+							throw new IllegalStateException("Surface/parent identity or geometry changed before send; no rez sent");
+						}
+					}
+					if (!ray.equals(InventoryRez.surfaceRay(avatar,position,surfaceChain.stream().map(p->p.primState).toList(),
+						surfaceChain.get(0).noExtraParams))) {
+						throw new IllegalStateException("Surface contact changed before send; no rez sent");
+					}
 				}
 				attempted[0]=true;
 			});
@@ -512,7 +538,7 @@ public class Prims extends Handler {
 		for (int local:connection.region().getObjects()) {
 			ObjectData object=connection.region().getObject(local); var state=object.primState;
 			if (!oldLocals.contains(local)&&state!=null&&state.pcode()==9&&state.parentId()==0&&state.attachmentState()==0&&
-			    (state.flags()&2)!=0&&!oldUUIDs.contains(state.uuid())&&InventoryRez.distance(state.position(),ray.end())<=5) {
+			    (state.flags()&2)!=0&&!oldUUIDs.contains(state.uuid())&&InventoryRez.distance(state.position(),ray.contact())<=5) {
 				observed.put(state.uuid(),local);
 			}
 		}
@@ -524,7 +550,7 @@ public class Prims extends Handler {
 		    !uuid.equals(root.fullid.toUUIDString())||connection.region().getObject(root.fullid)!=root||
 		    state.localId()!=root.id.value||state.parentId()!=0||state.pcode()!=9||state.attachmentState()!=0||
 		    !properties.owner().equalsIgnoreCase(connection.agent())||(properties.ownerMask()&0x4000)==0||
-		    !properties.name().equals(name)||InventoryRez.distance(state.position(),ray.end())>5) {
+		    !properties.name().equals(name)||InventoryRez.distance(state.position(),ray.contact())>5) {
 			throw new IllegalStateException("New root identity, standalone geometry, source name, owner or Modify did not verify");
 		}
 	}
@@ -643,15 +669,16 @@ public class Prims extends Handler {
 	public String inventoryRezCommand(CommandEvent event,
 		@Param(name="item",description="Unworn bot-owned Copy+Modify object inventory UUID") String item,
 		@Param(name="expectedLinks",description="Required expected prim count 1..256, e.g. 78 for the measured HUD") String count,
-		@Param(name="x",description="Optional region ray-end X; supply all x/y/z or omit all for near-avatar ground ray") String x,
-		@Param(name="y",description="Optional region ray-end Y") String y,
-		@Param(name="z",description="Optional region ray-end Z, not guaranteed root center") String z,
+		@Param(name="surface",description="Optional exact existing box-platform prim UUID; never an attachment") String surface,
+		@Param(name="x",description="Optional region contact X on surface, otherwise ground-ray end X; supply all x/y/z or omit all") String x,
+		@Param(name="y",description="Optional region contact/ground-ray end Y") String y,
+		@Param(name="z",description="Optional region surface-top/ground-ray end Z, not root center") String z,
 		@Param(name="execute",description="Explicit true; default preview") String execute,
 		@Param(name="confirmRez",description="Explicit true rez confirmation") String confirm) throws IOException {
 		if (count==null) { throw new IllegalArgumentException("expectedLinks is required; inventory metadata does not contain link count"); }
 		if ((x!=null||y!=null||z!=null)&&(x==null||y==null||z==null)) { throw new IllegalArgumentException("Supply all x/y/z or omit all"); }
 		Layout.Vec position=x==null?null:new Layout.Vec(Double.parseDouble(x),Double.parseDouble(y),Double.parseDouble(z));
-		return rezInventory(item,position,Integer.parseInt(count),flag(execute),flag(confirm));
+		return rezInventory(item,position,Integer.parseInt(count),surface,flag(execute),flag(confirm));
 	}
 	@CmdHelp(description="Attach a delivered owned editable object to a vacant HUD point; never replace")
 	public String primAttachCommand(CommandEvent event,@Param(name="item",description="Inventory item UUID") String item,
@@ -1319,10 +1346,7 @@ public class Prims extends Handler {
 		return PrimTracking.worldPosition(root,local);
 	}
 	private static Layout.Rotation worldRotation(Layout.Rotation a,Layout.Rotation b) {
-		return new Layout.Rotation(a.w()*b.x()+a.x()*b.w()+a.y()*b.z()-a.z()*b.y(),
-		                           a.w()*b.y()-a.x()*b.z()+a.y()*b.w()+a.z()*b.x(),
-		                           a.w()*b.z()+a.x()*b.y()-a.y()*b.x()+a.z()*b.w(),
-		                           a.w()*b.w()-a.x()*b.x()-a.y()*b.y()-a.z()*b.z());
+		return PrimTracking.worldRotation(a,b);
 	}
 	public synchronized String setPrim(String selector,Layout.Edit edit,boolean execute) {
 		if (!"update".equals(edit.action())) { throw new IllegalArgumentException("primSet accepts update patches only"); }
@@ -1537,6 +1561,7 @@ public class Prims extends Handler {
 		result.put("propertiesSource",properties==null?null:properties.source());
 		result.put("propertiesAt",properties==null?null:properties.receivedAt()); result.put("completePrimAt",p.completePrimAt);
 		result.put("updateOwner",p.updateOwner==null?null:p.updateOwner.toUUIDString());
+		result.put("noExtraParams",p.noExtraParams);
 		result.put("attachmentItemId",p.attachmentItemId);
 		ObjectData avatar=event.region().getObject(bot.getUUID());
 		result.put("wearer",p.primState!=null&&avatar!=null&&p.primState.parentId()==avatar.id.value?bot.getUUID().toUUIDString():null);
