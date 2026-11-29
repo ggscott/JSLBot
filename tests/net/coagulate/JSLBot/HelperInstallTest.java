@@ -25,6 +25,7 @@ class HelperInstallTest {
 		boolean stateReply=true,udpReply,helperReply=true,wrongReplyItem,wrongProbeWearer,changeProbePoint;
 		boolean xmlChatReply,wrongProbeSource,wrongProbeToken;
 		boolean startupReply=true,staleStartupToken,startupAsMetadata;
+		boolean shoutOnlyReply;
 		int chatType=8;
 		Regional replyRegion;
 		Regional startupRegion;
@@ -63,10 +64,12 @@ class HelperInstallTest {
 				ChatFromViewer received=new ChatFromViewer(); received.readBytes(wire);
 				assertEquals(client.getUUID(),received.bagentdata.vagentid);
 				assertEquals(client.getSession(),received.bagentdata.vsessionid);
-				assertEquals(-782190,received.bchatdata.vchannel.value); assertEquals(1,received.bchatdata.vtype.value);
+				assertEquals(-782190,received.bchatdata.vchannel.value);
+				assertTrue(received.bchatdata.vtype.value==1||received.bchatdata.vtype.value==2);
 				String[] fields=PrimTracking.string(received.bchatdata.vmessage.value).split("\\|",4);
 				assertEquals(HudReadTest.ROOT.toLowerCase(Locale.ROOT),fields[3]);
 				assertTrue(received.bchatdata.vmessage.value.length<254);
+				if (shoutOnlyReply&&received.bchatdata.vtype.value!=2) { return; }
 				String token=wrongProbeToken?UUID.randomUUID().toString():fields[1];
 				if (changeProbePoint) { root(HudReadTest.ROOT,42,37,HudReadTest.WEARER,InventoryHandoffTest.ITEM); }
 				helperMessage("JSLPRIM|"+token+"|meta|"+Layout.JSON.toJson(
@@ -267,10 +270,27 @@ class HelperInstallTest {
 		service.stateReply=true; service.helperReply=false;
 		error=assertThrows(IOException.class,()->service.recoverHelper(HudReadTest.ROOT,SCRIPT,true,true)).getMessage();
 		assertTrue(error.contains("does not prove the helper is absent or stopped"));
+		assertTrue(error.contains("Passed phases: compilation, running state, startup/listener acknowledgement; failed phase: probe"));
 		service.helperReply=true; service.wrongProbeWearer=true;
 		assertThrows(IllegalStateException.class,()->service.probeHelper(HudReadTest.ROOT));
 		service.wrongProbeWearer=false; service.changeProbePoint=true;
 		assertThrows(IllegalStateException.class,()->service.probeHelper(HudReadTest.ROOT));
+	}
+	@Test void privateShoutProbeIsExplicitSingleShotAndNeverUploadsOrFallsBack() throws Exception {
+		Service service=fixture(); service.shoutOnlyReply=true;
+		String error=assertThrows(IllegalStateException.class,()->service.probeHelper(HudReadTest.ROOT)).getMessage();
+		assertTrue(error.contains("speech=normal")); assertTrue(error.contains("no automatic speech-mode fallback"));
+		assertEquals(1,service.sent.stream().filter(m->m instanceof ChatFromViewer).count());
+		assertEquals(1,Layout.parse(service.primHelperProbeCommand(null,HudReadTest.ROOT,"shout"),Capture.Meta.class).count());
+		assertEquals(2,service.sent.stream().filter(m->m instanceof ChatFromViewer).count());
+		int before=service.sent.size();
+		assertThrows(IllegalArgumentException.class,()->service.probeHelper(HudReadTest.ROOT,"public"));
+		assertThrows(IllegalArgumentException.class,()->service.probeHelper(HudReadTest.ROOT,"whisper"));
+		assertEquals(before,service.sent.size()); assertEquals(0,service.uploads);
+		assertFalse(service.sent.stream().anyMatch(m->m instanceof RezScript||m instanceof RemoveTaskInventory||m instanceof ScriptReset));
+		service.root(HudReadTest.ROOT,42,38,HudReadTest.OWNER,null);
+		assertThrows(IllegalArgumentException.class,()->service.probeHelper(HudReadTest.ROOT,"shout"));
+		assertEquals(2,service.sent.stream().filter(m->m instanceof ChatFromViewer).count());
 	}
 	@Test void recoveryRejectsRestrictedOrAmbiguousHelpersAndMalformedEventReplies() throws Exception {
 		Service service=fixture();

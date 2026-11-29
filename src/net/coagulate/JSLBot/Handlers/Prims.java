@@ -696,6 +696,15 @@ public class Prims extends Handler {
 		return target;
 	}
 	public Capture.Meta probeHelper(String selector) {
+		return probeHelper(selector,null);
+	}
+	public Capture.Meta probeHelper(String selector,String speech) {
+		String mode=speech==null||speech.isBlank()?"normal":speech.trim().toLowerCase(Locale.ROOT);
+		int type=switch (mode) {
+			case "normal" -> 1;
+			case "shout" -> 2;
+			default -> throw new IllegalArgumentException("Helper probe speech must be normal or shout");
+		};
 		safeWaitThread(); Connection connection=connection();
 		ObjectData root=helperRoot(connection,selector,false);
 		String uuid=Layout.uuid(root.fullid.toUUIDString()),token=UUID.randomUUID().toString();
@@ -705,12 +714,14 @@ public class Prims extends Handler {
 		if (captures.putIfAbsent(uuid,requestState)!=null) { throw new IllegalStateException("Helper probe/capture already active"); }
 		try {
 			ChatFromViewer request=new ChatFromViewer(bot);
-			request.bchatdata.vchannel=new S32(-782190); request.bchatdata.vtype=new U8(1);
+			request.bchatdata.vchannel=new S32(-782190); request.bchatdata.vtype=new U8(type);
 			request.bchatdata.vmessage=new Variable2("JSLPRIM|"+token+"|probe|"+uuid);
 			guardedSend(connection,request,()->connected(connection));
 			Capture.Meta meta=pending.awaitMetadata(helperTimeoutMillis); connected(connection);
 			verifyHelperMetadata(connection,root,parent,point,meta);
 			return meta;
+		} catch (IllegalStateException e) {
+			throw new IllegalStateException("Read-only helper probe speech="+mode+" failed; no automatic speech-mode fallback. "+e.getMessage(),e);
 		} finally { captures.remove(uuid,requestState); }
 	}
 	public synchronized String recoverHelper(String selector,String item,boolean execute,boolean confirmRecover) throws IOException {
@@ -727,15 +738,19 @@ public class Prims extends Handler {
 		}
 		if (!execute) { return "Preview: recompile/enable only existing JSLPrimCapture "+selected+" in root "+uuid+"; no creation/removal"; }
 		require(confirmRecover,"confirmRecover"); connected(connection);
+		boolean startupVerified=false;
 		try {
 			String nonce=UUID.randomUUID().toString();
 			compileHelper(connection,root,selected,helperSource(connection.agent(),root.fullProperties.owner(),nonce),nonce);
+			startupVerified=true;
 			connected(connection); Capture.Meta meta=probeHelper(uuid); connected(connection);
 			return "Existing helper recompiled; running state and authenticated response verified; startup/listener acknowledgement verified; "+
 				"task item="+selected+"; metadata="+Layout.JSON.toJson(meta);
 		} catch (IOException|RuntimeException e) {
 			throw new IOException("Existing helper recovery incomplete for root "+uuid+", task item="+selected+
-				"; no creation/removal/retry. Compilation, running state, startup acknowledgement and probe response are separate checks. "+e.getMessage(),e);
+				"; no creation/removal/retry. "+
+				(startupVerified?"Passed phases: compilation, running state, startup/listener acknowledgement; failed phase: probe. ":
+					"Compilation/running/startup verification did not finish; probe was not attempted. ")+e.getMessage(),e);
 		}
 	}
 	public synchronized String installHelper(String selector,boolean execute,boolean confirmInstall) throws IOException {
@@ -1473,8 +1488,9 @@ public class Prims extends Handler {
 		return installHelper(target,flag(execute),flag(confirm));
 	}
 	@CmdHelp(description="Read-only authenticated helper metadata probe; not a complete capture or installation")
-	public String primHelperProbeCommand(CommandEvent event,@Param(name="target",description="Exact working-copy root selector") String target) {
-		return Layout.JSON.toJson(probeHelper(target));
+	public String primHelperProbeCommand(CommandEvent event,@Param(name="target",description="Exact working-copy root selector") String target,
+		@Param(name="speech",description="normal (default) or shout; one-shot private-channel delivery/range diagnostic, no fallback") String speech) {
+		return Layout.JSON.toJson(probeHelper(target,speech));
 	}
 	@CmdHelp(description="Explicitly recompile/enable only the selected existing helper; no duplicate creation/removal")
 	public String primHelperRecoverCommand(CommandEvent event,@Param(name="target",description="Working-copy root selector") String target,

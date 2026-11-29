@@ -107,7 +107,7 @@ public final class Capture {
 				throw new IllegalStateException("Capture helper metadata unavailable for "+root+
 					"; fresh prim/properties read completed, but no authenticated helper response arrived. "+
 					"This does not prove the helper is absent or stopped; inspect primTaskList/primScriptRunning and probe or explicitly recover the existing helper. "+
-					transport()+"; request channel=-782190, type=normal, root="+root+
+					transport()+"; request channel=-782190, root="+root+
 					". Counts cover only this probe/capture window; unrelated chat and payloads are not retained. "+
 					"Zero counts do not distinguish an unheard request, an inactive script/listener, or an undelivered reply. "+
 					"Nothing was installed or changed by this read");

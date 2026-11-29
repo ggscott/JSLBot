@@ -6,6 +6,7 @@ import net.coagulate.JSLBot.Packets.Types.*;
 import org.junit.jupiter.api.Test;
 import java.net.*;
 import java.nio.*;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -22,9 +23,11 @@ class CircuitChatTest {
 			field(circuit,"socket",sender);
 			field(circuit,"address",new InetSocketAddress(InetAddress.getLoopbackAddress(),receiver.getLocalPort()));
 			ChatFromViewer message=new ChatFromViewer(fixture.bot());
-			message.bchatdata.vtype=new U8(1); message.bchatdata.vchannel=new S32(-782190);
-			message.bchatdata.vmessage=new Variable2("JSLPRIM|aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa|probe|abcdefab-1111-1111-1111-111111111111");
-			for (boolean zeroCoded:new boolean[]{false,true}) {
+			message.bchatdata.vchannel=new S32(-782190);
+			String text="JSLPRIM|aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa|probe|abcdefab-1111-1111-1111-111111111111";
+			message.bchatdata.vmessage=new Variable2(text);
+			for (int speech:new int[]{1,2}) { for (boolean zeroCoded:new boolean[]{false,true}) {
+				message.bchatdata.vtype=new U8(speech);
 				var ackField=Circuit.class.getDeclaredField("ackqueue"); ackField.setAccessible(true);
 				@SuppressWarnings("unchecked") List<Integer> acks=(List<Integer>)ackField.get(circuit);
 				acks.add(0x12345678);
@@ -34,11 +37,17 @@ class CircuitChatTest {
 				Packet decoded=Packet.decode(ByteBuffer.wrap(first));
 				assertNotNull(decoded); assertEquals(Set.of(0x12345678),decoded.appendedacks);
 				assertEquals(-782190,((ChatFromViewer)decoded.message()).bchatdata.vchannel.value);
+				assertEquals(speech,((ChatFromViewer)decoded.message()).bchatdata.vtype.value);
 				assertEquals(message.bchatdata.vmessage.toString(),((ChatFromViewer)decoded.message()).bchatdata.vmessage.toString());
 				assertEquals(1,first[first.length-1]);
-				ByteBuffer expected=ByteBuffer.allocate(packet.size());
+				byte[] utf8=text.getBytes(StandardCharsets.UTF_8);
+				ByteBuffer expected=ByteBuffer.allocate(10+32+2+utf8.length+1+1+4);
 				expected.put((byte)(zeroCoded?0xd0:0x50)).putInt(packet.getSequence()).put((byte)0).putInt(0xffff0050);
-				message.writeBytes(expected);
+				expected.put(HexFormat.of().parseHex(fixture.bot().getUUID().toUUIDString().replace("-","")));
+				expected.put(HexFormat.of().parseHex(fixture.bot().getSession().toUUIDString().replace("-","")));
+				expected.order(ByteOrder.LITTLE_ENDIAN).putShort((short)(utf8.length+1)).put(utf8).put((byte)0);
+				expected.put((byte)speech).putInt(-782190);
+				assertEquals(expected.capacity(),expected.position());
 				byte[] body=zeroCoded?BotUtils.zeroEncode(expected.array()):expected.array();
 				assertEquals(body.length+5,first.length);
 				assertArrayEquals(body,Arrays.copyOf(first,body.length));
@@ -48,7 +57,7 @@ class CircuitChatTest {
 				Packet retry=Packet.decode(ByteBuffer.wrap(resent));
 				assertNotNull(retry); assertTrue(retry.appendedacks.isEmpty());
 				assertEquals(message.bchatdata.vmessage.toString(),((ChatFromViewer)retry.message()).bchatdata.vmessage.toString());
-			}
+			} }
 		}
 	}
 	private static byte[] receive(DatagramSocket receiver) throws Exception {
