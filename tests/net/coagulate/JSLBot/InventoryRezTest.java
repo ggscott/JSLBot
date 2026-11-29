@@ -14,6 +14,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class InventoryRezTest {
 	static class Service extends InventoryHandoffTest.Service {
 		final Map<Integer,ObjectUpdate_bObjectData> geometry=new HashMap<>();
+		final Set<Integer> readOnlyAttachments=new HashSet<>();
 		boolean rezReply=true,ambiguous,foreign,lateWear,missingGroup;
 		Service(InventoryHandoffTest.Bot bot,Configuration config) { super(bot,config); }
 		void update(int local,String uuid,int parent,int pcode,Layout.Vec position,Layout.Rotation rotation) {
@@ -39,7 +40,9 @@ class InventoryRezTest {
 					if (geometry.containsKey(data.vid.value)) { deliver(geometry.get(data.vid.value)); }
 					else {
 						ObjectData object=region.getObject(data.vid.value);
-						root(object.fullid.toUUIDString(),object.id.value,38,HudReadTest.WEARER,object.attachmentItemId);
+						int state=object.primState.attachmentState();
+						root(object.fullid.toUUIDString(),object.id.value,((state&0xf0)>>4)|((state&15)<<4),
+							HudReadTest.WEARER,object.attachmentItemId);
 					}
 				}
 			}
@@ -48,7 +51,8 @@ class InventoryRezTest {
 					var properties=new ObjectProperties_bObjectData();
 					properties.vobjectid=region.getObject(data.vobjectlocalid.value).fullid;
 					properties.vownerid=new LLUUID(foreign?HudReadTest.OWNER:HudReadTest.WEARER);
-					properties.vownermask=new U32(0xe000); properties.vname=new Variable1(client.inventory.object.name());
+					properties.vownermask=new U32(readOnlyAttachments.contains(data.vobjectlocalid.value)?0x8a000:0xe000);
+					properties.vname=new Variable1(client.inventory.object.name());
 					var reply=new ObjectProperties(); reply.bobjectdata=List.of(properties);
 					objects().objectPropertiesUDPImmediate(new UDPEvent(client,region,reply,"ObjectProperties"));
 				}
@@ -111,6 +115,61 @@ class InventoryRezTest {
 		assertTrue(f.bot.region.getObjects().contains(42));
 		assertEquals(1,f.service.rezCount()); assertTrue(f.bot.inventory.queries>=3);
 		assertFalse(f.service.sent.stream().anyMatch(m->m instanceof ObjectDetach||m instanceof RezScript||m instanceof DeRezObject));
+	}
+	@Test void rootItemSentinelAllowsPreviewAndRezWhileReadOnlyBodyAttachmentIsPreserved() throws Exception {
+		var f=fixture();
+		f.service.root(HudReadTest.ROOT,42,2,HudReadTest.WEARER,HudReadTest.ROOT.toLowerCase(Locale.ROOT));
+		f.service.readOnlyAttachments.add(42);
+		assertTrue(f.service.rezInventory(InventoryHandoffTest.ITEM,null,2,false,false).startsWith("Preview"));
+		assertEquals(0,f.service.rezCount());
+		assertTrue(f.service.rezInventory(InventoryHandoffTest.ITEM,null,2,true,true).contains("NEW root "+InventoryHandoffTest.COPY));
+		ObjectData attachment=f.bot.region.getObject(42);
+		assertEquals(new LLUUID(HudReadTest.ROOT),attachment.fullid);
+		assertEquals(HudReadTest.ROOT.toLowerCase(Locale.ROOT),attachment.attachmentItemId);
+		assertEquals(7,attachment.primState.parentId()); assertEquals(32,attachment.primState.attachmentState());
+		assertEquals(0x8a000,attachment.fullProperties.ownerMask());
+		assertEquals(1,f.service.rezCount());
+		assertFalse(f.service.sent.stream().anyMatch(m->m instanceof ObjectDetach||m instanceof RezScript||m instanceof DeRezObject));
+	}
+	@Test void temporaryAttachmentDoesNotHideActualWornSourceEvenIfSourceEqualsRoot() throws Exception {
+		for (boolean sentinel:List.of(false,true)) {
+			var f=fixture();
+			f.service.root(HudReadTest.ROOT,42,2,HudReadTest.WEARER,HudReadTest.ROOT);
+			f.service.root(sentinel?InventoryHandoffTest.ITEM:InventoryHandoffTest.COPY,43,38,
+				HudReadTest.WEARER,InventoryHandoffTest.ITEM.toLowerCase(Locale.ROOT));
+			String failure=assertThrows(IllegalArgumentException.class,
+				()->f.service.rezInventory(InventoryHandoffTest.ITEM,null,2,true,true)).getMessage();
+			assertTrue(failure.contains("currently worn")); assertEquals(0,f.service.rezCount());
+			assertFalse(f.service.sent.stream().anyMatch(m->m instanceof ObjectDetach));
+		}
+	}
+	@Test void missingOrZeroMappingIsNotClassifiedAsTemporary() throws Exception {
+		for (String mapping:Arrays.asList(null,InventoryHandoffTest.HIDDEN_ASSET)) {
+			var f=fixture();
+			f.service.root(HudReadTest.ROOT,42,2,HudReadTest.WEARER,HudReadTest.ROOT);
+			f.service.root(InventoryHandoffTest.COPY,43,4,HudReadTest.WEARER,mapping);
+			String failure=assertThrows(IllegalStateException.class,
+				()->f.service.rezInventory(InventoryHandoffTest.ITEM,null,2,true,true)).getMessage();
+			assertTrue(failure.contains("Attachment inventory mapping unavailable: "+InventoryHandoffTest.COPY));
+			assertEquals(0,f.service.rezCount());
+		}
+	}
+	@Test void temporaryMappingMustRemainKnownAndNotBecomeSourceBeforeSend() throws Exception {
+		for (String mapping:Arrays.asList(null,InventoryHandoffTest.ITEM)) {
+			var f=fixture();
+			f.service.root(HudReadTest.ROOT,42,2,HudReadTest.WEARER,HudReadTest.ROOT);
+			f.bot.inventory=new InventoryHandoffTest.FakeInventory(f.bot,HudReadTest.config()) {
+				@Override public TaskInventory.Item refreshPrimItem(LLUUID id) throws IOException {
+					TaskInventory.Item result=super.refreshPrimItem(id);
+					if (queries==2) { f.service.root(HudReadTest.ROOT,42,2,HudReadTest.WEARER,mapping); }
+					return result;
+				}
+			};
+			String failure=assertThrows(IOException.class,
+				()->f.service.rezInventory(InventoryHandoffTest.ITEM,null,2,true,true)).getMessage();
+			assertTrue(failure.contains(mapping==null?"mapping unavailable":"currently worn"));
+			assertEquals(0,f.service.rezCount());
+		}
 	}
 	@Test void timeoutsCountMismatchAmbiguityAndWrongOwnerRetainIdentitiesWithoutRetry() throws Exception {
 		for (int mode=0;mode<4;mode++) {

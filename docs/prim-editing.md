@@ -93,8 +93,18 @@ viewer-compatible inventory checksum; no asset upload is involved.
 during preflight. This follows the official viewer's rez-on-land/object checks.
 No automatic detach, reattach or inventory duplication is performed. Obtain an
 unworn editable item or separately approve/manage unwearing through the viewer
-or existing attachment commands. Unmapped attachments prevent proving the item
-is unworn and therefore also block the command.
+or existing attachment commands. Missing/zero `AttachItemID` mappings prevent
+proving the item is unworn and therefore still block the command. An explicit
+nonzero `AttachItemID` equal to the attachment's root UUID is different: the
+[official viewer's `isTempAttachment`](https://github.com/secondlife/viewer/blob/cf5868712b8a6cad93f7bdca550206a318f6c7fa/indra/newview/llviewerobject.cpp#L7580-L7583)
+classifies that as a temporary attachment. Its
+[identity extraction](https://github.com/secondlife/viewer/blob/cf5868712b8a6cad93f7bdca550206a318f6c7fa/indra/newview/llviewerobject.cpp#L7634-L7647)
+leaves an absent mapping null; it does not invent the root-ID sentinel.
+A verified unrelated temporary attachment does not block this source's rez
+and remains preserved at its existing point, without requiring Modify rights.
+Any mapping equal to the selected source item still rejects rez, including a
+root-equals-source sentinel. Names, ownership and permission masks are not used
+to infer temporary attachment status.
 
 Placement refreshes the avatar and every seated-parent transform, rather than
 using the bot's possibly seat-relative status position. The default vertical

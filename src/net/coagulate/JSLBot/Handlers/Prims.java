@@ -403,7 +403,8 @@ public class Prims extends Handler {
 	}
 	private void requireUnworn(Connection connection,String item) {
 		for (ObjectData root:attachmentRoots(connection)) {
-			if (root.attachmentItemId==null||root.attachmentItemId.equalsIgnoreCase(root.fullid.toUUIDString())) {
+			// Viewer root-equals-item temporary-attachment sentinels are known mappings, not missing ones.
+			if (root.attachmentItemId==null) {
 				throw new IllegalStateException("Attachment inventory mapping unavailable: "+root.fullid.toUUIDString()+"; cannot verify source is unworn");
 			}
 			if (item.equalsIgnoreCase(root.attachmentItemId)) {
