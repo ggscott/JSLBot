@@ -2,12 +2,15 @@ package net.coagulate.JSLBot;
 
 import net.coagulate.JSLBot.Packets.Packet;
 import net.coagulate.JSLBot.Packets.Messages.ChatFromViewer;
+import net.coagulate.JSLBot.Packets.Messages.PacketAck;
+import net.coagulate.JSLBot.Packets.Messages.PacketAck_bPackets;
 import net.coagulate.JSLBot.Packets.Types.*;
 import org.junit.jupiter.api.Test;
 import java.net.*;
 import java.nio.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.*;
 
 class CircuitChatTest {
@@ -32,6 +35,7 @@ class CircuitChatTest {
 				@SuppressWarnings("unchecked") List<Integer> acks=(List<Integer>)ackField.get(circuit);
 				acks.add(0x12345678);
 				Packet packet=new Packet(message); packet.setReliable(true); packet.setZeroCode(zeroCoded);
+				Packet.Transmission trace=packet.trackTransmission();
 				circuit.send(packet);
 				byte[] first=receive(receiver);
 				Packet decoded=Packet.decode(ByteBuffer.wrap(first));
@@ -57,11 +61,66 @@ class CircuitChatTest {
 				Packet retry=Packet.decode(ByteBuffer.wrap(resent));
 				assertNotNull(retry); assertTrue(retry.appendedacks.isEmpty());
 				assertEquals(message.bchatdata.vmessage.toString(),((ChatFromViewer)retry.message()).bchatdata.vmessage.toString());
+				assertTrue(trace.describe().contains("attempts=2, socketSuccesses=2, socketFailures=0"));
+				assertTrue(trace.describe().contains("wireAckCount=0"));
+				assertTrue(trace.describe().contains(zeroCoded?"wireMessageId=unknown":"wireMessageId=0xffff0050"));
 			} }
 		}
 	}
 	private static byte[] receive(DatagramSocket receiver) throws Exception {
 		DatagramPacket datagram=new DatagramPacket(new byte[4096],4096); receiver.receive(datagram);
 		return Arrays.copyOf(datagram.getData(),datagram.getLength());
+	}
+	@Test void productionMessageSendObservesWireSocketAndOnlyTheMatchingAckWithoutPayloads() throws Exception {
+		var fixture=InventoryHandoffTest.fixture();
+		try (DatagramSocket receiver=new DatagramSocket(0,InetAddress.getLoopbackAddress());
+		     DatagramSocket sender=new DatagramSocket()) {
+			receiver.setSoTimeout(2000);
+			Circuit circuit=new Circuit(fixture.bot(),"127.0.0.1",receiver.getLocalPort(),1L,null);
+			field(circuit,"socket",sender);
+			field(circuit,"address",new InetSocketAddress(InetAddress.getLoopbackAddress(),receiver.getLocalPort()));
+			ChatFromViewer message=new ChatFromViewer(fixture.bot());
+			message.bchatdata.vchannel=new S32(-782190); message.bchatdata.vtype=new U8(1);
+			String token="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+			message.bchatdata.vmessage=new Variable2("JSLPRIM|"+token+"|probe|abcdefab-1111-1111-1111-111111111111");
+			var observed=new AtomicReference<Packet.Transmission>();
+			circuit.send(message,true,observed::set);
+			byte[] datagram=receive(receiver);
+			Packet decoded=Packet.decode(ByteBuffer.wrap(datagram));
+			String status=observed.get().describe();
+			assertTrue(status.contains("attempts=1, socketSuccesses=1, socketFailures=0"));
+			assertTrue(status.contains("wireBytes="+datagram.length+", serializedBytes="+datagram.length));
+			assertTrue(status.contains("sequence="+Integer.toUnsignedString(decoded.getSequence())));
+			assertTrue(status.contains("wireMessageId=0xffff0050")); assertTrue(status.contains("flags=0x40"));
+			assertTrue(status.contains("circuitAckObserved=false"));
+			assertFalse(status.contains(token)); assertFalse(status.contains("JSLPRIM"));
+			assertFalse(status.contains(fixture.bot().getSession().toUUIDString()));
+			var ack=Circuit.class.getDeclaredMethod("receivedAck",int.class); ack.setAccessible(true);
+			ack.invoke(circuit,decoded.getSequence()+1);
+			assertTrue(observed.get().describe().contains("circuitAckObserved=false"));
+			PacketAck reply=new PacketAck(); PacketAck_bPackets block=new PacketAck_bPackets();
+			block.vid=new U32(decoded.getSequence()); reply.bpackets=new ArrayList<>(); reply.bpackets.add(block);
+			var process=Circuit.class.getDeclaredMethod("processPacket",Packet.class); process.setAccessible(true);
+			process.invoke(circuit,new Packet(reply));
+			assertTrue(observed.get().describe().contains("circuitAckObserved=true"));
+			assertTrue(observed.get().describe().contains("do not prove chat dispatch"));
+		}
+	}
+	@Test void failedSocketSendIsNotReportedAsSuccessfulSubmission() throws Exception {
+		var fixture=InventoryHandoffTest.fixture();
+		try (DatagramSocket sender=new DatagramSocket()) {
+			Circuit circuit=new Circuit(fixture.bot(),"127.0.0.1",12345,1L,null);
+			field(circuit,"socket",sender); field(circuit,"address",new InetSocketAddress("127.0.0.1",12345));
+			sender.close();
+			ChatFromViewer message=new ChatFromViewer(fixture.bot());
+			message.bchatdata.vmessage=new Variable2("private request");
+			var observed=new AtomicReference<Packet.Transmission>();
+			// Legacy Circuit.send logs the first two failures instead of throwing; the trace must not hide them.
+			circuit.send(message,true,observed::set);
+			String status=observed.get().describe();
+			assertTrue(status.contains("socketSuccesses=0, socketFailures=1"));
+			assertTrue(status.contains("lastFailure=SocketException"));
+			assertTrue(status.contains("circuitAckObserved=false")); assertFalse(status.contains("private request"));
+		}
 	}
 }

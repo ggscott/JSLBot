@@ -9,6 +9,7 @@ import net.coagulate.JSLBot.Packets.Types.U8;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
+import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.nio.ByteBuffer;
@@ -28,6 +29,48 @@ public class Packet {
 	private final Message message;
 	byte flags;
 	int  sequence;
+	private volatile Transmission transmission;
+
+	/** Request-scoped wire facts only; never retains packet bytes, agent/session IDs or message content. */
+	public static final class Transmission {
+		private int attempts,successes,failures,wireBytes,writtenBytes,flags,sequence,extraLength,queuedAcks,wireAcks;
+		private Integer wireCode;
+		private String peer,lastFailure="none";
+		private boolean acknowledged;
+		public synchronized void attempted(byte[] bytes,int written,int acks,String destination) {
+			attempts++; wireBytes=bytes.length; writtenBytes=written; queuedAcks=acks; peer=destination;
+			flags=Byte.toUnsignedInt(bytes[0]); sequence=ByteBuffer.wrap(bytes).getInt(1);
+			extraLength=Byte.toUnsignedInt(bytes[5]);
+			wireAcks=(flags&0x10)==0?0:Byte.toUnsignedInt(bytes[bytes.length-1]);
+			wireCode=null;
+			if ((flags&0x80)==0&&extraLength==0) {
+				int first=Byte.toUnsignedInt(bytes[6]);
+				if (first!=255) { wireCode=first; }
+				else if (bytes.length>=8) {
+					int second=Byte.toUnsignedInt(bytes[7]);
+					if (second!=255) { wireCode=0xff00|second; }
+					else if (bytes.length>=10) { wireCode=ByteBuffer.wrap(bytes).getInt(6); }
+				}
+			}
+		}
+		public synchronized void succeeded() { successes++; }
+		public synchronized void failed(IOException error) { failures++; lastFailure=error.getClass().getSimpleName(); }
+		public synchronized void acknowledged() { acknowledged=true; }
+		public synchronized String describe() {
+			if (attempts==0) { return "packetTx{not attempted; circuit ACK not observed}"; }
+			return "packetTx{attempts="+attempts+", socketSuccesses="+successes+", socketFailures="+failures+
+				", lastFailure="+lastFailure+", wireBytes="+wireBytes+", serializedBytes="+writtenBytes+
+				", sequence="+Integer.toUnsignedString(sequence)+", flags=0x"+Integer.toHexString(flags)+
+				", extraHeaderBytes="+extraLength+", wireMessageId="+(wireCode==null?"unknown (encoded/extra header)":"0x"+Integer.toHexString(wireCode))+
+				", queuedAcks="+queuedAcks+", wireAckCount="+wireAcks+", peer="+peer+
+				", circuitAckObserved="+acknowledged+"; socket success/ACK do not prove chat dispatch or listener entry}";
+		}
+	}
+	public synchronized Transmission trackTransmission() {
+		if (transmission==null) { transmission=new Transmission(); }
+		return transmission;
+	}
+	@Nullable public Transmission transmission() { return transmission; }
 	
 	/**
 	 * Wrap a message into a packet.

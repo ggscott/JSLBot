@@ -4,6 +4,7 @@ import net.coagulate.JSLBot.*;
 import net.coagulate.JSLBot.JSLBot.CmdHelp;
 import net.coagulate.JSLBot.JSLBot.Param;
 import net.coagulate.JSLBot.Packets.Message;
+import net.coagulate.JSLBot.Packets.Packet;
 import net.coagulate.JSLBot.Packets.Messages.*;
 import net.coagulate.JSLBot.Packets.Types.*;
 import net.coagulate.JSLBot.Prims.*;
@@ -25,6 +26,7 @@ public class Prims extends Handler {
 	private record ListenerWindow(Connection connection,Capture trace,long expires) {}
 	private final Map<String,ListenerWindow> listenerWindows=new ConcurrentHashMap<>();
 	private final Object sendLock=new Object();
+	private final ThreadLocal<java.util.function.Consumer<Packet.Transmission>> sendObserver=new ThreadLocal<>();
 	private final long spacingMillis;
 	private final long captureTimeoutMillis;
 	private final long refreshTimeoutMillis,helperTimeoutMillis,discoveryTimeoutMillis;
@@ -739,16 +741,20 @@ public class Prims extends Handler {
 		attachListenerTrace(uuid,pending);
 		CaptureRequest requestState=new CaptureRequest(connection.region(),pending);
 		if (captures.putIfAbsent(uuid,requestState)!=null) { throw new IllegalStateException("Helper probe/capture already active"); }
+		var transmission=new java.util.concurrent.atomic.AtomicReference<Packet.Transmission>();
 		try {
 			ChatFromViewer request=new ChatFromViewer(bot);
 			request.bchatdata.vchannel=new S32(-782190); request.bchatdata.vtype=new U8(type);
 			request.bchatdata.vmessage=new Variable2("JSLPRIM|"+token+"|probe|"+uuid);
-			guardedSend(connection,request,()->connected(connection));
+			sendObserver.set(transmission::set);
+			try { guardedSend(connection,request,()->connected(connection)); }
+			finally { sendObserver.remove(); }
 			Capture.Meta meta=pending.awaitMetadata(helperTimeoutMillis); connected(connection);
 			verifyHelperMetadata(connection,root,parent,point,meta);
 			return meta;
 		} catch (IllegalStateException e) {
-			throw new IllegalStateException("Read-only helper probe speech="+mode+" failed; no automatic speech-mode fallback. "+e.getMessage(),e);
+			throw new IllegalStateException("Read-only helper probe speech="+mode+" failed; no automatic speech-mode fallback. "+e.getMessage()+"; "+
+				(transmission.get()==null?"packetTx=unobserved (no transmission inference)":transmission.get().describe()),e);
 		} finally { captures.remove(uuid,requestState); }
 	}
 	public synchronized String recoverHelper(String selector,String item,boolean execute,boolean confirmRecover) throws IOException {
@@ -1294,7 +1300,7 @@ public class Prims extends Handler {
 				throw new IllegalStateException("Login session changed; operation cancelled");
 			}
 			if (beforeSend.get()!=null) { beforeSend.get().run(); }
-			region.circuit().send(message,true);
+			region.circuit().send(message,true,sendObserver.get());
 			nextSend=System.nanoTime()+spacingMillis*1_000_000;
 		}
 	}

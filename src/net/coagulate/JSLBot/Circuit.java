@@ -262,9 +262,13 @@ public final class Circuit extends Thread implements Closeable {
 			}
 		}
 		try {
+			Packet.Transmission trace=p.transmission();
+			if (trace!=null) { trace.attempted(transmit,buffer.position(),sending.size(),address().getAddress().getHostAddress()+":"+address().getPort()); }
 			socket.send(packet);
+			if (trace!=null) { trace.succeeded(); }
 			errors=0;
 		} catch (@Nonnull final IOException e) {
+			if (p.transmission()!=null) { p.transmission().failed(e); }
 			log.log(SEVERE,"Error transmitting packet "+e,e);
 			errors++;
 			if (errors>=3) {
@@ -414,8 +418,13 @@ public final class Circuit extends Thread implements Closeable {
 	 * @param reliable Send as reliable/require ACKs
 	 */
 	public void send(final Message m,final boolean reliable) throws IllegalStateException {
+		send(m,reliable,null);
+	}
+	public void send(final Message m,final boolean reliable,
+	                 @Nullable final java.util.function.Consumer<Packet.Transmission> observer) throws IllegalStateException {
 		@Nonnull final Packet p=new Packet(m);
 		p.setReliable(reliable);
+		if (observer!=null) { observer.accept(p.trackTransmission()); }
 		try {
 			send(p);
 		} catch (final IOException e) {
@@ -567,6 +576,7 @@ public final class Circuit extends Thread implements Closeable {
 				log.log(Level.FINE,"Unexpected ACK {0}",seqno);
 				return;
 			}
+			if (match.transmission()!=null) { match.transmission().acknowledged(); }
 			inflight.remove(match);
 			inflight.notifyAll();
 		}
