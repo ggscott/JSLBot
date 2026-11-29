@@ -41,6 +41,14 @@ class ScriptMigrationIntegrationTest {
 		final Folder folder; final List<TaskInventory.Item> children=new ArrayList<>();
 		final List<String> events=new ArrayList<>(); int compilations,captures; boolean failSecondCompile,lostCopy,driftHelper,startStage;
 		String runningItem;
+		int permissionDrift;
+		int stagedStateReads;
+		TaskInventory.Item broaden(TaskInventory.Item item,boolean nextOwner) {
+			return new TaskInventory.Item(item.id(),item.parent(),item.asset(),item.creator(),item.owner(),item.group(),
+				item.baseMask(),item.ownerMask(),nextOwner?0:0x8000,item.everyoneMask(),nextOwner?0x82000:item.nextOwnerMask(),
+				item.groupOwned(),item.type(),item.inventoryType(),item.flags(),item.saleType(),item.salePrice(),
+				item.name(),item.description(),item.creationDate());
+		}
 		Layout.Snapshot baseline;
 		Service(InventoryHandoffTest.Bot bot,Configuration config,Folder folder) { super(bot,config); this.folder=folder; }
 		@Override public Capture.Meta probeHelper(String root) { return new Capture.Meta(ROOT,HudReadTest.WEARER,0,2); }
@@ -49,6 +57,12 @@ class ScriptMigrationIntegrationTest {
 			return selector.equalsIgnoreCase(ROOT)?List.copyOf(items):List.copyOf(children);
 		}
 		@Override public boolean scriptRunning(String target,String id) {
+			for (int i=0;i<items.size();i++) {
+				var item=items.get(i);
+				if (item.id().equalsIgnoreCase(id)&&item.name().startsWith("!!migration_")) {
+					if (++stagedStateReads==2&&permissionDrift==4) { items.set(i,broaden(item,false)); }
+				}
+			}
 			return id.equalsIgnoreCase(HELPER)||id.equalsIgnoreCase(runningItem);
 		}
 		@Override protected void send(Regional region,Message packet) {
@@ -76,7 +90,8 @@ class ScriptMigrationIntegrationTest {
 				assertEquals(2,folder.backups.size(),"Every protected original must be backed up first");
 				assertEquals(0,rez.bupdateblock.venabled.value,"Never run default script state_entry");
 				assertEquals(42,rez.bupdateblock.vobjectlocalid.value);
-				items.add(HelperInstallTest.script(UUID.randomUUID().toString(),PrimTracking.string(rez.binventoryblock.vname.value),0xe000));
+				var created=HelperInstallTest.script(UUID.randomUUID().toString(),PrimTracking.string(rez.binventoryblock.vname.value),0xe000);
+				items.add(permissionDrift==1?broaden(created,false):created);
 			} else if (packet instanceof RemoveTaskInventory remove) {
 				sent.add(packet); events.add("remove"); assertEquals(2,compilations,"Every source must compile before any removal");
 				assertTrue(items.removeIf(i->new LLUUID(i.id()).equals(remove.binventorydata.vitemid)));
@@ -91,6 +106,7 @@ class ScriptMigrationIntegrationTest {
 				assertTrue(items.stream().noneMatch(i->i.name().equals(name)),"Old exact name must be removed before binding");
 				items.set(index,copy(old,old.id(),old.parent(),name,desc,old.asset()));
 				assertEquals(PrimPackets.crc(items.get(index)),update.binventorydata.vcrc.value);
+				if (permissionDrift==3) { items.set(index,broaden(items.get(index),true)); }
 			} else { super.send(region,packet); }
 		}
 		@Override protected LLSDMap uploadTaskScript(Regional region,LLSDMap body,byte[] source) throws IOException {
@@ -107,6 +123,7 @@ class ScriptMigrationIntegrationTest {
 			if (failSecondCompile&&compilations==2) { throw new IOException("compiler echoed "+DESCRIPTION+" "+SOURCE); }
 			String asset=UUID.randomUUID().toString();
 			items.set(index,copy(stage,stage.id(),stage.parent(),stage.name(),stage.description(),asset));
+			if (permissionDrift==2) { items.set(index,broaden(items.get(index),false)); }
 			if (startStage) { runningItem=stage.id(); }
 			if (driftHelper) {
 				var helper=items.get(2); items.set(2,copy(helper,helper.id(),helper.parent(),helper.name(),"helper drift",helper.asset()));
@@ -191,5 +208,20 @@ class ScriptMigrationIntegrationTest {
 		assertTrue(recovery.compilationFailure().runningState().startsWith("RUNNING"));
 		assertFalse(s.events.contains("remove")); assertEquals(2,s.folder.backups.size());
 		assertTrue(s.sent.stream().noneMatch(p->p instanceof SetScriptRunning||p instanceof ScriptReset));
+	}
+	@Test void initialBroadPermissionAndCompileInstallDriftNeverCauseAutomaticPermissionRepairOrRetry() throws Exception {
+		for (int phase:new int[]{1,2,3,4}) {
+			var s=fixture(); s.permissionDrift=phase; var old=List.copyOf(s.items); var m=manifest(s);
+			Path journal=files.resolve("permissions-"+phase+".jsonl");
+			assertThrows(Exception.class,()->s.migrateScripts(m,InventoryHandoffTest.FOLDER,true,true,digest(s,m),journal));
+			assertEquals(phase==1||phase==4?0:phase==2?1:2,s.compilations);
+			assertEquals(phase==3?1:0,s.events.stream().filter(e->e.equals("remove")).count());
+			assertEquals(2,s.folder.backups.size());
+			assertEquals(old.subList(2,5),s.items.stream().filter(i->old.subList(2,5).contains(i)).toList());
+			assertTrue(s.sent.stream().filter(p->p instanceof UpdateTaskInventory).allMatch(p->
+				PrimTracking.string(((UpdateTaskInventory)p).binventorydata.vname.value).equals("HUD")));
+			assertFalse(Files.readString(journal).contains(DESCRIPTION));
+			assertTrue(s.sent.stream().noneMatch(p->p instanceof SetScriptRunning||p instanceof ScriptReset));
+		}
 	}
 }

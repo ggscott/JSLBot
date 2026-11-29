@@ -133,5 +133,16 @@ class PacketInventoryTest {
 		ByteBuffer raw=ByteBuffer.allocate(packet.size()); packet.writeBytes(raw);
 		assertEquals(packet.size(),raw.position());
 		assertThrows(IllegalArgumentException.class,()->TaskInventory.parse(text.substring(0,text.length()-2)));
+		for (String field:List.of("base_mask","owner_mask","group_mask","everyone_mask","next_owner_mask",
+			"owner_id","group_id","sale_type","sale_price")) {
+			String missing=text.replaceAll("(?m)^"+field+" [^\\n]*\\n","");
+			assertThrows(IllegalArgumentException.class,()->TaskInventory.parse(missing),field+" must not default to private");
+		}
+		assertFalse(TaskInventory.parse(text).get(0).groupOwned(),"Legacy export omits false group ownership");
+		assertThrows(IllegalArgumentException.class,()->TaskInventory.parse(text.replace("group_id ","group_owned unknown\ngroup_id ")));
+		assertThrows(IllegalArgumentException.class,()->TaskInventory.parse(text.replace("group_mask 00000000","group_mask unknown")));
+		assertThrows(IllegalArgumentException.class,()->TaskInventory.parse(text.replace("group_id ","group_owned\ngroup_id ")));
+		assertThrows(IllegalArgumentException.class,()->TaskInventory.parse(text.replace("group_mask 00000000","group_mask 00008000\ngroup_mask 00000000")));
+		assertThrows(IllegalArgumentException.class,()->TaskInventory.parse(text.replace("group_id ","group_owned 1\ngroup_owned 0\ngroup_id ")));
 	}
 }

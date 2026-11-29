@@ -7,6 +7,8 @@ import java.util.*;
 
 public final class TaskInventory {
 	private TaskInventory() {}
+	private static final Set<String> PERMISSION_FIELDS=Set.of("base_mask","owner_mask","group_mask","everyone_mask",
+		"next_owner_mask","owner_id","group_id","group_owned","sale_type","sale_price");
 	public record Item(String id,String parent,String asset,String creator,String owner,String group,
 	                   int baseMask,int ownerMask,int groupMask,int everyoneMask,int nextOwnerMask,
 	                   boolean groupOwned,int type,int inventoryType,int flags,int saleType,int salePrice,
@@ -44,6 +46,9 @@ public final class TaskInventory {
 				continue;
 			}
 			String[] pair=line.split("\\s+",2);
+			if (PERMISSION_FIELDS.contains(pair[0])&&(pair.length!=2||values.containsKey(pair[0]))) {
+				throw new IllegalArgumentException("Missing/ambiguous task inventory permission field "+pair[0]);
+			}
 			if (pair.length==2) { values.put(pair[0],pair[1].replaceFirst("\\|$","")); }
 		}
 		if (values!=null) { throw new IllegalArgumentException("Truncated task inventory"); }
@@ -55,7 +60,7 @@ public final class TaskInventory {
 		return new Item(required(v,"item_id"),required(v,"parent_id"),v.get("asset_id"),
 		                required(v,"creator_id"),required(v,"owner_id"),required(v,"group_id"),
 		                hex(v,"base_mask"),hex(v,"owner_mask"),hex(v,"group_mask"),hex(v,"everyone_mask"),
-		                hex(v,"next_owner_mask"),"1".equals(v.get("group_owned")),
+		                hex(v,"next_owner_mask"),groupOwned(v),
 		                type(required(v,"type")),type(required(v,"inv_type")),hex(v,"flags"),
 		                sale(required(v,"sale_type")),Integer.parseInt(required(v,"sale_price")),
 		                required(v,"name"),required(v,"desc"),Integer.parseInt(required(v,"creation_date")));
@@ -66,6 +71,13 @@ public final class TaskInventory {
 		return value;
 	}
 	private static int hex(Map<String,String> v,String key) { return Integer.parseUnsignedInt(required(v,key),16); }
+	private static boolean groupOwned(Map<String,String> v) {
+		// Legacy viewer exports omit this field when false.
+		String value=v.get("group_owned");
+		if (value==null||value.equals("0")) { return false; }
+		if (value.equals("1")) { return true; }
+		throw new IllegalArgumentException("Unknown task inventory group ownership");
+	}
 	private static int type(String name) {
 		return switch (name) {
 			case "texture"->0; case "sound"->1; case "callcard"->2; case "landmark"->3;

@@ -896,12 +896,17 @@ public class Prims extends Handler {
 	}
 	public synchronized String uploadStoppedScript(String root,String target,String item,String source,
 	                                              boolean execute,boolean confirmReplace) throws IOException {
+		return uploadStoppedScript(root,target,item,source,execute,confirmReplace,false);
+	}
+	private String uploadStoppedScript(String root,String target,String item,String source,
+	                                   boolean execute,boolean confirmReplace,boolean migrationPrivate) throws IOException {
 		source(source); root=Reindex.id(root); target=Reindex.id(target); item=Reindex.id(item);
 		if (!execute) { return "Preview: exact-item UpdateScriptTask is_script_running=false; source must already be stopped; root="+
 			root+" target="+target+" item="+item; }
 		require(confirmReplace,"confirmReplace"); Connection connection=connection();
 		checkStoppedUploadTarget(connection,root,target);
 		TaskInventory.Item before=requireScript(taskList(target),item);
+		if (migrationPrivate) { ScriptMigration.requirePrivateItem(before,connection.agent()); }
 		if (before.name().equals("JSLPrimCapture")) { throw new IllegalArgumentException("Stopped migration upload must not replace the capture helper"); }
 		if (!before.owner().equalsIgnoreCase(connection.agent())||before.groupOwned()||(before.baseMask()&before.ownerMask()&0x4000)==0) {
 			throw new IllegalArgumentException("Owned task script Modify permission unavailable; no upload sent");
@@ -913,6 +918,7 @@ public class Prims extends Handler {
 		try {
 			checkStoppedUploadTarget(connection,root,target);
 			TaskInventory.Item presend=requireScript(taskList(target),item);
+			if (migrationPrivate) { ScriptMigration.requirePrivateItem(presend,connection.agent()); }
 			if (!sameScriptItem(before,presend)||!sameAsset(before.asset(),presend.asset())||scriptRunning(target,item)) {
 				throw new IllegalStateException("Script identity/running state changed before upload; no upload sent");
 			}
@@ -938,6 +944,7 @@ public class Prims extends Handler {
 				return !knownAsset(now.asset())||sameAsset(expectedAsset,now.asset());
 			},refreshTimeoutMillis,"Compiled task asset not read back; upload may have succeeded, do not retry blindly");
 			observed=requireScript(taskList(target),item);
+			if (migrationPrivate) { ScriptMigration.requirePrivateItem(observed,connection.agent()); }
 			if (!sameScriptItem(before,observed)||knownAsset(observed.asset())&&!sameAsset(asset,observed.asset())) {
 				throw new IllegalStateException("Task item/asset changed during final readback");
 			}
@@ -1045,6 +1052,7 @@ public class Prims extends Handler {
 		String digest=ScriptMigration.previewHash(plan,parent);
 		if (!execute) { return Layout.JSON.toJson(Map.of("preview",true,"previewHash",digest,"root",root,
 			"sources",entries,"requirements",List.of("execute true","confirmReplace true","previewHash "+digest,
+			"fresh new-item private permissions: owned Modify, zero group/everyone, next-owner Move/none, not for sale",
 			"new migrationFile; fresh Copy backups; all runtime scripts already stopped; helper unchanged; no automatic resume"))); }
 		require(confirmReplace,"confirmReplace");
 		if (!digest.equals(previewHash)||migrationFile==null||Files.exists(migrationFile)) {
@@ -1092,6 +1100,7 @@ public class Prims extends Handler {
 					if (found.size()==1) {
 						TaskInventory.Item item=found.get(0);
 						try {
+							ScriptMigration.requirePrivateItem(item,connection.agent());
 							if (before.contains(Reindex.id(item.id()))||!item.script()||!item.owner().equalsIgnoreCase(connection.agent())||
 							    (item.ownerMask()&item.baseMask()&0x4000)==0||scriptRunning(root,item.id())) {
 								throw new IllegalStateException("New script not uniquely owned/Modify/stopped");
@@ -1108,7 +1117,7 @@ public class Prims extends Handler {
 			public String compile(String item,byte[] bytes) throws IOException {
 				StoppedUploadRecovery result;
 				try {
-					result=Layout.JSON.fromJson(uploadStoppedScript(root,root,item,new String(bytes,StandardCharsets.UTF_8),true,true),StoppedUploadRecovery.class);
+					result=Layout.JSON.fromJson(uploadStoppedScript(root,root,item,new String(bytes,StandardCharsets.UTF_8),true,true,true),StoppedUploadRecovery.class);
 				} catch (StoppedUploadFailure failure) {
 					StoppedUploadRecovery observed=failure.recovery;
 					throw new ScriptMigration.CompilationFailure(new ScriptMigration.CompilationObservation(observed.item(),observed.phase(),
@@ -1126,6 +1135,7 @@ public class Prims extends Handler {
 			public void rename(TaskInventory.Item item,String asset,String name,String description) {
 				checkStoppedUploadTarget(connection,root,root);
 				TaskInventory.Item current=requireScript(taskList(root),item.id());
+				ScriptMigration.requirePrivateItem(current,connection.agent());
 				if (!sameScriptItem(item,current)||(current.ownerMask()&current.baseMask()&0x4000)==0||scriptRunning(root,item.id())) {
 					throw new IllegalStateException("Staged owned/stopped item changed before installation");
 				}

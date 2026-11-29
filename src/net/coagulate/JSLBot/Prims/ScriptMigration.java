@@ -85,6 +85,15 @@ public final class ScriptMigration {
 			a.saleType()==b.saleType()&&a.salePrice()==b.salePrice();
 	}
 	private static boolean visibleAsset(String a) { return a!=null&&!a.equals("00000000-0000-0000-0000-000000000000"); }
+	public static void requirePrivateItem(TaskInventory.Item item,String agent) {
+		String owner=Reindex.id(agent);
+		if (owner.equals("00000000-0000-0000-0000-000000000000")||!item.script()||
+		    !item.owner().equalsIgnoreCase(owner)||item.groupOwned()||(item.baseMask()&item.ownerMask()&0x4000)==0||
+		    item.groupMask()!=0||item.everyoneMask()!=0||(item.nextOwnerMask()&~0x80000)!=0||
+		    item.saleType()!=0||item.salePrice()<0) {
+			throw new ObservationFailure("Migration item private permissions/ownership/no-sale not verified",List.of(item));
+		}
+	}
 	private static boolean compatibleAsset(String a,String b) { return !visibleAsset(a)||!visibleAsset(b)||a.equalsIgnoreCase(b); }
 	private static TaskInventory.Item item(Map<String,TaskInventory.Item> scope,String root,String id) {
 		TaskInventory.Item value=scope.get(Reindex.id(root)+":"+Reindex.id(id));
@@ -152,12 +161,14 @@ public final class ScriptMigration {
 				if (expected.containsKey(key)||!staged.name().equals(stageName)||!staged.script()||
 				    !staged.owner().equalsIgnoreCase(backend.agent())||staged.groupOwned()||
 				    (staged.baseMask()&staged.ownerMask()&0x4000)==0) { throw new IllegalStateException("New stopped owned script binding failed"); }
+				requirePrivateItem(staged,backend.agent());
 				expected.put(key,staged); changes.set(i,new Replacement(c.original(),c.name(),c.sourceSha256(),c.backup(),c.backupAsset(),identity(staged),null,false,false));
 				phase="compile-pending:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
 				verifyScope(expected,backend.scope());
 				String asset=Reindex.id(backend.compile(staged.id(),sources.get(c.original())));
 				if (!visibleAsset(asset)) { throw new IllegalStateException("Missing simulator compiled asset acknowledgement"); }
 				staged=item(backend.scope(),plan.root(),staged.id());
+				requirePrivateItem(staged,backend.agent());
 				if (!sameItem(expected.get(key),staged)||!compatibleAsset(asset,staged.asset())) { throw new IllegalStateException("Compiled item changed unexpectedly"); }
 				expected.put(key,staged); changes.set(i,new Replacement(c.original(),c.name(),c.sourceSha256(),c.backup(),c.backupAsset(),identity(staged),asset,visibleAsset(staged.asset()),false));
 				backend.geometry(); phase="staged-compiled-stopped:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
@@ -175,6 +186,7 @@ public final class ScriptMigration {
 				phase="install-name-pending:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
 				backend.rename(staged,c.compiledAsset(),old.name(),old.description());
 				TaskInventory.Item installed=item(backend.scope(),plan.root(),staged.id());
+				requirePrivateItem(installed,backend.agent());
 				TaskInventory.Item intended=new TaskInventory.Item(staged.id(),staged.parent(),c.compiledAsset(),staged.creator(),staged.owner(),staged.group(),
 					staged.baseMask(),staged.ownerMask(),staged.groupMask(),staged.everyoneMask(),staged.nextOwnerMask(),staged.groupOwned(),
 					staged.type(),staged.inventoryType(),staged.flags(),staged.saleType(),staged.salePrice(),old.name(),old.description(),staged.creationDate());

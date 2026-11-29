@@ -17,6 +17,13 @@ class ScriptMigrationTest {
 			i.groupMask(),i.everyoneMask(),i.nextOwnerMask(),i.groupOwned(),i.type(),i.inventoryType(),
 			i.flags(),i.saleType(),i.salePrice(),name,description,i.creationDate());
 	}
+	static TaskInventory.Item privacy(TaskInventory.Item i,int profile) {
+		return new TaskInventory.Item(i.id(),i.parent(),i.asset(),i.creator(),profile==8?id(99):i.owner(),i.group(),
+			profile==10?0:i.baseMask(),i.ownerMask(),profile==0?0x8000:profile==6?-1:0,profile==1?0x8000:0,
+			switch (profile) { case 2->0x82000; case 3->0x88000; case 4->0x84000; case 5->1; case 11->0; default->0x80000; },
+			profile==9,i.type(),i.inventoryType(),i.flags(),profile==7?1:0,profile==12?10:profile==13?-1:0,
+			i.name(),i.description(),i.creationDate());
+	}
 	static class Sim implements ScriptMigration.Backend {
 		Map<String,TaskInventory.Item> scope=new TreeMap<>(),original;
 		List<TaskInventory.Item> folder=new ArrayList<>();
@@ -25,6 +32,7 @@ class ScriptMigrationTest {
 		int copies,stages,compiles,removes,renames;
 		boolean noCopy,lostBackup,ambiguousBackup,changedPermissions,compileFail,lostStage,removeLost,renameLost,scopeDrift,journalFail;
 		boolean backupAssetDrift;
+		int initialPrivacy=-1,privacyDrift;
 		TaskInventory.Item asset(TaskInventory.Item i,String asset) {
 			return new TaskInventory.Item(i.id(),i.parent(),asset,i.creator(),i.owner(),i.group(),i.baseMask(),i.ownerMask(),
 				i.groupMask(),i.everyoneMask(),i.nextOwnerMask(),i.groupOwned(),i.type(),i.inventoryType(),i.flags(),
@@ -62,7 +70,7 @@ class ScriptMigrationTest {
 		}
 		public TaskInventory.Item stage(String name) throws IOException {
 			events.add("stage-stopped"); assertEquals(2,copies); assertEquals(0,removes); stages++;
-			TaskInventory.Item staged=item(id(9000+stages),id(1),name,0xe000,"staging");
+			TaskInventory.Item staged=privacy(item(id(9000+stages),id(1),name,0xe000,"staging"),initialPrivacy);
 			scope.put(key(staged.id()),staged);
 			if (lostStage) { throw new IOException("stage response lost"); }
 			return staged;
@@ -71,6 +79,7 @@ class ScriptMigrationTest {
 			events.add("compile-stopped"); compiles++; assertEquals(0,removes);
 			if (backupAssetDrift) { folder.set(0,asset(folder.get(0),id(19000))); }
 			if (compileFail) { throw new IOException("private-source-text configuration-secret"); }
+			if (privacyDrift==1) { scope.put(key(item),privacy(scope.get(key(item)),0)); }
 			if (scopeDrift) {
 				TaskInventory.Item helper=scope.get(key(id(1003)));
 				scope.put(key(helper.id()),ScriptMigrationTest.copy(helper,helper.id(),helper.parent(),"changed helper","",helper.ownerMask()));
@@ -84,6 +93,7 @@ class ScriptMigrationTest {
 		public void rename(TaskInventory.Item staged,String asset,String name,String description) {
 			events.add("install-stopped"); renames++;
 			if (!renameLost) { scope.put(key(staged.id()),ScriptMigrationTest.copy(staged,staged.id(),staged.parent(),name,description,staged.ownerMask())); }
+			if (privacyDrift==2) { scope.put(key(staged.id()),privacy(scope.get(key(staged.id())),2)); }
 		}
 		public void journal(ScriptMigration.Recovery state,boolean create) throws IOException {
 			if (journalFail) { throw new IOException("journal inaccessible"); }
@@ -169,5 +179,29 @@ class ScriptMigrationTest {
 		Sim sim=new Sim(); sim.backupAssetDrift=true;
 		assertThrows(IOException.class,()->run(sim)); assertEquals(2,sim.compiles); assertEquals(0,sim.removes);
 		assertTrue(sim.scope.keySet().containsAll(sim.original.keySet()));
+	}
+	@Test void broadUnknownUnownedOrForSaleInitialStageNeverReceivesSourceAndLeavesVerifiedBackups() {
+		for (int profile:new int[]{0,1,2,3,4,5,6,7,8,9,10,13}) {
+			Sim sim=new Sim(); sim.initialPrivacy=profile;
+			assertThrows(IOException.class,()->run(sim)); assertEquals(0,sim.compiles); assertEquals(0,sim.removes);
+			assertEquals(2,sim.folder.size()); assertEquals(1,sim.stages);
+			assertEquals(sim.original,sim.scope.entrySet().stream().filter(e->sim.original.containsKey(e.getKey()))
+				.collect(java.util.stream.Collectors.toMap(Map.Entry::getKey,Map.Entry::getValue)));
+			assertFalse(sim.journal.get(sim.journal.size()-1).complete());
+		}
+	}
+	@Test void privateNormalizationAcceptsAbsentNextOwnerMoveAndInactiveSalePriceWithoutRewritingOldMasks() throws Exception {
+		for (int profile:new int[]{-1,11,12}) {
+			Sim sim=new Sim(); sim.initialPrivacy=profile; assertTrue(run(sim).complete());
+			assertEquals(565248,sim.folder.get(0).ownerMask()); assertEquals(565248,sim.folder.get(0).nextOwnerMask());
+		}
+	}
+	@Test void permissionDriftAfterCompileOrInstallStopsBeforeAnyNextMutationAndRetainsRecovery() {
+		for (int phase:new int[]{1,2}) {
+			Sim sim=new Sim(); sim.privacyDrift=phase;
+			assertThrows(IOException.class,()->run(sim));
+			assertEquals(phase==1?0:1,sim.removes); assertEquals(phase==1?0:1,sim.renames);
+			assertFalse(sim.journal.get(sim.journal.size()-1).complete()); assertEquals(2,sim.folder.size());
+		}
 	}
 }
