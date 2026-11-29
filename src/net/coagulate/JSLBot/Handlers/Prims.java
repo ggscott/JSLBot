@@ -539,7 +539,7 @@ public class Prims extends Handler {
 		safeWaitThread();
 		Layout.uuid(item); Regional region=bot.getRegional(); ObjectData object=resolve(region,selector);
 		refresh(region,List.of(object)); requireAttachmentOwner(region,object);
-		String key=object.fullid.toUUIDString()+":"+item; ScriptReply pending=new ScriptReply(region);
+		String key=object.fullid.toUUIDString()+":"+new LLUUID(item).toUUIDString(); ScriptReply pending=new ScriptReply(region);
 		if (scriptReplies.putIfAbsent(key,pending)!=null) { throw new IllegalStateException("Script query already active"); }
 		try {
 			GetScriptRunning request=new GetScriptRunning(); request.bscript.vobjectid=object.fullid; request.bscript.vitemid=new LLUUID(item);
@@ -605,9 +605,12 @@ public class Prims extends Handler {
 		LLSDMap request=new LLSDMap(); request.put("task_id",new LLSDUUID(new LLUUID(resolve(region,selector).fullid.toUUIDString())));
 		request.put("item_id",new LLSDUUID(new LLUUID(item))); request.put("target",new LLSDString("mono"));
 		request.put("is_script_running",new LLSDBoolean(running));
-		region.circuit().getCAPS().uploadScript("UpdateScriptTask",request,source.getBytes(StandardCharsets.UTF_8));
+		uploadTaskScript(region,request,source.getBytes(StandardCharsets.UTF_8));
 		if (scriptRunning(selector,item)!=running) { throw new IllegalStateException("Compiled script running state mismatch"); }
 		return "Script compiled and running state verified";
+	}
+	protected LLSDMap uploadTaskScript(Regional region,LLSDMap request,byte[] source) throws IOException {
+		return region.circuit().getCAPS().uploadScript("UpdateScriptTask",request,source);
 	}
 	public synchronized String installHelper(String selector,boolean execute,boolean confirmInstall) throws IOException {
 		String source;
@@ -616,7 +619,8 @@ public class Prims extends Handler {
 			source=new String(in.readAllBytes(),StandardCharsets.UTF_8);
 		}
 		if (!execute) { return "Preview: create and install JSLPrimCapture script, then enable it"; }
-		require(confirmInstall,"confirmInstall"); Regional region=bot.getRegional(); ObjectData target=editable(region,selector);
+		require(confirmInstall,"confirmInstall"); Connection connection=connection();
+		Regional region=connection.region(); ObjectData target=editable(region,selector);
 		ObjectData avatar=region.getObject(bot.getUUID());
 		if (target.primState.parentId()!=0&&(avatar==null||target.primState.parentId()!=avatar.id.value)) {
 			throw new IllegalArgumentException("Capture helper must be installed in a root, not a child prim");
@@ -627,21 +631,46 @@ public class Prims extends Handler {
 		selector=target.fullid.toUUIDString();
 		source=source.replace("key BOT = NULL_KEY;","key BOT = \""+bot.getUUID().toUUIDString()+"\";")
 		             .replace("key OWNER = NULL_KEY;","key OWNER = \""+target.fullProperties.owner()+"\";");
-		if (taskList(selector).stream().anyMatch(i->i.name().equals("JSLPrimCapture"))) {
+		List<TaskInventory.Item> before=taskList(selector);
+		if (before.stream().anyMatch(i->i.name().equals("JSLPrimCapture"))) {
 			throw new IllegalArgumentException("Capture helper already exists; inspect it rather than overwrite");
 		}
-		LLSDMap request=new LLSDMap(); request.put("folder_id",new LLSDUUID(bot.getInventoryRoot()));
-		request.put("asset_type",new LLSDString("lsltext")); request.put("inventory_type",new LLSDString("lsl"));
-		request.put("name",new LLSDString("JSLPrimCapture")); request.put("description",new LLSDString("Explicit read-only HUD capture helper"));
-		request.put("everyone_mask",new LLSDInteger(0)); request.put("group_mask",new LLSDInteger(0));
-		request.put("next_owner_mask",new LLSDInteger(0)); request.put("expected_upload_cost",new LLSDInteger(0));
-		LLSDMap result=region.circuit().getCAPS().uploadScript("NewFileAgentInventory",request,source.getBytes(StandardCharsets.UTF_8));
-		String id=Inventory.primUUID(result,"new_inventory_item");
-		taskAdd(selector,id,true,false);
-		TaskInventory.Item item=taskList(selector).stream().filter(i->i.name().equals("JSLPrimCapture")).findFirst()
-		                            .orElseThrow(()->new IllegalStateException("Installed helper not found"));
-		uploadScript(selector,item.id(),source,true,true,true);
-		return "Read-only helper installed and compiled explicitly; source inventory item retained: "+id;
+		Set<String> existing=before.stream().map(i->Layout.uuid(i.id())).collect(java.util.stream.Collectors.toSet());
+		String root=target.fullid.toUUIDString(),createdItem=null;
+		int local=target.id.value,parent=target.primState.parentId();
+		try {
+			guardedSend(connection,PrimPackets.newScript(connection.identity(),local,root,"JSLPrimCapture",
+				"Explicit read-only HUD capture helper",(int)(System.currentTimeMillis()/1000)),()->{
+				connected(connection);
+				if (region.getObject(new LLUUID(root))!=target||target.fullid==null||!target.fullid.toUUIDString().equalsIgnoreCase(root)||
+				    target.id.value!=local||target.primState==null||
+				    target.primState.parentId()!=parent||target.fullProperties==null||
+				    !target.fullProperties.owner().equalsIgnoreCase(connection.agent())||(target.fullProperties.ownerMask()&0x4000)==0) {
+					throw new IllegalStateException("Helper target identity/ownership/permissions changed; no creation sent");
+				}
+			});
+			long deadline=System.nanoTime()+refreshTimeoutMillis*1_000_000;
+			while (true) {
+				connected(connection);
+				List<TaskInventory.Item> candidates=taskList(root).stream().filter(i->i.name().equals("JSLPrimCapture")).toList();
+				if (candidates.size()>1) { throw new IllegalStateException("Ambiguous helper creation; multiple same-named task items"); }
+				if (candidates.size()==1) {
+					TaskInventory.Item item=candidates.get(0); createdItem=InventoryHandoff.id(item.id());
+					if (existing.contains(createdItem)||!item.script()||!item.owner().equalsIgnoreCase(connection.agent())||
+					    item.groupOwned()||(item.ownerMask()&item.baseMask()&0x4000)==0) {
+						throw new IllegalStateException("New helper task identity/type/Modify permission did not verify");
+					}
+					break;
+				}
+				if (System.nanoTime()>=deadline) { throw new IllegalStateException("New helper task inventory item not observed"); }
+				sleep(100);
+			}
+			connected(connection); uploadScript(root,createdItem,source,true,true,true); connected(connection);
+			return "Read-only helper installed and compiled explicitly; task script item="+createdItem+"; no agent inventory source item created";
+		} catch (IOException|RuntimeException e) {
+			throw new IOException("Helper creation/upload attempted for root "+root+", created task item="+createdItem+
+				"; inspect primTaskList before retrying. No automatic removal/retry; an unfinished helper may remain stopped. "+e.getMessage(),e);
+		}
 	}
 	private static void source(String source) {
 		if (source.isBlank()||source.getBytes(StandardCharsets.UTF_8).length>1_000_000||
@@ -650,7 +679,7 @@ public class Prims extends Handler {
 		}
 	}
 	private static TaskInventory.Item requireScript(List<TaskInventory.Item> items,String id) {
-		return items.stream().filter(i->i.id().equals(id)&&i.script()).findFirst()
+		return items.stream().filter(i->i.id().equalsIgnoreCase(id)&&i.script()).findFirst()
 		            .orElseThrow(()->new IllegalArgumentException("Task script UUID unavailable"));
 	}
 	private ObjectData editable(Regional region,String selector) {

@@ -232,18 +232,43 @@ public final class CAPS extends Thread {
 		if (source.length==0||source.length>1_000_000) { throw new IllegalArgumentException("Invalid script source size"); }
 		Atomic raw=capabilities().get(capname);
 		if (raw==null) { throw new IOException("Unknown CAPS "+capname); }
-		LLSDMap response=invokeCAPS(capname,"",new LLSD(request));
-		if (response==null) { throw new IOException("Empty script CAPS response"); }
-		return finishScriptUpload(capname,URI.create(raw.toString()),response,source);
+		LLSDMap response;
+		try { response=invokeCAPS(capname,"",new LLSD(request)); }
+		catch (IOException e) {
+			// Transport exceptions can contain capability URLs, including in their causes.
+			throw new IOException("Script CAPS "+capname+" negotiation failed: "+scriptDetail(e.getMessage()));
+		}
+		if (response==null) { throw new IOException("Empty script CAPS "+capname+" response"); }
+		URI endpoint;
+		try { endpoint=URI.create(raw.toString()); }
+		catch (IllegalArgumentException e) { throw new IOException("Invalid script CAPS "+capname+" endpoint"); }
+		return finishScriptUpload(capname,endpoint,response,source);
+	}
+	private static String scriptDetail(String text) {
+		String redacted=Objects.toString(text,"<missing>").replaceAll("(?i)\\b[a-z][a-z0-9+.-]*://[^\\s<>\"']+","[URL redacted]")
+			.replaceAll("\\p{Cntrl}"," ");
+		return redacted.length()>512?redacted.substring(0,512)+"...":redacted;
+	}
+	private static String scriptResponse(LLSDMap response) {
+		StringBuilder detail=new StringBuilder();
+		for (String field:new String[]{"state","error","message","errors"}) {
+			Atomic value=response.get(field);
+			if (value==null&&!field.equals("state")) { continue; }
+			if (!detail.isEmpty()) { detail.append("; "); }
+			detail.append(field).append('=').append(scriptDetail(value==null?null:value instanceof LLSDString?value.toString():value.toXML()));
+		}
+		return detail+"; uploader="+(response.get("uploader")==null?"missing":"present");
 	}
 	static LLSDMap finishScriptUpload(String capname,URI endpoint,LLSDMap response,byte[] source) throws IOException {
 		if (!"upload".equals(response.get("state")==null?null:response.get("state").toString())||
-		    response.get("uploader")==null) { throw new IOException("Script upload negotiation failed"); }
+		    response.get("uploader")==null) { throw new IOException("Script upload "+capname+" negotiation failed: "+scriptResponse(response)); }
 		if (response.get("upload_price")!=null&&
 		    (!(response.get("upload_price") instanceof LLSDInteger price)||price.get()!=0)) {
 			throw new IOException("Paid script uploads are not authorized");
 		}
-		URI uploader=URI.create(response.get("uploader").toString());
+		URI uploader;
+		try { uploader=URI.create(response.get("uploader").toString()); }
+		catch (IllegalArgumentException e) { throw new IOException("Invalid script uploader URI: "+scriptResponse(response)); }
 		if (!Objects.equals(endpoint.getScheme(),uploader.getScheme())||
 		    !Objects.equals(endpoint.getHost(),uploader.getHost())||endpoint.getPort()!=uploader.getPort()||
 		    uploader.getUserInfo()!=null||!("http".equals(uploader.getScheme())||"https".equals(uploader.getScheme()))) {
@@ -261,12 +286,14 @@ public final class CAPS extends Thread {
 			if (bytes.length>1_000_000) { throw new IOException("Oversized script upload response"); }
 			LLSDMap result=(LLSDMap)new LLSD(new String(bytes,StandardCharsets.UTF_8)).getFirst();
 			if (!"complete".equals(result.get("state")==null?null:result.get("state").toString())) {
-				throw new IOException("Script upload failed: "+result.toXML());
+				throw new IOException("Script upload failed: "+scriptResponse(result));
 			}
 			if ("UpdateScriptTask".equals(capname)&&(!(result.get("compiled") instanceof LLSDBoolean compiled)||!compiled.get())) {
-				throw new IOException("Script compilation failed: "+result.toXML());
+				throw new IOException("Script compilation failed: "+scriptResponse(result));
 			}
 			return result;
+		} catch (IOException e) {
+			throw new IOException("Script CAPS "+capname+": "+scriptDetail(e.getMessage()));
 		} finally { connection.disconnect(); }
 	}
 	

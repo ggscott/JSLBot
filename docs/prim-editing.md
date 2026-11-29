@@ -95,7 +95,9 @@ primHelperInstall target <working-copy-root-UUID> execute true confirmInstall tr
 hudCapture target <working-copy-root-UUID> file "C:\hud\expanded.json" state expanded
 ```
 
-The first command only previews. Installation creates a zero-cost source inventory item through `NewFileAgentInventory`, copies it into the prim stopped, and compiles/enables it through `UpdateScriptTask`. The source item remains in agent inventory; partial installation/compile failures are errors, not success. Paid uploads are rejected. The module does not install it during discovery, read or capture.
+The first command only previews. Installation uses the viewer's legacy Contents/New Script flow: `RezScript` creates a stopped default LSL task item with null item/asset/transaction IDs, then fresh task inventory supplies its assigned item UUID. `UpdateScriptTask` compiles the bundled helper as Mono and enables it; running-state readback must agree. No agent inventory source item or `NewFileAgentInventory` upload is needed. Only a single newly created, bot-owned, modifiable helper is uploaded; existing same-named helpers are never overwritten. Partial creation/compile failures report the root and created task item (if known) and do not automatically remove/retry anything. Inspect `primTaskList`; an unfinished stopped helper requires an explicitly confirmed removal before reinstalling. Paid uploads are rejected. The module does not install it during discovery, read or capture.
+
+Script CAPS errors include bounded simulator state/error/message/compile-error fields, with capability/uploader URLs redacted. The unchanged `Auditor` handler can independently print XML parsing errors for legacy text task-inventory Xfers; Prims uses its separate correlated transfer and legacy-text parser, not Auditor's XML result.
 
 For an upload-free capture, install `resources\JSLPrimCapture.lsl` on the bot-owned editable working copy using your existing viewer/task inventory setup. Its default authorized bot is the object's owner; installation through JSLBot binds both identities automatically. Do not install it or inspect scripts on the locked live HUD. The capture path only reads; its separate floating-text path requires an explicit authenticated write request.
 
@@ -165,7 +167,7 @@ primHelperRemove target <root-UUID> execute true confirmRemove true
 
 Scripts copied from inventory start stopped. A no-copy item move additionally needs `allowNoCopy true`. Same-name replacement is never implicit. `primTaskReplace` aliases task-script source replacement through `primScriptUpload`; non-script replacements use separately confirmed removal and addition. Source must be preprocessed LSL; `#include`/`#define` input is rejected rather than silently compiled incorrectly. Upload defaults to stopped; add `running true` only intentionally. Reset is reported as submitted because the protocol has no reset-completion response.
 
-Wait for the normal initial inventory download to finish before task-add/helper-install operations. Inventory searches intentionally reject use during bootstrap; incoming item metadata is cached without invoking those readiness-gated searches.
+Wait for the normal initial inventory download to finish before task-add and inventory handoff operations. Helper creation is task-local and does not depend on an agent inventory source item. Inventory searches intentionally reject use during bootstrap; incoming item metadata is cached without invoking those readiness-gated searches.
 
 ## Provisional equipment-strip example
 

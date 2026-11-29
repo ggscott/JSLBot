@@ -125,6 +125,16 @@ public final class PrimPackets {
 		packet.bupdatedata.vlocalid=new U32(id); packet.bupdatedata.vkey=new U8(0);
 		inventory(packet.binventorydata,item); return packet;
 	}
+	public static RezScript newScript(Identity identity,int localId,String root,String name,String description,int creationDate) {
+		String zero="00000000-0000-0000-0000-000000000000";
+		TaskInventory.Item item=new TaskInventory.Item(zero,root,zero,identity.agent(),identity.agent(),zero,
+			0x7fffffff,0x7fffffff,0,0,0x80000,false,10,10,0,0,0,name,description,creationDate);
+		RezScript packet=agent(new RezScript(),identity);
+		packet.bupdateblock.vobjectlocalid=new U32(localId); packet.bupdateblock.venabled=bool(false);
+		inventory(packet.binventoryblock,item);
+		packet.binventoryblock.vtransactionid=new LLUUID();
+		return packet;
+	}
 	private static void inventory(Block target,TaskInventory.Item i) {
 		set(target,"vitemid",new LLUUID(i.id())); set(target,"vfolderid",new LLUUID(i.parent()));
 		set(target,"vcreatorid",new LLUUID(i.creator())); set(target,"vownerid",new LLUUID(i.owner()));
