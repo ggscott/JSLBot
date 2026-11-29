@@ -4,6 +4,8 @@ import net.coagulate.JSLBot.Packets.Packet;
 import net.coagulate.JSLBot.Packets.Messages.ChatFromViewer;
 import net.coagulate.JSLBot.Packets.Messages.PacketAck;
 import net.coagulate.JSLBot.Packets.Messages.PacketAck_bPackets;
+import net.coagulate.JSLBot.Packets.Messages.ScriptDialogReply;
+import net.coagulate.JSLBot.Prims.PrimPackets;
 import net.coagulate.JSLBot.Packets.Types.*;
 import org.junit.jupiter.api.Test;
 import java.net.*;
@@ -26,7 +28,7 @@ class CircuitChatTest {
 			field(circuit,"socket",sender);
 			field(circuit,"address",new InetSocketAddress(InetAddress.getLoopbackAddress(),receiver.getLocalPort()));
 			ChatFromViewer message=new ChatFromViewer(fixture.bot());
-			message.bchatdata.vchannel=new S32(-782190);
+			message.bchatdata.vchannel=new S32(12345);
 			String text="JSLPRIM|aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa|probe|abcdefab-1111-1111-1111-111111111111";
 			message.bchatdata.vmessage=new Variable2(text);
 			for (int speech:new int[]{1,2}) { for (boolean zeroCoded:new boolean[]{false,true}) {
@@ -40,7 +42,7 @@ class CircuitChatTest {
 				byte[] first=receive(receiver);
 				Packet decoded=Packet.decode(ByteBuffer.wrap(first));
 				assertNotNull(decoded); assertEquals(Set.of(0x12345678),decoded.appendedacks);
-				assertEquals(-782190,((ChatFromViewer)decoded.message()).bchatdata.vchannel.value);
+				assertEquals(12345,((ChatFromViewer)decoded.message()).bchatdata.vchannel.value);
 				assertEquals(speech,((ChatFromViewer)decoded.message()).bchatdata.vtype.value);
 				assertEquals(message.bchatdata.vmessage.toString(),((ChatFromViewer)decoded.message()).bchatdata.vmessage.toString());
 				assertEquals(1,first[first.length-1]);
@@ -50,7 +52,7 @@ class CircuitChatTest {
 				expected.put(HexFormat.of().parseHex(fixture.bot().getUUID().toUUIDString().replace("-","")));
 				expected.put(HexFormat.of().parseHex(fixture.bot().getSession().toUUIDString().replace("-","")));
 				expected.order(ByteOrder.LITTLE_ENDIAN).putShort((short)(utf8.length+1)).put(utf8).put((byte)0);
-				expected.put((byte)speech).putInt(-782190);
+				expected.put((byte)speech).putInt(12345);
 				assertEquals(expected.capacity(),expected.position());
 				byte[] body=zeroCoded?BotUtils.zeroEncode(expected.array()):expected.array();
 				assertEquals(body.length+5,first.length);
@@ -79,10 +81,10 @@ class CircuitChatTest {
 			Circuit circuit=new Circuit(fixture.bot(),"127.0.0.1",receiver.getLocalPort(),1L,null);
 			field(circuit,"socket",sender);
 			field(circuit,"address",new InetSocketAddress(InetAddress.getLoopbackAddress(),receiver.getLocalPort()));
-			ChatFromViewer message=new ChatFromViewer(fixture.bot());
-			message.bchatdata.vchannel=new S32(-782190); message.bchatdata.vtype=new U8(1);
 			String token="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
-			message.bchatdata.vmessage=new Variable2("JSLPRIM|"+token+"|probe|abcdefab-1111-1111-1111-111111111111");
+			String text="JSLPRIM|"+token+"|probe|abcdefab-1111-1111-1111-111111111111";
+			ScriptDialogReply message=PrimPackets.helperRequest(new PrimPackets.Identity(
+				fixture.bot().getUUID().toUUIDString(),fixture.bot().getSession().toUUIDString()),text);
 			var observed=new AtomicReference<Packet.Transmission>();
 			circuit.send(message,true,observed::set);
 			byte[] datagram=receive(receiver);
@@ -91,7 +93,16 @@ class CircuitChatTest {
 			assertTrue(status.contains("attempts=1, socketSuccesses=1, socketFailures=0"));
 			assertTrue(status.contains("wireBytes="+datagram.length+", serializedBytes="+datagram.length));
 			assertTrue(status.contains("sequence="+Integer.toUnsignedString(decoded.getSequence())));
-			assertTrue(status.contains("wireMessageId=0xffff0050")); assertTrue(status.contains("flags=0x40"));
+			assertTrue(status.contains("wireMessageId=0xffff00bf")); assertTrue(status.contains("flags=0x40"));
+			byte[] agent=HexFormat.of().parseHex(fixture.bot().getUUID().toUUIDString().replace("-",""));
+			byte[] session=HexFormat.of().parseHex(fixture.bot().getSession().toUUIDString().replace("-",""));
+			byte[] utf8=text.getBytes(StandardCharsets.UTF_8);
+			ByteBuffer expected=ByteBuffer.allocate(10+32+16+4+4+1+utf8.length+1);
+			expected.put((byte)0x40).putInt(decoded.getSequence()).put((byte)0).putInt(0xffff00bf);
+			expected.put(agent).put(session).put(agent);
+			expected.order(ByteOrder.LITTLE_ENDIAN).putInt(-782190).putInt(0).put((byte)(utf8.length+1)).put(utf8).put((byte)0);
+			assertArrayEquals(expected.array(),datagram);
+			assertEquals(text,((ScriptDialogReply)decoded.message()).bdata.vbuttonlabel.toString());
 			assertTrue(status.contains("circuitAckObserved=false"));
 			assertFalse(status.contains(token)); assertFalse(status.contains("JSLPRIM"));
 			assertFalse(status.contains(fixture.bot().getSession().toUUIDString()));

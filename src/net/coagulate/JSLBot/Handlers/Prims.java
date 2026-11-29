@@ -206,9 +206,7 @@ public class Prims extends Handler {
 		CaptureRequest pending=new CaptureRequest(region,capture);
 		if (captures.putIfAbsent(rootId,pending)!=null) { throw new IllegalStateException("Capture already in progress"); }
 		try {
-			ChatFromViewer request=new ChatFromViewer(bot);
-			request.bchatdata.vchannel=new S32(-782190); request.bchatdata.vtype=new U8(1);
-			request.bchatdata.vmessage=new Variable2("JSLPRIM|"+token+"|capture|"+rootId);
+			ScriptDialogReply request=PrimPackets.helperRequest(identity(),"JSLPRIM|"+token+"|capture|"+rootId);
 			send(region,request);
 			capture.awaitMetadata(helperTimeoutMillis);
 			List<Capture.Probe> probes=capture.await(captureTimeoutMillis);
@@ -728,11 +726,9 @@ public class Prims extends Handler {
 	}
 	public Capture.Meta probeHelper(String selector,String speech) {
 		String mode=speech==null||speech.isBlank()?"normal":speech.trim().toLowerCase(Locale.ROOT);
-		int type=switch (mode) {
-			case "normal" -> 1;
-			case "shout" -> 2;
-			default -> throw new IllegalArgumentException("Helper probe speech must be normal or shout");
-		};
+		if (!mode.equals("normal")) {
+			throw new IllegalArgumentException("Helper requests use negative-channel ScriptDialogReply with no speech-volume field; only normal is supported, no request sent");
+		}
 		safeWaitThread(); Connection connection=connection();
 		ObjectData root=helperRoot(connection,selector,false);
 		String uuid=Layout.uuid(root.fullid.toUUIDString()),token=UUID.randomUUID().toString();
@@ -743,9 +739,7 @@ public class Prims extends Handler {
 		if (captures.putIfAbsent(uuid,requestState)!=null) { throw new IllegalStateException("Helper probe/capture already active"); }
 		var transmission=new java.util.concurrent.atomic.AtomicReference<Packet.Transmission>();
 		try {
-			ChatFromViewer request=new ChatFromViewer(bot);
-			request.bchatdata.vchannel=new S32(-782190); request.bchatdata.vtype=new U8(type);
-			request.bchatdata.vmessage=new Variable2("JSLPRIM|"+token+"|probe|"+uuid);
+			ScriptDialogReply request=PrimPackets.helperRequest(connection.identity(),"JSLPRIM|"+token+"|probe|"+uuid);
 			sendObserver.set(transmission::set);
 			try { guardedSend(connection,request,()->connected(connection)); }
 			finally { sendObserver.remove(); }
@@ -753,7 +747,7 @@ public class Prims extends Handler {
 			verifyHelperMetadata(connection,root,parent,point,meta);
 			return meta;
 		} catch (IllegalStateException e) {
-			throw new IllegalStateException("Read-only helper probe speech="+mode+" failed; no automatic speech-mode fallback. "+e.getMessage()+"; "+
+			throw new IllegalStateException("Read-only helper probe speech="+mode+" route=ScriptDialogReply failed; no automatic speech-mode fallback. "+e.getMessage()+"; "+
 				(transmission.get()==null?"packetTx=unobserved (no transmission inference)":transmission.get().describe()),e);
 		} finally { captures.remove(uuid,requestState); }
 	}
@@ -1074,9 +1068,8 @@ public class Prims extends Handler {
 		String token=UUID.randomUUID().toString(); TextReply pending=new TextReply(root,region);
 		textReplies.put(token,pending);
 		try {
-			ChatFromViewer packet=new ChatFromViewer(bot); packet.bchatdata.vchannel=new S32(-782190); packet.bchatdata.vtype=new U8(1);
-			byte[] utf8=textMessage(root,edit,token).getBytes(StandardCharsets.UTF_8);
-			packet.bchatdata.vmessage=new Variable2(Arrays.copyOf(utf8,utf8.length+1)); send(region,packet);
+			ScriptDialogReply packet=PrimPackets.helperRequest(identity(),textMessage(root,edit,token));
+			send(region,packet);
 			await(()->pending.result!=null,15000,"Explicit floating-text helper reply unavailable");
 			if (!pending.result.isEmpty()) { throw new IllegalStateException("Floating-text helper rejected edit: "+pending.result); }
 		} finally { textReplies.remove(token,pending); }
@@ -1084,7 +1077,7 @@ public class Prims extends Handler {
 	private static String textMessage(String root,Layout.Edit edit,String token) {
 		String json=new com.google.gson.Gson().toJson(Map.of("link",edit.link(),"uuid",edit.uuid(),"text",edit.text()));
 		String message="JSLPRIM|"+token+"|text|"+root+"|"+json;
-		if (message.getBytes(StandardCharsets.UTF_8).length>1022) { throw new IllegalArgumentException("Floating-text request exceeds chat protocol limit"); }
+		if (message.getBytes(StandardCharsets.UTF_8).length>254) { throw new IllegalArgumentException("Floating-text request exceeds negative-channel 254-byte protocol limit"); }
 		return message;
 	}
 	private static void checkBaseline(Layout.Snapshot before,Layout.Snapshot after) {
@@ -1523,7 +1516,7 @@ public class Prims extends Handler {
 	}
 	@CmdHelp(description="Read-only authenticated helper metadata probe; not a complete capture or installation")
 	public String primHelperProbeCommand(CommandEvent event,@Param(name="target",description="Exact working-copy root selector") String target,
-		@Param(name="speech",description="normal (default) or shout; one-shot private-channel delivery/range diagnostic, no fallback") String speech) {
+		@Param(name="speech",description="normal only; negative-channel ScriptDialogReply has no shout/whisper field, no fallback") String speech) {
 		return Layout.JSON.toJson(probeHelper(target,speech));
 	}
 	@CmdHelp(description="Explicitly recompile/enable only the selected existing helper; no duplicate creation/removal")

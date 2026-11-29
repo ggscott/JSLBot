@@ -34,6 +34,25 @@ class PacketInventoryTest {
 		assertEquals("café",PrimTracking.string(PrimPackets.text("café").value));
 		assertThrows(IllegalArgumentException.class,()->PrimPackets.text("x".repeat(255)));
 	}
+	@Test void rezCoordinatesAreDirectCentersNotSurfaceIntersections() {
+		ObjectAdd packet=PrimPackets.rez(identity(),new Layout.Vec(130,139,902),new Layout.Rotation(0,0,0,1),
+			new Layout.Vec(.25,.25,.25),null);
+		ByteBuffer bytes=ByteBuffer.allocate(packet.size()); packet.writeBytes(bytes); bytes.flip();
+		ObjectAdd decoded=new ObjectAdd(); decoded.readBytes(bytes);
+		assertEquals(1,decoded.bobjectdata.vbypassraycast.value);
+		assertEquals(0,decoded.bobjectdata.vrayendisintersection.value);
+		assertEquals(130,decoded.bobjectdata.vrayend.x); assertEquals(139,decoded.bobjectdata.vrayend.y);
+		assertEquals(902,decoded.bobjectdata.vrayend.z); assertEquals(.25,decoded.bobjectdata.vscale.z);
+	}
+	@Test void negativeChannelRequestsPreserveUtf8WithinVariableOneLimit() {
+		String text="é".repeat(127);
+		ScriptDialogReply packet=PrimPackets.helperRequest(identity(),text);
+		ByteBuffer bytes=ByteBuffer.allocate(packet.size()); packet.writeBytes(bytes); bytes.flip();
+		ScriptDialogReply decoded=new ScriptDialogReply(); decoded.readBytes(bytes);
+		assertEquals(text,PrimTracking.string(decoded.bdata.vbuttonlabel.value));
+		assertEquals(255,decoded.bdata.vbuttonlabel.value.length);
+		assertThrows(IllegalArgumentException.class,()->PrimPackets.helperRequest(identity(),"é".repeat(128)));
+	}
 	@Test void xferRequiresExactLengthAndAcceptsOutOfOrderDuplicates() {
 		TaskInventory.Transfer t=new TaskInventory.Transfer();
 		t.accept(0x80000001,new byte[]{3,4});

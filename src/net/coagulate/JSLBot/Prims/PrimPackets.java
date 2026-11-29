@@ -79,7 +79,15 @@ public final class PrimPackets {
 		packet.bobjectdata.vaddflags=new U32(2);
 		packet.bobjectdata.vscale=vector(scale); packet.bobjectdata.vrotation=rotation(rotation);
 		packet.bobjectdata.vraystart=vector(position); packet.bobjectdata.vrayend=vector(position);
-		packet.bobjectdata.vbypassraycast=new U8(1); packet.bobjectdata.vrayendisintersection=new U8(1);
+		packet.bobjectdata.vbypassraycast=new U8(1); packet.bobjectdata.vrayendisintersection=new U8(0);
+		return packet;
+	}
+	public static ScriptDialogReply helperRequest(Identity identity,String message) {
+		ScriptDialogReply packet=agent(new ScriptDialogReply(),identity);
+		// Match the viewer's negative-channel chat route; no pending dialog is required.
+		packet.bdata.vobjectid=new LLUUID(identity.agent());
+		packet.bdata.vchatchannel=new S32(-782190); packet.bdata.vbuttonindex=new S32(0);
+		packet.bdata.vbuttonlabel=text(message);
 		return packet;
 	}
 	public static Map<String,Integer> boxShape() {

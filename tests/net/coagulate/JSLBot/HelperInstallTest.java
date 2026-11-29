@@ -25,7 +25,6 @@ class HelperInstallTest {
 		boolean stateReply=true,udpReply,helperReply=true,wrongReplyItem,wrongProbeWearer,changeProbePoint;
 		boolean xmlChatReply,wrongProbeSource,wrongProbeToken;
 		boolean startupReply=true,staleStartupToken,startupAsMetadata;
-		boolean shoutOnlyReply;
 		boolean listenerReports;
 		String listenerStage="accepted",compilationNonce;
 		int chatType=8;
@@ -59,19 +58,19 @@ class HelperInstallTest {
 					try { scriptRunningReplyXMLImmediate(new XMLEvent(client,from,body,"ScriptRunningReply")); }
 					catch (IOException e) { throw new IllegalStateException(e); }
 				}
-			} else if (message instanceof ChatFromViewer request) {
+			} else if (message instanceof ScriptDialogReply request) {
 				sent.add(message);
 				if (!helperReply&&!listenerReports) { return; }
 				ByteBuffer wire=ByteBuffer.allocate(request.size()); request.writeBytes(wire); wire.flip();
-				ChatFromViewer received=new ChatFromViewer(); received.readBytes(wire);
+				ScriptDialogReply received=new ScriptDialogReply(); received.readBytes(wire);
 				assertEquals(client.getUUID(),received.bagentdata.vagentid);
 				assertEquals(client.getSession(),received.bagentdata.vsessionid);
-				assertEquals(-782190,received.bchatdata.vchannel.value);
-				assertTrue(received.bchatdata.vtype.value==1||received.bchatdata.vtype.value==2);
-				String[] fields=PrimTracking.string(received.bchatdata.vmessage.value).split("\\|",4);
+				assertEquals(client.getUUID(),received.bdata.vobjectid);
+				assertEquals(-782190,received.bdata.vchatchannel.value);
+				assertEquals(0,received.bdata.vbuttonindex.value);
+				String[] fields=PrimTracking.string(received.bdata.vbuttonlabel.value).split("\\|",4);
 				assertEquals(HudReadTest.ROOT.toLowerCase(Locale.ROOT),fields[3]);
-				assertTrue(received.bchatdata.vmessage.value.length<254);
-				if (shoutOnlyReply&&received.bchatdata.vtype.value!=2) { return; }
+				assertTrue(received.bdata.vbuttonlabel.value.length<=255);
 				String token=wrongProbeToken?UUID.randomUUID().toString():fields[1];
 				if (listenerReports) {
 					if (!listenerStage.equals("none")&&!listenerStage.equals("source_only")) {
@@ -275,8 +274,8 @@ class HelperInstallTest {
 			var nonce=java.util.regex.Pattern.compile("(?m)^string STARTUP_TOKEN = \"([^\"]+)\";")
 				.matcher(new String(service.source,StandardCharsets.UTF_8));
 			assertTrue(nonce.find()); assertTrue(nonces.add(nonce.group(1)));
-			ChatFromViewer probe=(ChatFromViewer)service.sent.stream().filter(m->m instanceof ChatFromViewer).reduce((a,b)->b).orElseThrow();
-			assertNotEquals(nonce.group(1),PrimTracking.string(probe.bchatdata.vmessage.value).split("\\|")[1]);
+			ScriptDialogReply probe=(ScriptDialogReply)service.sent.stream().filter(m->m instanceof ScriptDialogReply).reduce((a,b)->b).orElseThrow();
+			assertNotEquals(nonce.group(1),PrimTracking.string(probe.bdata.vbuttonlabel.value).split("\\|")[1]);
 		}
 		assertEquals(2,service.uploads); assertEquals(1,service.items.size());
 	}
@@ -294,21 +293,24 @@ class HelperInstallTest {
 		service.wrongProbeWearer=false; service.changeProbePoint=true;
 		assertThrows(IllegalStateException.class,()->service.probeHelper(HudReadTest.ROOT));
 	}
-	@Test void privateShoutProbeIsExplicitSingleShotAndNeverUploadsOrFallsBack() throws Exception {
-		Service service=fixture(); service.shoutOnlyReply=true;
+	@Test void negativeChannelProbeUsesViewerRouteAndRejectsUnsupportedVolumeWithoutFallback() throws Exception {
+		Service service=fixture(); service.helperReply=false;
 		String error=assertThrows(IllegalStateException.class,()->service.probeHelper(HudReadTest.ROOT)).getMessage();
 		assertTrue(error.contains("speech=normal")); assertTrue(error.contains("no automatic speech-mode fallback"));
-		assertEquals(1,service.sent.stream().filter(m->m instanceof ChatFromViewer).count());
-		assertEquals(1,Layout.parse(service.primHelperProbeCommand(null,HudReadTest.ROOT,"shout"),Capture.Meta.class).count());
-		assertEquals(2,service.sent.stream().filter(m->m instanceof ChatFromViewer).count());
+		assertEquals(1,service.sent.stream().filter(m->m instanceof ScriptDialogReply).count());
+		service.helperReply=true;
+		assertEquals(1,Layout.parse(service.primHelperProbeCommand(null,HudReadTest.ROOT,"normal"),Capture.Meta.class).count());
+		assertEquals(2,service.sent.stream().filter(m->m instanceof ScriptDialogReply).count());
 		int before=service.sent.size();
 		assertThrows(IllegalArgumentException.class,()->service.probeHelper(HudReadTest.ROOT,"public"));
 		assertThrows(IllegalArgumentException.class,()->service.probeHelper(HudReadTest.ROOT,"whisper"));
+		assertThrows(IllegalArgumentException.class,()->service.probeHelper(HudReadTest.ROOT,"shout"));
 		assertEquals(before,service.sent.size()); assertEquals(0,service.uploads);
 		assertFalse(service.sent.stream().anyMatch(m->m instanceof RezScript||m instanceof RemoveTaskInventory||m instanceof ScriptReset));
 		service.root(HudReadTest.ROOT,42,38,HudReadTest.OWNER,null);
-		assertThrows(IllegalArgumentException.class,()->service.probeHelper(HudReadTest.ROOT,"shout"));
-		assertEquals(2,service.sent.stream().filter(m->m instanceof ChatFromViewer).count());
+		assertThrows(IllegalArgumentException.class,()->service.probeHelper(HudReadTest.ROOT));
+		assertEquals(2,service.sent.stream().filter(m->m instanceof ScriptDialogReply).count());
+		assertFalse(service.sent.stream().anyMatch(m->m instanceof ChatFromViewer));
 	}
 	@Test void oneExistingItemRecoveryCorrelatesListenerDiagnosticsWithoutAnotherUploadOrMetadataFallback() throws Exception {
 		for (String stage:List.of("none","source_only","reject_root","accepted")) {
@@ -325,7 +327,7 @@ class HelperInstallTest {
 			if (stage.equals("reject_root")) { assertTrue(error.contains("rejected request: root check")); }
 			if (stage.equals("accepted")) { assertTrue(error.contains("requestListen{entered=true, accepted=true")); }
 			assertEquals(1,service.uploads); assertEquals(List.of(helper,restricted),service.items);
-			assertEquals(1,service.sent.stream().filter(m->m instanceof ChatFromViewer).count());
+			assertEquals(1,service.sent.stream().filter(m->m instanceof ScriptDialogReply).count());
 			assertFalse(service.sent.stream().anyMatch(m->m instanceof RezScript||m instanceof RemoveTaskInventory||m instanceof ScriptReset));
 			String source=new String(service.source,StandardCharsets.UTF_8);
 			assertTrue(source.contains("if (id != BOT)")); assertTrue(source.contains("if (llGetOwner() != OWNER)"));

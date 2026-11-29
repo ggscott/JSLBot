@@ -73,8 +73,8 @@ class HudReadTest {
 				((net.coagulate.JSLBot.Handlers.Objects)client.getHandler("Objects")).objectPropertiesFamilyUDPImmediate(
 					new UDPEvent(client,region,reply,"ObjectPropertiesFamily"));
 			}
-			if (message instanceof ChatFromViewer request&&helperReply) {
-				String token=net.coagulate.JSLBot.Prims.PrimTracking.string(request.bchatdata.vmessage.value).split("\\|")[1];
+			if (message instanceof ScriptDialogReply request&&helperReply) {
+				String token=net.coagulate.JSLBot.Prims.PrimTracking.string(request.bdata.vbuttonlabel.value).split("\\|")[1];
 				var state=region.getObject(42).primState;
 				List<Layout.Face> faces=new ArrayList<>();
 				for (int face=0;face<6;face++) {
@@ -157,7 +157,7 @@ class HudReadTest {
 		assertThrows(IllegalArgumentException.class,()->f.prims.taskList(ROOT));
 		assertThrows(IllegalArgumentException.class,()->f.prims.scriptRunning(ROOT,ROOT));
 		assertThrows(IllegalArgumentException.class,()->f.prims.installHelper(ROOT,true,true));
-		assertFalse(f.prims.sent.stream().anyMatch(m->m instanceof RequestTaskInventory||m instanceof GetScriptRunning||m instanceof ChatFromViewer));
+		assertFalse(f.prims.sent.stream().anyMatch(m->m instanceof RequestTaskInventory||m instanceof GetScriptRunning||m instanceof ScriptDialogReply||m instanceof ChatFromViewer));
 		f.prims.owner=WEARER;
 		String missingHelper=assertThrows(IllegalStateException.class,()->f.prims.captureHUD(ROOT,"expanded")).getMessage();
 		assertTrue(missingHelper.contains("Capture helper metadata unavailable"));
