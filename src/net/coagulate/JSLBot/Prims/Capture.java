@@ -17,7 +17,24 @@ public final class Capture {
 	private Meta meta;
 	private String error;
 	private int bytes;
+	private int rootChatUDP,rootChatLLSD,rootDebug,rootProtocol,matchingToken,wrongSource,wrongRegion;
 	public Capture(String root,String token) { this.root=Layout.uuid(root); this.token=token; }
+	public synchronized void receiveChat(String source,String message,boolean sameRegion,boolean xml,int type) {
+		boolean fromRoot=root.equalsIgnoreCase(source),matches=message.startsWith("JSLPRIM|"+token+"|");
+		if (!fromRoot&&!matches) { return; }
+		if (!sameRegion) { wrongRegion++; return; }
+		if (!fromRoot) { wrongSource++; return; }
+		if (xml) { rootChatLLSD++; } else { rootChatUDP++; }
+		if (type==6) { rootDebug++; }
+		if (message.startsWith("JSLPRIM|")) { rootProtocol++; }
+		if (matches) { matchingToken++; }
+		accept(source,message);
+	}
+	private String transport() {
+		return "transport{rootChatUDP="+rootChatUDP+", rootChatLLSD="+rootChatLLSD+", rootDebug="+rootDebug+
+			", rootProtocol="+rootProtocol+", matchingToken="+matchingToken+", wrongSource="+wrongSource+
+			", wrongRegion="+wrongRegion+"}";
+	}
 	public synchronized boolean accept(String source,String message) {
 		if (!root.equalsIgnoreCase(source)||!message.startsWith("JSLPRIM|"+token+"|")) { return false; }
 		try {
@@ -50,7 +67,7 @@ public final class Capture {
 			long left=deadline-System.nanoTime();
 			if (left<=0) {
 				throw new IllegalStateException("Incomplete HUD capture: received "+chunks.size()+" prims; "+
-				                               "explicitly install the read-only helper, expand the HUD and retry");
+					transport()+"; inspect the existing helper and partial reply counts before any explicitly confirmed recovery; no automatic installation/retry");
 			}
 			try { wait(Math.max(1,left/1_000_000)); }
 			catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IllegalStateException("Capture interrupted",e); }
@@ -77,6 +94,9 @@ public final class Capture {
 				throw new IllegalStateException("Capture helper metadata unavailable for "+root+
 					"; fresh prim/properties read completed, but no authenticated helper response arrived. "+
 					"This does not prove the helper is absent or stopped; inspect primTaskList/primScriptRunning and probe or explicitly recover the existing helper. "+
+					transport()+"; request channel=-782190, type=normal, root="+root+
+					". Counts cover only this probe/capture window; unrelated chat and payloads are not retained. "+
+					"Zero counts do not distinguish an unheard request, an inactive script/listener, or an undelivered reply. "+
 					"Nothing was installed or changed by this read");
 			}
 			try { wait(Math.max(1,left/1_000_000)); }

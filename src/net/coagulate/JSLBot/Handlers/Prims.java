@@ -20,7 +20,8 @@ import net.coagulate.JSLBot.LLSD.*;
 
 /** Local Java API and command adapter for measured, explicitly authorized prim work. */
 public class Prims extends Handler {
-	private final Map<String,Capture> captures=new ConcurrentHashMap<>();
+	private record CaptureRequest(Regional region,Capture capture) {}
+	private final Map<String,CaptureRequest> captures=new ConcurrentHashMap<>();
 	private final Object sendLock=new Object();
 	private final long spacingMillis;
 	private final long captureTimeoutMillis;
@@ -197,7 +198,8 @@ public class Prims extends Handler {
 		}
 		String rootId=Layout.uuid(root.fullid.toUUIDString()),token=UUID.randomUUID().toString();
 		Capture capture=new Capture(rootId,token);
-		if (captures.putIfAbsent(rootId,capture)!=null) { throw new IllegalStateException("Capture already in progress"); }
+		CaptureRequest pending=new CaptureRequest(region,capture);
+		if (captures.putIfAbsent(rootId,pending)!=null) { throw new IllegalStateException("Capture already in progress"); }
 		try {
 			ChatFromViewer request=new ChatFromViewer(bot);
 			request.bchatdata.vchannel=new S32(-782190); request.bchatdata.vtype=new U8(1);
@@ -235,7 +237,7 @@ public class Prims extends Handler {
 			    resolve(region,rootId)!=root) { throw new IllegalStateException("Connection/identity changed during capture"); }
 			return new Layout.Snapshot(1,rootId,attached?meta.wearer():null,meta.attachmentPoint(),region.handle(),
 			                           Objects.requireNonNullElse(runtimeState,"expanded"),System.currentTimeMillis(),prims.size(),prims);
-		} finally { captures.remove(rootId,capture); }
+		} finally { captures.remove(rootId,pending); }
 	}
 	private record Connection(Regional region,String agent,String session) {
 		PrimPackets.Identity identity() { return new PrimPackets.Identity(agent,session); }
@@ -474,16 +476,29 @@ public class Prims extends Handler {
 	public void chatFromSimulatorUDPImmediate(UDPEvent event) {
 		ChatFromSimulator data=(ChatFromSimulator)event.body();
 		String message=PrimTracking.string(data.bchatdata.vmessage.value);
+		helperChat(event.region(),data.bchatdata.vsourceid.toUUIDString(),message,data.bchatdata.vchattype.value&255,false);
+	}
+	public void chatFromSimulatorXMLImmediate(XMLEvent event) throws IOException {
+		if (!(event.body() instanceof LLSDMap body)||!(body.get("ChatData") instanceof LLSDArray blocks)||
+		    blocks.get().size()!=1||!(blocks.get().get(0) instanceof LLSDMap chat)||
+		    !(chat.get("Message") instanceof LLSDString message)||!(chat.get("ChatType") instanceof LLSDInteger type)||
+		    type.get()<0||type.get()>255) {
+			throw new IOException("Invalid EventQueue ChatFromSimulator ChatData/Message/ChatType");
+		}
+		helperChat(event.region(),Inventory.primUUID(chat,"SourceID"),message.toString(),type.get(),true);
+	}
+	private void helperChat(Regional region,String source,String message,int type,boolean xml) {
 		if (message.startsWith("JSLPRIMWRITE|")) {
 			String[] fields=message.split("\\|",3);
 			TextReply pending=fields.length==3?textReplies.get(fields[1]):null;
-			if (pending!=null&&pending.region==event.region()&&pending.root.equals(data.bchatdata.vsourceid.toUUIDString())) {
+			if (pending!=null&&pending.region==region&&pending.root.equalsIgnoreCase(source)) {
 				pending.result=fields[2];
 			}
 			return;
 		}
-		Capture capture=captures.get(Layout.uuid(data.bchatdata.vsourceid.toUUIDString()));
-		if (capture!=null) { capture.accept(data.bchatdata.vsourceid.toUUIDString(),message); }
+		for (CaptureRequest pending: captures.values()) {
+			pending.capture.receiveChat(source,message,pending.region==region,xml,type);
+		}
 	}
 	public List<TaskInventory.Item> taskList(String selector) {
 		safeWaitThread();
@@ -656,7 +671,8 @@ public class Prims extends Handler {
 		String uuid=Layout.uuid(root.fullid.toUUIDString()),token=UUID.randomUUID().toString();
 		int parent=root.primState.parentId(),point=parent==0?0:attachmentPoint(root.primState.attachmentState());
 		Capture pending=new Capture(uuid,token);
-		if (captures.putIfAbsent(uuid,pending)!=null) { throw new IllegalStateException("Helper probe/capture already active"); }
+		CaptureRequest requestState=new CaptureRequest(connection.region(),pending);
+		if (captures.putIfAbsent(uuid,requestState)!=null) { throw new IllegalStateException("Helper probe/capture already active"); }
 		try {
 			ChatFromViewer request=new ChatFromViewer(bot);
 			request.bchatdata.vchannel=new S32(-782190); request.bchatdata.vtype=new U8(1);
@@ -670,7 +686,7 @@ public class Prims extends Handler {
 				throw new IllegalStateException("Helper probe root/account/attachment identity mismatch");
 			}
 			return meta;
-		} finally { captures.remove(uuid,pending); }
+		} finally { captures.remove(uuid,requestState); }
 	}
 	public synchronized String recoverHelper(String selector,String item,boolean execute,boolean confirmRecover) throws IOException {
 		Connection connection=connection(); ObjectData root=helperRoot(connection,selector,true);

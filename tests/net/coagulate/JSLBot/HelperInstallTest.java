@@ -23,6 +23,7 @@ class HelperInstallTest {
 		final List<TaskInventory.Item> items=new ArrayList<>();
 		boolean createReply=true,failCompile,changeSessionOnCreate,running;
 		boolean stateReply=true,udpReply,helperReply=true,wrongReplyItem,wrongProbeWearer,changeProbePoint;
+		boolean xmlChatReply,wrongProbeSource,wrongProbeToken;
 		Regional replyRegion;
 		int newMask=0xe000,uploads;
 		LLSDMap request;
@@ -55,24 +56,44 @@ class HelperInstallTest {
 			} else if (message instanceof ChatFromViewer request) {
 				sent.add(message);
 				if (!helperReply) { return; }
-				String[] fields=PrimTracking.string(request.bchatdata.vmessage.value).split("\\|",4);
+				ByteBuffer wire=ByteBuffer.allocate(request.size()); request.writeBytes(wire); wire.flip();
+				ChatFromViewer received=new ChatFromViewer(); received.readBytes(wire);
+				assertEquals(client.getUUID(),received.bagentdata.vagentid);
+				assertEquals(client.getSession(),received.bagentdata.vsessionid);
+				assertEquals(-782190,received.bchatdata.vchannel.value); assertEquals(1,received.bchatdata.vtype.value);
+				String[] fields=PrimTracking.string(received.bchatdata.vmessage.value).split("\\|",4);
+				assertEquals(HudReadTest.ROOT.toLowerCase(Locale.ROOT),fields[3]);
+				assertTrue(received.bchatdata.vmessage.value.length<254);
+				String token=wrongProbeToken?UUID.randomUUID().toString():fields[1];
 				if (changeProbePoint) { root(HudReadTest.ROOT,42,37,HudReadTest.WEARER,InventoryHandoffTest.ITEM); }
-				helperMessage("JSLPRIM|"+fields[1]+"|meta|"+Layout.JSON.toJson(
+				helperMessage("JSLPRIM|"+token+"|meta|"+Layout.JSON.toJson(
 					new Capture.Meta(HudReadTest.ROOT,wrongProbeWearer?HudReadTest.OWNER:HudReadTest.WEARER,38,1)));
 				if (fields[2].equals("capture")) {
 					var state=client.region.getObject(42).primState; List<Layout.Face> faces=new ArrayList<>();
 					for (int face=0;face<6;face++) {
 						faces.add(new Layout.Face(face,HudReadTest.ROOT.toLowerCase(Locale.ROOT),new Layout.Vec(1,1,1),1.0,0.0,false,1.0,1.0,0.0,0.0,0.0));
 					}
-					helperMessage("JSLPRIM|"+fields[1]+"|data|1|0|1|"+Layout.JSON.toJson(
+					helperMessage("JSLPRIM|"+token+"|data|1|0|1|"+Layout.JSON.toJson(
 						new Capture.Probe(1,HudReadTest.ROOT,"LSCS","",state.position(),state.rotation(),state.scale(),6,faces,state.text())));
 				}
 			} else { super.send(region,message); }
 		}
 		void helperMessage(String text) {
-			ChatFromSimulator reply=new ChatFromSimulator();
-			reply.bchatdata.vsourceid=new LLUUID(HudReadTest.ROOT); reply.bchatdata.vmessage=new Variable2(text);
-			chatFromSimulatorUDPImmediate(new UDPEvent(client,client.region,reply,"ChatFromSimulator"));
+			String from=wrongProbeSource?HudReadTest.OWNER:HudReadTest.ROOT;
+			Regional region=replyRegion==null?client.region:replyRegion;
+			if (xmlChatReply) {
+				LLSDMap body=new LLSDMap(),chat=new LLSDMap(); LLSDArray blocks=new LLSDArray();
+				chat.put("SourceID",new LLSDUUID(new LLUUID(from)));
+				chat.put("Message",new LLSDString(text)); chat.put("ChatType",new LLSDInteger(1));
+				blocks.add(chat); body.put("ChatData",blocks);
+				try { chatFromSimulatorXMLImmediate(new XMLEvent(client,region,body,"ChatFromSimulator")); }
+				catch (IOException e) { throw new IllegalStateException(e); }
+			} else {
+				ChatFromSimulator reply=new ChatFromSimulator();
+				reply.bchatdata.vsourceid=new LLUUID(from); reply.bchatdata.vmessage=new Variable2(text);
+				reply.bchatdata.vchattype=new U8(1);
+				chatFromSimulatorUDPImmediate(new UDPEvent(client,region,reply,"ChatFromSimulator"));
+			}
 		}
 		@Override protected LLSDMap uploadTaskScript(Regional region,LLSDMap request,byte[] source) throws IOException {
 			uploads++; this.request=request; this.source=source.clone();
@@ -167,6 +188,7 @@ class HelperInstallTest {
 	}
 	@Test void recoverSelectsExistingHelperWithoutCreatingRemovingOrOverwritingRestrictedItemsThenCaptures() throws Exception {
 		Service service=fixture();
+		service.xmlChatReply=true;
 		TaskInventory.Item helper=script(SCRIPT,"JSLPrimCapture",0x7fffffff);
 		TaskInventory.Item restricted=script("11111111-2222-3333-4444-555555555555","Restricted script",0x8000);
 		service.items.addAll(List.of(helper,restricted));
@@ -209,5 +231,28 @@ class HelperInstallTest {
 		script.put("Running",new LLSDString("true")); blocks.add(script); body.put("Script",blocks);
 		assertThrows(IOException.class,()->service.scriptRunningReplyXMLImmediate(
 			new XMLEvent(service.client,service.client.region,body,"ScriptRunningReply")));
+	}
+	@Test void probeDiagnosesRejectedChatWithoutRelaxingSourceTokenOrRegionGuards() throws Exception {
+		Service service=fixture(); service.xmlChatReply=true;
+		assertEquals(1,service.probeHelper(HudReadTest.ROOT).count());
+		service.wrongProbeSource=true;
+		String error=assertThrows(IllegalStateException.class,()->service.probeHelper(HudReadTest.ROOT)).getMessage();
+		assertTrue(error.contains("wrongSource=1")); assertTrue(error.contains("matchingToken=0"));
+		service.wrongProbeSource=false; service.wrongProbeToken=true;
+		error=assertThrows(IllegalStateException.class,()->service.probeHelper(HudReadTest.ROOT)).getMessage();
+		assertTrue(error.contains("rootChatLLSD=1")); assertTrue(error.contains("rootProtocol=1"));
+		assertTrue(error.contains("matchingToken=0"));
+		service.wrongProbeToken=false;
+		service.replyRegion=new Circuit(service.client,"127.0.0.1",0,2L,null).regional();
+		error=assertThrows(IllegalStateException.class,()->service.probeHelper(HudReadTest.ROOT)).getMessage();
+		assertTrue(error.contains("wrongRegion=1")); assertTrue(error.contains("matchingToken=0"));
+		assertEquals(0,service.uploads);
+		assertFalse(service.sent.stream().anyMatch(m->m instanceof RezScript||m instanceof RemoveTaskInventory||m instanceof ScriptReset));
+		LLSDMap body=new LLSDMap(),chat=new LLSDMap(); LLSDArray blocks=new LLSDArray();
+		chat.put("SourceID",new LLSDUUID(new LLUUID(HudReadTest.ROOT)));
+		chat.put("ChatType",new LLSDInteger(1)); chat.put("Message",new LLSDInteger(1));
+		blocks.add(chat); body.put("ChatData",blocks);
+		assertThrows(IOException.class,()->service.chatFromSimulatorXMLImmediate(
+			new XMLEvent(service.client,service.client.region,body,"ChatFromSimulator")));
 	}
 }
