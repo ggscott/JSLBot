@@ -530,10 +530,61 @@ public class Inventory extends Handler implements Runnable {
 				}
 			}
 	}
-		private static int integer(LLSDMap map,String key) throws IOException {
-			if (!(map.get(key) instanceof LLSDInteger value)) { throw new IOException("Inventory metadata missing "+key); }
-			return value.get();
+	protected LLSDMap requestPrimFolder(LLUUID id) throws IOException {
+		LLSDMap request=new LLSDMap(),folder=new LLSDMap(); LLSDArray folders=new LLSDArray();
+		folder.put("folder_id",new LLSDUUID(id)); folder.put("fetch_items",new LLSDBoolean(true));
+		folder.put("owner_id",new LLSDUUID(bot.getUUID())); folder.put("sort_order",new LLSDInteger(0));
+		folder.put("fetch_folders",new LLSDBoolean(true)); folders.add(folder); request.put("folders",folders);
+		return bot.getCAPS().invokeCAPS("FetchInventoryDescendents2","",new LLSD(request));
+	}
+	private LLSDMap exactPrimFolder(LLUUID id,LLSDMap response) throws IOException {
+		if (response==null||!(response.get("folders") instanceof LLSDArray folders)||folders.get().size()!=1||
+		    !(folders.get().get(0) instanceof LLSDMap folder)||!id.equals(new LLUUID(primUUID(folder,"folder_id")))||
+		    !(folder.get("items") instanceof LLSDArray)||!(folder.get("categories") instanceof LLSDArray)) {
+			throw new IOException("Exact inventory folder response unavailable");
 		}
+		return folder;
+	}
+	public List<net.coagulate.JSLBot.Prims.TaskInventory.Item> refreshPrimFolderItems(LLUUID id) throws IOException {
+		requireOwnedFolder(id); LLUUID session=bot.getSession(); var region=bot.getRegional();
+		LLSDMap response=requestPrimFolder(id),folder=exactPrimFolder(id,response);
+		if (!session.equals(bot.getSession())||region!=bot.getRegional()) { throw new IOException("Connection changed during folder refresh"); }
+		readInventoryResponse(response);
+		List<net.coagulate.JSLBot.Prims.TaskInventory.Item> result=new ArrayList<>(); Set<String> seen=new HashSet<>();
+		for (Atomic raw:((LLSDArray)folder.get("items")).get()) {
+			if (!(raw instanceof LLSDMap item)) { throw new IOException("Malformed folder item"); }
+			LLUUID uuid=new LLUUID(primUUID(item,"item_id"));
+			var value=primItem(uuid);
+			if (!value.parent().equalsIgnoreCase(id.toUUIDString())||!value.owner().equalsIgnoreCase(bot.getUUID().toUUIDString())||
+			    !seen.add(value.id().toLowerCase(Locale.ROOT))) { throw new IOException("Ambiguous/unowned folder item binding"); }
+			result.add(value);
+		}
+		if (!((LLSDArray)folder.get("categories")).get().isEmpty()) { throw new IOException("Backup folder contains unexpected subfolders"); }
+		return List.copyOf(result);
+	}
+	public boolean verifyNewPrimFolder(LLUUID parent,LLUUID id,String name) throws IOException {
+		requireOwnedFolder(parent); LLUUID session=bot.getSession(); var region=bot.getRegional();
+		LLSDMap response=requestPrimFolder(parent),folder=exactPrimFolder(parent,response);
+		if (!session.equals(bot.getSession())||region!=bot.getRegional()) { throw new IOException("Connection changed during folder verification"); }
+		int matches=0;
+		for (Atomic raw:((LLSDArray)folder.get("categories")).get()) {
+			if (!(raw instanceof LLSDMap category)) { throw new IOException("Malformed folder category"); }
+			if (!id.equals(new LLUUID(primUUID(category,"category_id")))) { continue; }
+			if (!parent.equals(new LLUUID(primUUID(category,"parent_id")))||
+			    !bot.getUUID().equals(new LLUUID(primUUID(category,"agent_id")))||
+			    !name.equals(category.get("name").toString())||integer(category,"type_default")!=-1) {
+				throw new IOException("New backup folder identity/owner mismatch");
+			}
+			matches++;
+		}
+		if (matches>1) { throw new IOException("Ambiguous new backup folder"); }
+		if (matches==0) { return false; }
+		readInventoryResponse(response); requireOwnedFolder(id); return true;
+	}
+	private static int integer(LLSDMap map,String key) throws IOException {
+		if (!(map.get(key) instanceof LLSDInteger value)) { throw new IOException("Inventory metadata missing "+key); }
+		return value.get();
+	}
 	static String primUUID(LLSDMap map,String key) throws IOException {
 		if (map.get(key) instanceof LLSDUUID value) { return value.toLLUUID().toUUIDString(); }
 		if (map.get(key) instanceof LLSDString value) {

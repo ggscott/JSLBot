@@ -1,0 +1,228 @@
+package net.coagulate.JSLBot.Prims;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.*;
+
+/** Staged, stopped replacements; source bytes stay outside every journal record. */
+public final class ScriptMigration {
+	private ScriptMigration() {}
+	public record Entry(String name,String item,String sha256) {}
+	public record Plan(String root,String baselineSha256,List<Entry> entries) {
+		public Plan {
+			root=Reindex.id(root); Objects.requireNonNull(entries); entries=List.copyOf(entries);
+			hashText(baselineSha256); Set<String> ids=new HashSet<>(),names=new HashSet<>();
+			Set<String> allowed=Set.of("HUD","LSHUD_Avatar","LSHUD_FX","LSHUD_Inventory","LSHUD_Layout",
+				"LSHUD_Materia","LSHUD_State","LSHUD_Stats","LSHUD_Zone");
+			if (entries.isEmpty()||entries.size()>allowed.size()) { throw new IllegalArgumentException("Choose reviewed HUD constants consumers"); }
+			for (Entry e:entries) {
+				Reindex.id(e.item()); hashText(e.sha256());
+				if (!allowed.contains(e.name())||!ids.add(Reindex.id(e.item()))||!names.add(e.name())) {
+					throw new IllegalArgumentException("Unsupported/duplicate migration item; helper/UI/Attacher/child items cannot be replaced");
+				}
+			}
+		}
+	}
+	public record Identity(String id,String parent,String name,String owner,String creator,String group,int baseMask,int ownerMask,
+	                       int groupMask,int everyoneMask,int nextOwnerMask,boolean groupOwned,int type,int inventoryType,
+	                       int flags,int saleType,int salePrice,int creationDate,String descriptionSha256) {}
+	public record Replacement(String original,String name,String sourceSha256,Identity backup,String backupAsset,Identity staged,
+	                          String compiledAsset,boolean assetReadbackVerified,boolean installed) {}
+	public record CompilationObservation(String item,String phase,String compiledAsset,boolean assetReadbackVerified,
+	                                     String runningState,Identity observed,String errorCode) {}
+	public static final class CompilationFailure extends java.io.IOException {
+		private final CompilationObservation observation;
+		public CompilationFailure(CompilationObservation observation) {
+			super("Stopped compilation/readback failed"); this.observation=observation;
+		}
+	}
+	public record Recovery(String phase,String root,String baselineSha256,String previewHash,String backupFolder,
+	                       Map<String,Identity> originalItems,List<Replacement> replacements,boolean complete,
+	                       List<String> limitations,String errorCode,List<Identity> unverifiedCandidates,
+	                       CompilationObservation compilationFailure) {}
+	public static final class ObservationFailure extends IllegalStateException {
+		private final List<Identity> candidates;
+		public ObservationFailure(String message,List<TaskInventory.Item> observed) {
+			super(message); candidates=observed.stream().map(ScriptMigration::identity).toList();
+		}
+	}
+	public interface Backend {
+		String agent();
+		Map<String,TaskInventory.Item> scope() throws Exception;
+		void geometry() throws Exception;
+		void createFolder(String parent,String folder,String name) throws Exception;
+		List<TaskInventory.Item> folder(String folder) throws Exception;
+		void copy(String original,String folder) throws Exception;
+		TaskInventory.Item stage(String name) throws Exception;
+		String compile(String item,byte[] source) throws Exception;
+		void remove(String item) throws Exception;
+		void rename(TaskInventory.Item item,String compiledAsset,String name,String description) throws Exception;
+		void journal(Recovery state,boolean create) throws Exception;
+	}
+	public static String hash(byte[] bytes) {
+		try { return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)); }
+		catch (java.security.NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
+	}
+	private static void hashText(String hash) { if (hash==null||!hash.matches("[0-9a-f]{64}")) { throw new IllegalArgumentException("SHA256 required"); } }
+	public static String previewHash(Plan plan,String parent) {
+		StringBuilder text=new StringBuilder(plan.root()).append('|').append(plan.baselineSha256()).append('|').append(Reindex.id(parent));
+		for (Entry e:plan.entries()) { text.append('|').append(e.name()).append('|').append(Reindex.id(e.item())).append('|').append(e.sha256()); }
+		return hash(text.toString().getBytes(StandardCharsets.UTF_8));
+	}
+	public static Identity identity(TaskInventory.Item i) {
+		return new Identity(Reindex.id(i.id()),Reindex.id(i.parent()),i.name(),Reindex.id(i.owner()),Reindex.id(i.creator()),Reindex.id(i.group()),i.baseMask(),i.ownerMask(),i.groupMask(),
+			i.everyoneMask(),i.nextOwnerMask(),i.groupOwned(),i.type(),i.inventoryType(),i.flags(),i.saleType(),i.salePrice(),i.creationDate(),
+			hash(i.description().getBytes(StandardCharsets.UTF_8)));
+	}
+	public static boolean sameItem(TaskInventory.Item a,TaskInventory.Item b) {
+		return a.id().equalsIgnoreCase(b.id())&&a.parent().equalsIgnoreCase(b.parent())&&sameProperties(a,b)&&a.creationDate()==b.creationDate();
+	}
+	private static boolean sameProperties(TaskInventory.Item a,TaskInventory.Item b) {
+		return a.owner().equalsIgnoreCase(b.owner())&&a.creator().equalsIgnoreCase(b.creator())&&a.group().equalsIgnoreCase(b.group())&&
+			a.name().equals(b.name())&&a.description().equals(b.description())&&a.baseMask()==b.baseMask()&&a.ownerMask()==b.ownerMask()&&
+			a.groupMask()==b.groupMask()&&a.everyoneMask()==b.everyoneMask()&&a.nextOwnerMask()==b.nextOwnerMask()&&
+			a.groupOwned()==b.groupOwned()&&a.type()==b.type()&&a.inventoryType()==b.inventoryType()&&a.flags()==b.flags()&&
+			a.saleType()==b.saleType()&&a.salePrice()==b.salePrice();
+	}
+	private static boolean visibleAsset(String a) { return a!=null&&!a.equals("00000000-0000-0000-0000-000000000000"); }
+	private static boolean compatibleAsset(String a,String b) { return !visibleAsset(a)||!visibleAsset(b)||a.equalsIgnoreCase(b); }
+	private static TaskInventory.Item item(Map<String,TaskInventory.Item> scope,String root,String id) {
+		TaskInventory.Item value=scope.get(Reindex.id(root)+":"+Reindex.id(id));
+		if (value==null||!value.script()) { throw new IllegalStateException("Exact root task script unavailable"); }
+		return value;
+	}
+	public static Recovery run(Plan plan,String parent,String expectedPreview,Map<String,byte[]> sources,Backend backend,long timeoutMillis) throws Exception {
+		String digest=previewHash(plan,parent);
+		if (!digest.equals(expectedPreview)) { throw new IllegalArgumentException("Reviewed previewHash mismatch"); }
+		for (Entry e:plan.entries()) {
+			if (!e.sha256().equals(hash(Objects.requireNonNull(sources.get(Reindex.id(e.item())))))) { throw new IllegalArgumentException("Reviewed source hash mismatch"); }
+		}
+		Map<String,TaskInventory.Item> before=backend.scope(),expected=new TreeMap<>(before);
+		for (Entry e:plan.entries()) {
+			TaskInventory.Item old=item(before,plan.root(),e.item());
+			if (!old.name().equals(e.name())||!old.owner().equalsIgnoreCase(backend.agent())||old.groupOwned()||
+			    (old.baseMask()&old.ownerMask()&0x8000)==0||
+			    before.entrySet().stream().filter(i->i.getKey().startsWith(plan.root()+":")&&i.getValue().name().equals(e.name())).count()!=1) {
+				throw new IllegalArgumentException("Fresh protected original/name/Copy binding unavailable");
+			}
+			PrimPackets.text(old.name()); PrimPackets.text(old.description());
+		}
+		backend.geometry();
+		String folder=UUID.randomUUID().toString(),phase="folder-create-pending";
+		List<Replacement> changes=new ArrayList<>(); Map<String,Identity> originals=new TreeMap<>();
+		before.forEach((key,value)->originals.put(key,identity(value)));
+		try {
+			backend.journal(state(phase,plan,digest,folder,originals,changes,false,null),true);
+			backend.createFolder(parent,folder,"JSLBot HUD backups "+folder);
+			if (!backend.folder(folder).isEmpty()) { throw new IllegalStateException("New backup folder is not empty"); }
+			for (Entry e:plan.entries()) {
+				phase="backup-copy-pending:"+Reindex.id(e.item()); save(backend,phase,plan,digest,folder,originals,changes);
+				verifyScope(expected,backend.scope()); TaskInventory.Item old=item(backend.scope(),plan.root(),e.item());
+				if ((old.baseMask()&old.ownerMask()&0x8000)==0) { throw new IllegalStateException("Copy permission changed before backup"); }
+				Set<String> prior=new HashSet<>(); for (TaskInventory.Item b:backend.folder(folder)) { prior.add(Reindex.id(b.id())); }
+				backend.copy(e.item(),folder);
+				TaskInventory.Item backup=null; long deadline=System.nanoTime()+timeoutMillis*1_000_000;
+				while (backup==null) {
+					List<TaskInventory.Item> found=backend.folder(folder);
+					List<TaskInventory.Item> added=found.stream().filter(b->!prior.contains(Reindex.id(b.id()))).toList();
+					if (found.size()>prior.size()+1||added.size()>1||!found.stream().map(b->Reindex.id(b.id())).toList().containsAll(prior)) {
+						throw new ObservationFailure("Ambiguous backup binding",added);
+					}
+					if (added.size()==1) {
+						TaskInventory.Item b=added.get(0);
+						if (!b.parent().equalsIgnoreCase(folder)||b.id().equalsIgnoreCase(old.id())||!sameProperties(old,b)||!compatibleAsset(old.asset(),b.asset())) {
+							throw new ObservationFailure("Backup permissions/identity not preserved",added);
+						}
+						backup=b;
+					} else if (System.nanoTime()>=deadline) { throw new IllegalStateException("Backup response lost; no removal permitted"); }
+					else { Thread.sleep(100); }
+				}
+				verifyScope(expected,backend.scope());
+				changes.add(new Replacement(Reindex.id(e.item()),e.name(),e.sha256(),identity(backup),
+					visibleAsset(backup.asset())?Reindex.id(backup.asset()):null,null,null,false,false));
+				phase="backup-verified:"+Reindex.id(e.item()); save(backend,phase,plan,digest,folder,originals,changes);
+			}
+			// All backups finish before staging, and all compilations finish before any removal.
+			for (int i=0;i<changes.size();i++) {
+				Replacement c=changes.get(i); String stageName="!!migration_"+UUID.randomUUID().toString();
+				phase="stage-create-pending:"+c.original()+":"+stageName; save(backend,phase,plan,digest,folder,originals,changes);
+				verifyScope(expected,backend.scope());
+				TaskInventory.Item staged=backend.stage(stageName);
+				String key=plan.root()+":"+Reindex.id(staged.id());
+				if (expected.containsKey(key)||!staged.name().equals(stageName)||!staged.script()||
+				    !staged.owner().equalsIgnoreCase(backend.agent())||staged.groupOwned()||
+				    (staged.baseMask()&staged.ownerMask()&0x4000)==0) { throw new IllegalStateException("New stopped owned script binding failed"); }
+				expected.put(key,staged); changes.set(i,new Replacement(c.original(),c.name(),c.sourceSha256(),c.backup(),c.backupAsset(),identity(staged),null,false,false));
+				phase="compile-pending:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
+				verifyScope(expected,backend.scope());
+				String asset=Reindex.id(backend.compile(staged.id(),sources.get(c.original())));
+				if (!visibleAsset(asset)) { throw new IllegalStateException("Missing simulator compiled asset acknowledgement"); }
+				staged=item(backend.scope(),plan.root(),staged.id());
+				if (!sameItem(expected.get(key),staged)||!compatibleAsset(asset,staged.asset())) { throw new IllegalStateException("Compiled item changed unexpectedly"); }
+				expected.put(key,staged); changes.set(i,new Replacement(c.original(),c.name(),c.sourceSha256(),c.backup(),c.backupAsset(),identity(staged),asset,visibleAsset(staged.asset()),false));
+				backend.geometry(); phase="staged-compiled-stopped:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
+			}
+			for (int i=0;i<changes.size();i++) {
+				Replacement c=changes.get(i); verifyBackups(changes,backend.folder(folder));
+				verifyScope(expected,backend.scope()); backend.geometry();
+				phase="original-remove-pending:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
+				backend.remove(c.original()); expected.remove(plan.root()+":"+c.original());
+				verifyScope(expected,backend.scope());
+				TaskInventory.Item old=item(before,plan.root(),c.original()),staged=item(expected,plan.root(),c.staged().id());
+				if (expected.entrySet().stream().anyMatch(s->s.getKey().startsWith(plan.root()+":")&&s.getValue().name().equals(c.name()))) {
+					throw new IllegalStateException("Exact replacement name collision");
+				}
+				phase="install-name-pending:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
+				backend.rename(staged,c.compiledAsset(),old.name(),old.description());
+				TaskInventory.Item installed=item(backend.scope(),plan.root(),staged.id());
+				TaskInventory.Item intended=new TaskInventory.Item(staged.id(),staged.parent(),c.compiledAsset(),staged.creator(),staged.owner(),staged.group(),
+					staged.baseMask(),staged.ownerMask(),staged.groupMask(),staged.everyoneMask(),staged.nextOwnerMask(),staged.groupOwned(),
+					staged.type(),staged.inventoryType(),staged.flags(),staged.saleType(),staged.salePrice(),old.name(),old.description(),staged.creationDate());
+				if (!sameItem(intended,installed)||!compatibleAsset(c.compiledAsset(),installed.asset())) { throw new IllegalStateException("Stopped installation identity mismatch"); }
+				expected.put(plan.root()+":"+Reindex.id(installed.id()),installed);
+				verifyScope(expected,backend.scope()); backend.geometry();
+				changes.set(i,new Replacement(c.original(),c.name(),c.sourceSha256(),c.backup(),c.backupAsset(),identity(installed),c.compiledAsset(),visibleAsset(installed.asset()),true));
+				phase="installed-stopped:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
+			}
+			verifyBackups(changes,backend.folder(folder)); verifyScope(expected,backend.scope()); backend.geometry();
+			Recovery complete=state("complete-all-runtime-scripts-remain-stopped",plan,digest,folder,originals,changes,true,null);
+			backend.journal(complete,false); return complete;
+		} catch (Exception failure) {
+			Recovery last=state(phase,plan,digest,folder,originals,changes,false,failure.getClass().getSimpleName());
+			Recovery recovery=new Recovery(last.phase(),last.root(),last.baselineSha256(),last.previewHash(),last.backupFolder(),
+				last.originalItems(),last.replacements(),false,last.limitations(),last.errorCode(),
+				failure instanceof ObservationFailure observed?observed.candidates:List.of(),
+				failure instanceof CompilationFailure compiled?compiled.observation:null);
+			try { backend.journal(recovery,false); }
+			catch (Exception journalFailure) { throw new java.io.IOException("Migration persistence failed; recovery="+Layout.JSON.toJson(recovery)); }
+			// Compiler exceptions may contain source lines or configuration literals: never propagate their text/cause.
+			throw new java.io.IOException("Migration stopped; no automatic retry/resume/rollback. Recovery="+Layout.JSON.toJson(recovery));
+		}
+	}
+	private static void verifyScope(Map<String,TaskInventory.Item> expected,Map<String,TaskInventory.Item> now) {
+		if (!expected.keySet().equals(now.keySet())) { throw new IllegalStateException("Script membership drift"); }
+		for (var e:expected.entrySet()) {
+			if (!sameItem(e.getValue(),now.get(e.getKey()))||!compatibleAsset(e.getValue().asset(),now.get(e.getKey()).asset())) {
+				throw new IllegalStateException("Script/helper/UI/Attacher identity drift");
+			}
+		}
+	}
+	private static void verifyBackups(List<Replacement> changes,List<TaskInventory.Item> found) {
+		if (found.size()!=changes.size()) { throw new IllegalStateException("Backup folder membership changed"); }
+		for (Replacement c:changes) {
+			TaskInventory.Item b=found.stream().filter(i->i.id().equalsIgnoreCase(c.backup().id())).findFirst().orElseThrow();
+			if (!identity(b).equals(c.backup())||!compatibleAsset(c.backupAsset(),b.asset())) { throw new IllegalStateException("Verified backup changed"); }
+		}
+	}
+	private static Recovery state(String phase,Plan plan,String digest,String folder,Map<String,Identity> before,List<Replacement> changes,boolean complete,String error) {
+		return new Recovery(phase,plan.root(),plan.baselineSha256(),digest,folder,Map.copyOf(before),List.copyOf(changes),complete,
+			List.of("Hidden asset IDs are unknown. Backups bind the explicit Copy request to one exclusive-folder arrival and unchanged original.",
+				"Compiled assets bind targeted simulator CAPS acknowledgements to exact new task items; hidden task asset equality is not proof.",
+				"Only metadata/script-state readbacks and no module writes certify helper/unchanged items; unknown source identity is not independently proved.",
+				"All runtime scripts must remain stopped; a lost reply or startup-barrier violation makes state unknown and requires operator readback.",
+				"No protected source/permission edits, automatic start/retry/rollback or source/configuration text logging."),error,List.of(),null);
+	}
+	private static void save(Backend b,String phase,Plan p,String digest,String folder,Map<String,Identity> before,List<Replacement> changes) throws Exception {
+		b.journal(state(phase,p,digest,folder,before,changes,false,null),false);
+	}
+}

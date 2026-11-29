@@ -1,0 +1,195 @@
+package net.coagulate.JSLBot;
+
+import net.coagulate.JSLBot.Handlers.Prims;
+import net.coagulate.JSLBot.LLSD.*;
+import net.coagulate.JSLBot.Packets.Message;
+import net.coagulate.JSLBot.Packets.Messages.*;
+import net.coagulate.JSLBot.Packets.Types.*;
+import net.coagulate.JSLBot.Prims.*;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import java.io.IOException;
+import java.nio.file.*;
+import java.util.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+class ScriptMigrationIntegrationTest {
+	@TempDir Path files;
+	static final String ROOT=HudReadTest.ROOT,HUD=HelperInstallTest.SCRIPT,STATE=InventoryHandoffTest.ITEM;
+	static final String HELPER=InventoryHandoffTest.FOLDER,CHILD=InventoryHandoffTest.COPY;
+	static final String SOURCE="default { state_entry() { } }",DESCRIPTION="configuration-literal-not-for-logs";
+	static TaskInventory.Item copy(TaskInventory.Item i,String id,String parent,String name,String desc,String asset) {
+		return new TaskInventory.Item(id,parent,asset,i.creator(),i.owner(),i.group(),i.baseMask(),i.ownerMask(),
+			i.groupMask(),i.everyoneMask(),i.nextOwnerMask(),i.groupOwned(),i.type(),i.inventoryType(),
+			i.flags(),i.saleType(),i.salePrice(),name,desc,i.creationDate());
+	}
+	static class Folder extends InventoryHandoffTest.FakeInventory {
+		String folder,name; boolean created; final List<TaskInventory.Item> backups=new ArrayList<>();
+		Folder(JSLBot bot,Configuration config) { super(bot,config); }
+		@Override public void requireOwnedFolder(LLUUID id) {
+			assertTrue(id.equals(new LLUUID(InventoryHandoffTest.FOLDER))||created&&id.equals(new LLUUID(folder)));
+		}
+		@Override public boolean verifyNewPrimFolder(LLUUID parent,LLUUID id,String name) {
+			assertEquals(new LLUUID(InventoryHandoffTest.FOLDER),parent);
+			return created&&id.equals(new LLUUID(folder))&&name.equals(this.name);
+		}
+		@Override public List<TaskInventory.Item> refreshPrimFolderItems(LLUUID id) {
+			requireOwnedFolder(id); return List.copyOf(backups);
+		}
+	}
+	static class Service extends StoppedScriptUploadTest.Service {
+		final Folder folder; final List<TaskInventory.Item> children=new ArrayList<>();
+		final List<String> events=new ArrayList<>(); int compilations,captures; boolean failSecondCompile,lostCopy,driftHelper,startStage;
+		String runningItem;
+		Layout.Snapshot baseline;
+		Service(InventoryHandoffTest.Bot bot,Configuration config,Folder folder) { super(bot,config); this.folder=folder; }
+		@Override public Capture.Meta probeHelper(String root) { return new Capture.Meta(ROOT,HudReadTest.WEARER,0,2); }
+		@Override public Layout.Snapshot captureHUD(String selector,String runtime) { captures++; return baseline; }
+		@Override public List<TaskInventory.Item> taskList(String selector) {
+			return selector.equalsIgnoreCase(ROOT)?List.copyOf(items):List.copyOf(children);
+		}
+		@Override public boolean scriptRunning(String target,String id) {
+			return id.equalsIgnoreCase(HELPER)||id.equalsIgnoreCase(runningItem);
+		}
+		@Override protected void send(Regional region,Message packet) {
+			if (packet instanceof RequestMultipleObjects refresh) {
+				sent.add(packet); var reply=new ObjectUpdate(); reply.bobjectdata=new ArrayList<>();
+				for (var requested:refresh.bobjectdata) {
+					var object=region.getObject(requested.vid.value); var data=new ObjectUpdate_bObjectData();
+					data.vid=object.id; data.vfullid=object.fullid; data.vpcode=new U8(9);
+					data.vparentid=new U32(object.primState.parentId()); data.vownerid=object.updateOwner;
+					data.vscale=new LLVector3(1,1,1); data.vobjectdata.value=new byte[60]; reply.bobjectdata.add(data);
+				}
+				objects().objectUpdateUDPImmediate(new UDPEvent(client,region,reply,"ObjectUpdate"));
+			} else if (packet instanceof CreateInventoryFolder create) {
+				sent.add(packet); events.add("folder");
+				folder.folder=create.bfolderdata.vfolderid.toUUIDString();
+				folder.name=PrimTracking.string(create.bfolderdata.vname.value); folder.created=true;
+			} else if (packet instanceof MoveTaskInventory move) {
+				sent.add(packet); events.add("copy");
+				assertEquals(42,move.binventorydata.vlocalid.value); assertEquals(new LLUUID(folder.folder),move.bagentdata.vfolderid);
+				var original=items.stream().filter(i->new LLUUID(i.id()).equals(move.binventorydata.vitemid)).findFirst().orElseThrow();
+				assertTrue((original.baseMask()&original.ownerMask()&0x8000)!=0);
+				if (!lostCopy) { folder.backups.add(copy(original,UUID.randomUUID().toString(),folder.folder,original.name(),original.description(),original.asset())); }
+			} else if (packet instanceof RezScript rez) {
+				sent.add(packet); events.add("stage");
+				assertEquals(2,folder.backups.size(),"Every protected original must be backed up first");
+				assertEquals(0,rez.bupdateblock.venabled.value,"Never run default script state_entry");
+				assertEquals(42,rez.bupdateblock.vobjectlocalid.value);
+				items.add(HelperInstallTest.script(UUID.randomUUID().toString(),PrimTracking.string(rez.binventoryblock.vname.value),0xe000));
+			} else if (packet instanceof RemoveTaskInventory remove) {
+				sent.add(packet); events.add("remove"); assertEquals(2,compilations,"Every source must compile before any removal");
+				assertTrue(items.removeIf(i->new LLUUID(i.id()).equals(remove.binventorydata.vitemid)));
+			} else if (packet instanceof UpdateTaskInventory update) {
+				sent.add(packet); events.add("rename");
+				assertEquals(new LLUUID(),update.binventorydata.vtransactionid,"Existing-item metadata rename, not an asset/start operation");
+				int index=-1;
+				for (int n=0;n<items.size();n++) { if (new LLUUID(items.get(n).id()).equals(update.binventorydata.vitemid)) { index=n; } }
+				assertTrue(index>=0);
+				var old=items.get(index);
+				String name=PrimTracking.string(update.binventorydata.vname.value),desc=PrimTracking.string(update.binventorydata.vdescription.value);
+				assertTrue(items.stream().noneMatch(i->i.name().equals(name)),"Old exact name must be removed before binding");
+				items.set(index,copy(old,old.id(),old.parent(),name,desc,old.asset()));
+				assertEquals(PrimPackets.crc(items.get(index)),update.binventorydata.vcrc.value);
+			} else { super.send(region,packet); }
+		}
+		@Override protected LLSDMap uploadTaskScript(Regional region,LLSDMap body,byte[] source) throws IOException {
+			compilations++; events.add("compile");
+			assertFalse(((LLSDBoolean)body.get("is_script_running")).get());
+			assertEquals(new LLUUID(ROOT),((LLSDUUID)body.get("task_id")).toLLUUID());
+			assertTrue(items.stream().anyMatch(i->i.id().equalsIgnoreCase(HUD)));
+			assertTrue(items.stream().anyMatch(i->i.id().equalsIgnoreCase(STATE)));
+			String id=((LLSDUUID)body.get("item_id")).toLLUUID().toUUIDString();
+			int index=-1;
+			for (int n=0;n<items.size();n++) { if (items.get(n).id().equalsIgnoreCase(id)) { index=n; } }
+			assertTrue(index>=0); var stage=items.get(index);
+			assertTrue(stage.name().startsWith("!!migration_")); assertEquals(SOURCE,new String(source,java.nio.charset.StandardCharsets.UTF_8));
+			if (failSecondCompile&&compilations==2) { throw new IOException("compiler echoed "+DESCRIPTION+" "+SOURCE); }
+			String asset=UUID.randomUUID().toString();
+			items.set(index,copy(stage,stage.id(),stage.parent(),stage.name(),stage.description(),asset));
+			if (startStage) { runningItem=stage.id(); }
+			if (driftHelper) {
+				var helper=items.get(2); items.set(2,copy(helper,helper.id(),helper.parent(),helper.name(),"helper drift",helper.asset()));
+			}
+			LLSDMap result=new LLSDMap(); result.put("state",new LLSDString("complete"));
+			result.put("compiled",new LLSDBoolean(true)); result.put("new_asset",new LLSDUUID(new LLUUID(asset))); return result;
+		}
+	}
+	Service fixture() throws Exception {
+		LLCATruster.doNotUse(); var config=HudReadTest.config(); config.put("refreshTimeoutMillis","30");
+		var bot=new InventoryHandoffTest.Bot(config); var folder=new Folder(bot,config); bot.inventory=folder;
+		var s=new Service(bot,config,folder); s.root(ROOT,42,0,HudReadTest.WEARER,null);
+		s.items.add(copy(HelperInstallTest.script(HUD,"HUD",565248),HUD,ROOT,"HUD",DESCRIPTION,InventoryHandoffTest.HIDDEN_ASSET));
+		s.items.add(HelperInstallTest.script(STATE,"LSHUD_State",565248));
+		s.items.add(HelperInstallTest.script(HELPER,"JSLPrimCapture",0x7fffffff));
+		s.items.add(HelperInstallTest.script(InventoryHandoffTest.OFFER,"UI",565248));
+		s.items.add(HelperInstallTest.script(HudReadTest.OWNER,"Attacher",565248));
+		var child=new ObjectUpdate_bObjectData(); child.vid=new U32(43); child.vfullid=new LLUUID(CHILD);
+		child.vparentid=new U32(42); child.vpcode=new U8(9); child.vscale=new LLVector3(1,1,1);
+		child.vownerid=new LLUUID(HudReadTest.WEARER); child.vobjectdata.value=new byte[60];
+		bot.region.getObject(43).requested=true; var update=new ObjectUpdate(); update.bobjectdata=List.of(child);
+		s.objects().objectUpdateUDPImmediate(new UDPEvent(bot,bot.region,update,"ObjectUpdate"));
+		s.children.add(copy(HelperInstallTest.script(UUID.randomUUID().toString(),"ChildRuntime",565248),
+			UUID.randomUUID().toString(),CHILD,"ChildRuntime","",InventoryHandoffTest.HIDDEN_ASSET));
+		var faces=new ArrayList<Layout.Face>();
+		for (int i=0;i<6;i++) { faces.add(new Layout.Face(i,InventoryHandoffTest.HIDDEN_ASSET,new Layout.Vec(1,1,1),1.,0.,false,1.,1.,0.,0.,0.)); }
+		var prims=new ArrayList<Layout.Prim>();
+		for (int link=1;link<=2;link++) {
+			String uuid=(link==1?ROOT:CHILD).toLowerCase(Locale.ROOT);
+			prims.add(new Layout.Prim(link,uuid,41+link,"prim","",new Layout.Vec(0,0,0),new Layout.Rotation(0,0,0,1),
+				new Layout.Vec(1,1,1),PrimPackets.boxShape(),6,faces,new Layout.Text("",new Layout.Vec(1,1,1),0),"",""));
+		}
+		s.baseline=new Layout.Snapshot(1,ROOT.toLowerCase(Locale.ROOT),null,0,1,"reindexed-awaiting-script-migration",0,2,prims); return s;
+	}
+	Prims.ScriptManifest manifest(Service s) throws Exception {
+		Path baseline=files.resolve("measured.json"),source=files.resolve("built.lsl");
+		Files.writeString(baseline,Layout.JSON.toJson(s.baseline)); Files.writeString(source,SOURCE);
+		String hash=ScriptMigration.hash(Files.readAllBytes(source));
+		return new Prims.ScriptManifest(1,ROOT,baseline.toString(),ScriptMigration.hash(Files.readAllBytes(baseline)),
+			List.of(new Prims.ScriptSource("HUD",HUD,source.toString(),hash),new Prims.ScriptSource("LSHUD_State",STATE,source.toString(),hash)));
+	}
+	String digest(Service s,Prims.ScriptManifest m) throws Exception {
+		String preview=s.migrateScripts(m,InventoryHandoffTest.FOLDER,false,false,null,null);
+		assertTrue(s.events.isEmpty(),"Preview sends no inventory/script mutations");
+		return Layout.JSON.fromJson(preview,com.google.gson.JsonObject.class).get("previewHash").getAsString();
+	}
+	@Test void actualBackendCopiesProtectedItemsCompilesEveryNewItemAndRenamesWithoutStartingOrChangingUnmentionedScripts() throws Exception {
+		var s=fixture(); var unchanged=List.copyOf(s.items.subList(2,s.items.size())); var children=List.copyOf(s.children);
+		var m=manifest(s); Path journal=files.resolve("success.jsonl");
+		var result=Layout.JSON.fromJson(s.migrateScripts(m,InventoryHandoffTest.FOLDER,true,true,digest(s,m),journal),ScriptMigration.Recovery.class);
+		assertTrue(result.complete()); assertEquals(2,result.replacements().size()); assertEquals(unchanged,s.items.subList(0,3));
+		assertTrue(result.replacements().stream().allMatch(ScriptMigration.Replacement::assetReadbackVerified));
+		assertEquals(children,s.children); assertEquals(2,s.folder.backups.size()); assertTrue(s.captures>0);
+		assertEquals(List.of("folder","copy","copy","stage","compile","stage","compile","remove","rename","remove","rename"),s.events);
+		assertTrue(s.items.stream().anyMatch(i->i.name().equals("HUD")&&i.description().equals(DESCRIPTION)&&!i.id().equalsIgnoreCase(HUD)));
+		assertTrue(s.sent.stream().noneMatch(p->p instanceof SetScriptRunning||p instanceof ScriptReset||p instanceof ObjectAdd||
+			p instanceof MultipleObjectUpdate||p instanceof ObjectLink));
+		assertFalse(Files.readString(journal).contains(DESCRIPTION)); assertFalse(Layout.JSON.toJson(result).contains(SOURCE));
+	}
+	@Test void secondCompileFailureOrHelperDriftKeepsOriginalsAndBackupsAndLeaksNoCompilerText() throws Exception {
+		for (boolean drift:new boolean[]{false,true}) {
+			var s=fixture(); s.failSecondCompile=!drift; s.driftHelper=drift; var m=manifest(s);
+			Path journal=files.resolve("failure-"+drift+".jsonl");
+			var error=assertThrows(Exception.class,()->s.migrateScripts(m,InventoryHandoffTest.FOLDER,true,true,digest(s,m),journal));
+			assertFalse(s.events.contains("remove")); assertTrue(s.items.stream().anyMatch(i->i.id().equalsIgnoreCase(HUD)));
+			assertEquals(2,s.folder.backups.size()); assertFalse(error.getMessage().contains(SOURCE)); assertNull(error.getCause());
+			assertFalse(Files.readString(journal).contains(DESCRIPTION));
+		}
+	}
+	@Test void lostCopyResponseCannotStageCompileRemoveOrRetry() throws Exception {
+		var s=fixture(); s.lostCopy=true; var m=manifest(s);
+		var error=assertThrows(Exception.class,()->s.migrateScripts(m,InventoryHandoffTest.FOLDER,true,true,digest(s,m),files.resolve("lost.jsonl")));
+		assertEquals(List.of("folder","copy"),s.events); assertTrue(error.getMessage().contains("backup-copy-pending"));
+		assertTrue(error.getMessage().contains(s.folder.folder.toLowerCase(Locale.ROOT)));
+	}
+	@Test void simulatorStartupViolationReportsAcknowledgedAssetAndRunningItemWithoutRemovingOriginalsOrSilentlyStopping() throws Exception {
+		var s=fixture(); s.startStage=true; var m=manifest(s); Path journal=files.resolve("barrier.jsonl");
+		assertThrows(Exception.class,()->s.migrateScripts(m,InventoryHandoffTest.FOLDER,true,true,digest(s,m),journal));
+		var lines=Files.readAllLines(journal);
+		var recovery=Layout.JSON.fromJson(lines.get(lines.size()-1),ScriptMigration.Recovery.class);
+		assertFalse(recovery.complete()); assertNotNull(recovery.compilationFailure().compiledAsset());
+		assertTrue(recovery.compilationFailure().runningState().startsWith("RUNNING"));
+		assertFalse(s.events.contains("remove")); assertEquals(2,s.folder.backups.size());
+		assertTrue(s.sent.stream().noneMatch(p->p instanceof SetScriptRunning||p instanceof ScriptReset));
+	}
+}

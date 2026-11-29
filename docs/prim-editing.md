@@ -377,6 +377,59 @@ primHelperRemove target <root-UUID> execute true confirmRemove true
 
 Scripts copied from inventory start stopped. A no-copy item move additionally needs `allowNoCopy true`. Same-name replacement is never implicit. `primTaskReplace` aliases task-script source replacement through `primScriptUpload`; non-script replacements use separately confirmed removal and addition. Source must be preprocessed LSL; `#include`/`#define` input is rejected rather than silently compiled incorrectly. Upload defaults to stopped; add `running true` only intentionally. Reset is reported as submitted because the protocol has no reset-completion response.
 
+### Stopped migration uploads and protected originals
+
+Normal `primScriptUpload`/`primTaskReplace` already send `UpdateScriptTask` with `is_script_running=false` unless `running true` is explicitly requested; CAPS requires `state=complete` and `compiled=true`. This is a **compile-stopped request**, not upload-then-stop. The [official viewer request](https://github.com/secondlife/viewer/blob/cf5868712b8a6cad93f7bdca550206a318f6c7fa/indra/newview/llviewerassetupload.cpp#L831-L849) sends that same running flag together with exact `task_id`/`item_id`; [UpdateScriptTask](https://wiki.secondlife.com/wiki/UpdateScriptTask) returns the compiled source asset UUID. Neither command changes permissions; both refuse source uploads when the task script lacks Modify.
+
+For an **existing Modify script** on the standalone copy, use the additional migration-only command:
+
+```text
+primScriptUploadStopped root <standalone-root-UUID> target <exact-containing-prim-UUID> item <exact-task-script-UUID> file "C:\hud\State.preprocessed.lsl"
+primScriptUploadStopped root <standalone-root-UUID> target <exact-containing-prim-UUID> item <exact-task-script-UUID> file "C:\hud\State.preprocessed.lsl" execute true confirmReplace true
+```
+
+Preview makes no grid requests. Execute requires bot-owned Modify root/target, script Modify, complete helper-confirmed root/child membership, and **every runtime script already stopped** (only the unique root capture helper may run). It checks this scope before and after compilation; a running root controller blocks even when the target is stopped. It refuses helper replacement and never sends start, reset, or stop-after-upload commands. Read-only helper metadata probes do not install, replace or reset the helper.
+
+Success checks compiler acknowledgement, non-null `new_asset`, unchanged exact item/name/permissions/membership, and stopped running-state replies. A visible asset ID must match `new_asset`. Hidden/null/zero task asset IDs are **unknown**, including helper IDs: they are not evidence of identical source. A hidden readback returns phase `compiled-stopped-item-verified-asset-hidden`, `assetReadbackVerified:false` and explicit `identityLimitations`; asset binding then rests on the targeted CAPS acknowledgement, not an independent asset readback. No protected asset source is fetched or hidden identifier guessed. The known-asset phase is `compiled-stopped-exact-item-verified`.
+
+Failure returns root/prim/item, sanitized original/observed identities, acknowledged asset when available, phase, error class and stopped/running/unknown readback. Descriptions are SHA256 hashes; raw compiler/source/configuration text and exception causes are not returned. Failed compilation may still update stored source; do not assume rollback. No automatic retry/reset/start occurs. If the simulator reports running despite the false request, the operation reports a **startup barrier violation**: callbacks may already have run. A later stop cannot undo them. No concurrent viewer saves, resets or root-controller starts are safe.
+
+**A Modify object does not make its no-Modify scripts editable.** The in-place command cannot migrate protected HUD/FX/State/etc. Use the separately confirmed `hudScriptMigrate` workflow below instead; no protected source is read or compiled in place and no old masks are changed.
+
+### Protected Copy-original replacement
+
+```text
+hudScriptMigrate manifest "reviewed-script-manifest.json" backupParent <owned-agent-folder-UUID>
+hudScriptMigrate manifest "reviewed-script-manifest.json" backupParent <owned-agent-folder-UUID> execute true confirmReplace true previewHash <preview-returned-SHA256> migrationFile "new-script-migration.jsonl"
+```
+
+Preview reads local files only. All manifest paths are relative to the bot's working directory unless absolute. It SHA256-binds the final measured standalone snapshot, original root script UUID/name pairs, separately built source bytes and backup parent. The manifest has this shape (placeholders are not executable):
+
+```json
+{
+  "version": 1,
+  "root": "<standalone-root-UUID>",
+  "baseline": "final-measured-reindexed-snapshot.json",
+  "baselineSha256": "<exact-file-SHA256>",
+  "scripts": [
+    {"name": "HUD", "item": "<original-task-item-UUID>", "file": "HUD.preprocessed.lsl", "sha256": "<source-file-SHA256>"},
+    {"name": "LSHUD_State", "item": "<original-task-item-UUID>", "file": "LSHUD_State.preprocessed.lsl", "sha256": "<source-file-SHA256>"}
+  ]
+}
+```
+
+Use the actual post-topology capture tagged `reindexed-awaiting-script-migration`, not the pre-link 78-prim capture or guessed indices. Rebuild and audit every affected constants consumer against its measured UUID/link map. Entries may select only root `HUD`, `LSHUD_Avatar`, `LSHUD_FX`, `LSHUD_Inventory`, `LSHUD_Layout`, `LSHUD_Materia`, `LSHUD_State`, `LSHUD_Stats`, and `LSHUD_Zone`; select every consumer requiring replacement. Helper, UI, Attacher and child items cannot be replacement entries. They remain in the complete inventory/running-state barrier and are not written.
+
+Execute requires an initialized agent inventory, bot-owned Modify standalone root and children, exactly one running root helper, all other runtime scripts already stopped, and fresh Copy on every selected bot-owned original. A new exclusive owned child folder is created under `backupParent`. Each [MoveTaskInventory](https://wiki.secondlife.com/wiki/MoveTaskInventory) request copies one original: the [viewer retains Copy items](https://github.com/secondlife/viewer/blob/cf5868712b8a6cad93f7bdca550206a318f6c7fa/indra/newview/llviewerobject.cpp#L2953-L2978). The module verifies one attributable folder arrival, all permissions/metadata preserved, and the original still present. Hidden asset IDs are unknown: the explicit request, exclusive folder and unchanged original bind the copy, not `zero == zero`. No no-Copy fallback exists.
+
+**All backups finish before staging; all compilations finish before any removal.** The viewer Contents/New Script path creates uniquely named `!!migration_<UUID>` bot-owned task items with `RezScript.Enabled=false`. Supplied preprocessed source is compiled onto those exact items using `UpdateScriptTask.is_script_running=false`, acknowledged `compiled=true`/non-null `new_asset`, unchanged task identity, and stopped readback. This creates new task-inventory scripts directly; it does not need `NewFileAgentInventory`, agent source asset uploads, texture uploads, or a paid-upload fallback.
+
+Only after every backup and compilation passes does the module remove each backed-up original and rename its already compiled, stopped replacement to the exact old name/description. The [viewer rename](https://github.com/secondlife/viewer/blob/cf5868712b8a6cad93f7bdca550206a318f6c7fa/indra/newview/llpanelobjectinventory.cpp#L308-L323) updates existing-item metadata with [UpdateTaskInventory](https://github.com/secondlife/viewer/blob/cf5868712b8a6cad93f7bdca550206a318f6c7fa/indra/newview/llviewerobject.cpp#L3733-L3764); this path uses the exact staged item UUID, null asset transaction and acknowledged compiled asset CRC, not a script start. Correct-name identity, unchanged script scope, stopped states and the complete measured prim geometry/state are checked again. A visible task asset must match the compiler acknowledgement; hidden readback records `assetReadbackVerified:false`, never independent source proof.
+
+The new JSONL journal persists each pending/verified phase, root/baseline/preview hashes, backup folder, original/backup/staged identities, source hashes, compiled acknowledgements and installed status. Descriptions are hashes, never source/configuration text. Lost or ambiguous responses stop all further mutations; observed unverified candidates, or the unique pending stage name and folder when no candidate could be read, remain recoverable. Persistence failure also halts work. Originals/backups/stages may remain at different phases: inspect them before deciding recovery, never blindly rerun. There is **no automatic resume, retry, cleanup, rollback, permission alteration or helper write**. A lost state reply or simulator startup-barrier violation means state is unknown, not safely stopped.
+
+On verified success, phase is `complete-all-runtime-scripts-remain-stopped`. Keep replacements, UI/Attacher and child runtime scripts stopped until separately approved startup/resume sequencing and the root controller's reset/login behavior have been audited in rebuilt GPHUD code. This workflow does not supply that runtime audit or resume command. Viewer/protocol semantics and offline tests do not replace the operator's first grid readbacks. The equipment background remains an unuploaded placeholder; slot names remain inactive and floating-text glyph clearance remains unverified.
+
 Wait for the normal initial inventory download to finish before task-add and inventory handoff operations. Helper creation is task-local and does not depend on an agent inventory source item. Inventory searches intentionally reject use during bootstrap; incoming item metadata is cached without invoking those readiness-gated searches.
 
 ## Provisional equipment-strip example

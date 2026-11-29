@@ -10,6 +10,19 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class PacketInventoryTest {
 	static PrimPackets.Identity identity() { return new PrimPackets.Identity(LayoutTest.ROOT,LayoutTest.CHILD); }
+	@Test void stoppedCompiledItemRenameUsesExactInventoryIdentityWithoutAssetTransactionOrStartField() {
+		var item=new TaskInventory.Item(LayoutTest.CHILD,LayoutTest.ROOT,LayoutTest.ROOT,LayoutTest.ROOT,
+			LayoutTest.ROOT,LayoutTest.CHILD,0xe000,0xe000,0,0,0x80000,false,10,10,0,0,0,"HUD","saved state",123);
+		UpdateTaskInventory packet=PrimPackets.taskMetadata(identity(),42,item);
+		ByteBuffer wire=ByteBuffer.allocate(packet.size()); packet.writeBytes(wire); wire.flip();
+		var decoded=new UpdateTaskInventory(); decoded.readBytes(wire);
+		assertEquals(42,decoded.bupdatedata.vlocalid.value); assertEquals(0,decoded.bupdatedata.vkey.value);
+		assertEquals(new LLUUID(item.id()),decoded.binventorydata.vitemid);
+		assertEquals(new LLUUID(),decoded.binventorydata.vtransactionid);
+		assertEquals("HUD",PrimTracking.string(decoded.binventorydata.vname.value));
+		assertEquals(PrimPackets.crc(item),decoded.binventorydata.vcrc.value);
+		assertEquals(item.nextOwnerMask(),decoded.binventorydata.vnextownermask.value);
+	}
 	static PrimTracking.State surface(int id,String uuid,int parent,Layout.Vec position,Layout.Rotation rotation) {
 		return new PrimTracking.State(uuid,id,parent,9,0,0,position,rotation,new Layout.Vec(4,4,.2),
 			PrimPackets.boxShape(),"",new Layout.Text("",new Layout.Vec(1,1,1),0),"",0);

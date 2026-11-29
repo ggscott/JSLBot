@@ -859,10 +859,10 @@ public class Prims extends Handler {
 		Layout.uuid(item);
 		if (!execute) { return "Preview: remove task item "+item; }
 		require(confirmRemove,"confirmRemove"); Regional region=bot.getRegional(); ObjectData object=editable(region,selector);
-		if (taskList(selector).stream().noneMatch(i->i.id().equals(item))) { throw new IllegalArgumentException("No such task item"); }
+		if (taskList(selector).stream().noneMatch(i->i.id().equalsIgnoreCase(item))) { throw new IllegalArgumentException("No such task item"); }
 		RemoveTaskInventory packet=new RemoveTaskInventory(bot); packet.binventorydata.vlocalid=object.id;
 		packet.binventorydata.vitemid=new LLUUID(item); send(region,packet);
-		if (taskList(selector).stream().anyMatch(i->i.id().equals(item))) { throw new IllegalStateException("Task removal not verified"); }
+		if (taskList(selector).stream().anyMatch(i->i.id().equalsIgnoreCase(item))) { throw new IllegalStateException("Task removal not verified"); }
 		return "Task inventory removal verified";
 	}
 	public synchronized String uploadScript(String selector,String item,String source,boolean running,
@@ -870,7 +870,8 @@ public class Prims extends Handler {
 		source(source);
 		if (!execute) { return "Preview: compile/replace task script "+item; }
 		require(confirmReplace,"confirmReplace"); Regional region=bot.getRegional(); editable(region,selector);
-		requireScript(taskList(selector),item);
+		TaskInventory.Item original=requireScript(taskList(selector),item);
+		if ((original.ownerMask()&0x4000)==0) { throw new IllegalArgumentException("Task script Modify permission unavailable; no source upload sent"); }
 		LLSDMap request=new LLSDMap(); request.put("task_id",new LLSDUUID(new LLUUID(resolve(region,selector).fullid.toUUIDString())));
 		request.put("item_id",new LLSDUUID(new LLUUID(item))); request.put("target",new LLSDString("mono"));
 		request.put("is_script_running",new LLSDBoolean(running));
@@ -880,6 +881,262 @@ public class Prims extends Handler {
 	}
 	protected LLSDMap uploadTaskScript(Regional region,LLSDMap request,byte[] source) throws IOException {
 		return region.circuit().getCAPS().uploadScript("UpdateScriptTask",request,source);
+	}
+	public record StoppedUploadRecovery(String phase,String root,String target,String item,ScriptMigration.Identity before,
+	                                    ScriptMigration.Identity observed,String compiledAsset,boolean assetReadbackVerified,
+	                                    String runningState,List<String> identityLimitations,String error) {}
+	public static final class StoppedUploadFailure extends IOException {
+		private final StoppedUploadRecovery recovery;
+		public StoppedUploadFailure(StoppedUploadRecovery recovery) {
+			super("Stopped replacement failed; "+(recovery.runningState().startsWith("RUNNING")?
+				"startup barrier violated; callbacks may have run. ":"")+
+				"No reset/start/automatic retry or rollback. Recovery="+Layout.JSON.toJson(recovery));
+			this.recovery=recovery;
+		}
+	}
+	public synchronized String uploadStoppedScript(String root,String target,String item,String source,
+	                                              boolean execute,boolean confirmReplace) throws IOException {
+		source(source); root=Reindex.id(root); target=Reindex.id(target); item=Reindex.id(item);
+		if (!execute) { return "Preview: exact-item UpdateScriptTask is_script_running=false; source must already be stopped; root="+
+			root+" target="+target+" item="+item; }
+		require(confirmReplace,"confirmReplace"); Connection connection=connection();
+		checkStoppedUploadTarget(connection,root,target);
+		TaskInventory.Item before=requireScript(taskList(target),item);
+		if (before.name().equals("JSLPrimCapture")) { throw new IllegalArgumentException("Stopped migration upload must not replace the capture helper"); }
+		if (!before.owner().equalsIgnoreCase(connection.agent())||before.groupOwned()||(before.baseMask()&before.ownerMask()&0x4000)==0) {
+			throw new IllegalArgumentException("Owned task script Modify permission unavailable; no upload sent");
+		}
+		if (scriptRunning(target,item)) { throw new IllegalStateException("Source script is running; explicitly stop and verify it before replacement; no upload sent"); }
+		Map<String,TaskInventory.Item> scope=stoppedUploadScope(connection,root);
+		String phase="upload-pending",asset=null; boolean assetReadbackVerified=false;
+		TaskInventory.Item observed=null;
+		try {
+			checkStoppedUploadTarget(connection,root,target);
+			TaskInventory.Item presend=requireScript(taskList(target),item);
+			if (!sameScriptItem(before,presend)||!sameAsset(before.asset(),presend.asset())||scriptRunning(target,item)) {
+				throw new IllegalStateException("Script identity/running state changed before upload; no upload sent");
+			}
+			verifyUploadScope(scope,stoppedUploadScope(connection,root),null,null);
+			LLSDMap request=new LLSDMap();
+			request.put("task_id",new LLSDUUID(new LLUUID(target))); request.put("item_id",new LLSDUUID(new LLUUID(item)));
+			request.put("target",new LLSDString("mono")); request.put("is_script_running",new LLSDBoolean(false));
+			LLSDMap result=uploadTaskScript(connection.region(),request,source.getBytes(StandardCharsets.UTF_8));
+			phase="compile-response"; connected(connection);
+			if (result==null||!"complete".equals(result.get("state")==null?null:result.get("state").toString())||
+			    !(result.get("compiled") instanceof LLSDBoolean compiled)||!compiled.get()) {
+				throw new IOException("Simulator did not confirm successful compilation");
+			}
+			if (!(result.get("new_asset") instanceof LLSDUUID newAsset)) { throw new IOException("Compiled asset UUID missing from simulator response"); }
+			asset=Reindex.id(newAsset.toLLUUID().toUUIDString());
+			if (asset.equals("00000000-0000-0000-0000-000000000000")) { throw new IOException("Compiled asset UUID is null"); }
+			String expectedAsset=asset,exactTarget=target,exactItem=item;
+			phase="inventory-readback";
+			await(()->{
+				connected(connection);
+				TaskInventory.Item now=requireScript(taskList(exactTarget),exactItem);
+				if (!sameScriptItem(before,now)) { throw new IllegalStateException("Exact task item identity changed after upload"); }
+				return !knownAsset(now.asset())||sameAsset(expectedAsset,now.asset());
+			},refreshTimeoutMillis,"Compiled task asset not read back; upload may have succeeded, do not retry blindly");
+			observed=requireScript(taskList(target),item);
+			if (!sameScriptItem(before,observed)||knownAsset(observed.asset())&&!sameAsset(asset,observed.asset())) {
+				throw new IllegalStateException("Task item/asset changed during final readback");
+			}
+			assetReadbackVerified=knownAsset(observed.asset());
+			phase="stopped-readback"; checkStoppedUploadTarget(connection,root,target);
+			if (scriptRunning(target,item)) {
+				throw new IllegalStateException("Simulator reported running despite is_script_running=false; startup barrier violated, callbacks may have run");
+			}
+			verifyUploadScope(scope,stoppedUploadScope(connection,root),target+":"+item,asset);
+			return Layout.JSON.toJson(new StoppedUploadRecovery(assetReadbackVerified?"compiled-stopped-exact-item-verified":
+				"compiled-stopped-item-verified-asset-hidden",root,target,item,ScriptMigration.identity(before),ScriptMigration.identity(observed),asset,assetReadbackVerified,
+				"stopped",uploadIdentityLimitations(scope,assetReadbackVerified),null));
+		} catch (IOException|RuntimeException failure) {
+			String runningState="unknown";
+			try { connected(connection); observed=requireScript(taskList(target),item); runningState=scriptRunning(target,item)?"RUNNING - barrier violated":"stopped"; }
+			catch (RuntimeException readbackFailure) { runningState="unknown"; }
+			throw new StoppedUploadFailure(new StoppedUploadRecovery(phase,root,target,item,ScriptMigration.identity(before),
+					observed==null?null:ScriptMigration.identity(observed),asset,assetReadbackVerified,
+					runningState,uploadIdentityLimitations(scope,assetReadbackVerified),failure.getClass().getSimpleName()));
+		}
+	}
+	private static boolean sameScriptItem(TaskInventory.Item a,TaskInventory.Item b) {
+		return ScriptMigration.sameItem(a,b);
+	}
+	private void checkStoppedUploadTarget(Connection connection,String rootId,String targetId) {
+		connected(connection); ObjectData root=editable(connection.region(),rootId),target=editable(connection.region(),targetId);
+		if (root.primState.parentId()!=0||root.primState.attachmentState()!=0||
+		    !root.fullProperties.owner().equalsIgnoreCase(connection.agent())||
+		    !target.fullProperties.owner().equalsIgnoreCase(connection.agent())||
+		    target.primState.parentId()!=(rootId.equalsIgnoreCase(targetId)?0:root.id.value)||target.primState.attachmentState()!=0) {
+			throw new IllegalArgumentException("Stopped migration upload requires an exact bot-owned Modify prim in the named standalone root");
+		}
+		connected(connection);
+	}
+	private Map<String,TaskInventory.Item> stoppedUploadScope(Connection connection,String rootId) {
+		ObjectData root=resolve(connection.region(),rootId);
+		List<ObjectData> members=connection.region().getObjects().stream().map(connection.region()::getObject)
+			.filter(p->p==root||p.primState!=null&&p.primState.parentId()==root.id.value).toList();
+		Capture.Meta meta=probeHelper(rootId);
+		if (meta.count()!=members.size()||meta.attachmentPoint()!=0||!meta.root().equalsIgnoreCase(rootId)) {
+			throw new IllegalStateException("Complete standalone script scope unavailable; no safe startup barrier");
+		}
+		Map<String,TaskInventory.Item> result=new TreeMap<>(); int helpers=0;
+		for (ObjectData p:members) {
+			String uuid=Reindex.id(p.fullid.toUUIDString()); checkStoppedUploadTarget(connection,rootId,uuid);
+			for (TaskInventory.Item script:taskList(uuid)) {
+				if (!script.script()) { continue; }
+				String key=uuid+":"+Reindex.id(script.id());
+				if (result.put(key,script)!=null) { throw new IllegalStateException("Duplicate script identity in stopped-upload scope"); }
+				boolean helper=uuid.equals(rootId)&&script.name().equals("JSLPrimCapture");
+				if (helper) { helpers++; }
+				if (scriptRunning(uuid,script.id())!=helper) {
+					throw new IllegalStateException("Startup barrier requires only root capture helper running; offending script "+key);
+				}
+			}
+		}
+		if (helpers!=1) { throw new IllegalStateException("Unique unchanged root capture helper unavailable"); }
+		return result;
+	}
+	private static void verifyUploadScope(Map<String,TaskInventory.Item> before,Map<String,TaskInventory.Item> after,
+	                                      String changed,String asset) {
+		if (!before.keySet().equals(after.keySet())) { throw new IllegalStateException("Task script membership changed during stopped upload"); }
+		for (var entry:before.entrySet()) {
+			TaskInventory.Item now=after.get(entry.getKey());
+			boolean hiddenReplacement=entry.getKey().equals(changed)&&!knownAsset(now.asset());
+			if (!sameScriptItem(entry.getValue(),now)||!hiddenReplacement&&
+			    !sameAsset(entry.getKey().equals(changed)?asset:entry.getValue().asset(),now.asset())) {
+				throw new IllegalStateException("Unexpected script/helper identity or asset change: "+entry.getKey());
+			}
+		}
+	}
+	private static boolean knownAsset(String asset) { return asset!=null&&!asset.equals("00000000-0000-0000-0000-000000000000"); }
+	private static List<String> uploadIdentityLimitations(Map<String,TaskInventory.Item> scope,boolean readback) {
+		List<String> limitations=new ArrayList<>();
+		if (scope.values().stream().anyMatch(i->!knownAsset(i.asset()))) {
+			limitations.add("Hidden/null script or helper asset IDs are unknown, not proof of unchanged source; "+
+				"observable item/name/permission/running-state and authenticated helper checks apply. No other script/helper is written.");
+		}
+		if (!readback) { limitations.add("Compiled asset binding relies on the targeted UpdateScriptTask acknowledgement; "+
+			"independent task asset readback is hidden/unverified. No protected source is fetched or permissions changed."); }
+		return List.copyOf(limitations);
+	}
+	public record ScriptSource(String name,String item,String file,String sha256) {}
+	public record ScriptManifest(int version,String root,String baseline,String baselineSha256,List<ScriptSource> scripts) {}
+	public synchronized String migrateScripts(ScriptManifest manifest,String backupParent,boolean execute,
+	                                         boolean confirmReplace,String previewHash,Path migrationFile) throws Exception {
+		if (manifest.version()!=1||manifest.scripts()==null) { throw new IllegalArgumentException("Script manifest version 1 required"); }
+		String root=Reindex.id(manifest.root()),parent=Reindex.id(backupParent);
+		byte[] baselineBytes=Files.readAllBytes(Path.of(manifest.baseline()));
+		if (!ScriptMigration.hash(baselineBytes).equals(manifest.baselineSha256())) { throw new IllegalArgumentException("Measured baseline hash mismatch"); }
+		Layout.Snapshot baseline=Layout.parse(new String(baselineBytes,StandardCharsets.UTF_8),Layout.Snapshot.class);
+		if (!baseline.root().equalsIgnoreCase(root)||baseline.attachmentPoint()!=0||baseline.wearer()!=null||
+		    !baseline.runtimeState().equals("reindexed-awaiting-script-migration")) {
+			throw new IllegalArgumentException("Use the final measured standalone reindexed-awaiting-script-migration snapshot, not a guessed pre-link map");
+		}
+		Map<String,byte[]> sources=new HashMap<>(); List<ScriptMigration.Entry> entries=new ArrayList<>();
+		for (ScriptSource source:manifest.scripts()) {
+			if (!source.file().toLowerCase(Locale.ROOT).endsWith(".lsl")) { throw new IllegalArgumentException("Only preprocessed LSL source files are accepted"); }
+			byte[] bytes=Files.readAllBytes(Path.of(source.file()));
+			String text=StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString(); source(text);
+			if (!ScriptMigration.hash(bytes).equals(source.sha256())) { throw new IllegalArgumentException("Source hash mismatch"); }
+			sources.put(Reindex.id(source.item()),bytes); entries.add(new ScriptMigration.Entry(source.name(),source.item(),source.sha256()));
+		}
+		ScriptMigration.Plan plan=new ScriptMigration.Plan(root,manifest.baselineSha256(),entries);
+		String digest=ScriptMigration.previewHash(plan,parent);
+		if (!execute) { return Layout.JSON.toJson(Map.of("preview",true,"previewHash",digest,"root",root,
+			"sources",entries,"requirements",List.of("execute true","confirmReplace true","previewHash "+digest,
+			"new migrationFile; fresh Copy backups; all runtime scripts already stopped; helper unchanged; no automatic resume"))); }
+		require(confirmReplace,"confirmReplace");
+		if (!digest.equals(previewHash)||migrationFile==null||Files.exists(migrationFile)) {
+			throw new IllegalArgumentException("Matching reviewed previewHash and new migrationFile required");
+		}
+		Connection connection=connection(); Inventory inventory=inventory();
+		ScriptMigration.Backend backend=new ScriptMigration.Backend() {
+			public String agent() { return connection.agent(); }
+			public Map<String,TaskInventory.Item> scope() { checkStoppedUploadTarget(connection,root,root); return stoppedUploadScope(connection,root); }
+			public void geometry() { Reindex.verify(baseline,captureHUD(root,baseline.runtimeState()),List.of()); }
+			public void journal(ScriptMigration.Recovery state,boolean create) { Prims.journal(migrationFile,state,create); }
+			public List<TaskInventory.Item> folder(String id) throws IOException { connected(connection); return inventory.refreshPrimFolderItems(new LLUUID(id)); }
+			public void createFolder(String parent,String id,String name) throws Exception {
+				connected(connection); inventory.requireOwnedFolder(new LLUUID(parent));
+				if (inventory.verifyNewPrimFolder(new LLUUID(parent),new LLUUID(id),name)) { throw new IllegalStateException("Backup folder already exists"); }
+				CreateInventoryFolder request=new CreateInventoryFolder(bot);
+				request.bfolderdata.vfolderid=new LLUUID(id); request.bfolderdata.vparentid=new LLUUID(parent);
+				request.bfolderdata.vtype.value=-1; request.bfolderdata.vname=PrimPackets.text(name);
+				guardedSend(connection,request,()->connected(connection));
+				long deadline=System.nanoTime()+refreshTimeoutMillis*1_000_000;
+				while (!inventory.verifyNewPrimFolder(new LLUUID(parent),new LLUUID(id),name)) {
+					connected(connection);
+					if (System.nanoTime()>=deadline) { throw new IllegalStateException("New backup folder not observed; no retry"); }
+					sleep(100);
+				}
+			}
+			public void copy(String item,String folder) {
+				checkStoppedUploadTarget(connection,root,root);
+				TaskInventory.Item original=requireScript(taskList(root),item);
+				if ((original.baseMask()&original.ownerMask()&0x8000)==0) { throw new IllegalStateException("Fresh Copy permission missing"); }
+				MoveTaskInventory packet=new MoveTaskInventory(bot); packet.bagentdata.vfolderid=new LLUUID(folder);
+				packet.binventorydata.vlocalid=resolve(connection.region(),root).id; packet.binventorydata.vitemid=new LLUUID(item);
+				guardedSend(connection,packet,()->connected(connection));
+			}
+			public TaskInventory.Item stage(String name) {
+				checkStoppedUploadTarget(connection,root,root);
+				Set<String> before=new HashSet<>(); for (TaskInventory.Item i:taskList(root)) { before.add(Reindex.id(i.id())); }
+				if (taskList(root).stream().anyMatch(i->i.name().equals(name))) { throw new IllegalStateException("Staging name collision"); }
+				guardedSend(connection,PrimPackets.newScript(connection.identity(),resolve(connection.region(),root).id.value,root,name,
+					"JSLBot stopped migration staging",(int)(System.currentTimeMillis()/1000)),()->connected(connection));
+				long deadline=System.nanoTime()+refreshTimeoutMillis*1_000_000;
+				while (true) {
+					connected(connection); List<TaskInventory.Item> found=taskList(root).stream().filter(i->i.name().equals(name)).toList();
+					if (found.size()>1) { throw new ScriptMigration.ObservationFailure("Ambiguous staged task script",found); }
+					if (found.size()==1) {
+						TaskInventory.Item item=found.get(0);
+						try {
+							if (before.contains(Reindex.id(item.id()))||!item.script()||!item.owner().equalsIgnoreCase(connection.agent())||
+							    (item.ownerMask()&item.baseMask()&0x4000)==0||scriptRunning(root,item.id())) {
+								throw new IllegalStateException("New script not uniquely owned/Modify/stopped");
+							}
+						} catch (RuntimeException readbackFailure) {
+							throw new ScriptMigration.ObservationFailure("New script binding/stopped readback unavailable",found);
+						}
+						return item;
+					}
+					if (System.nanoTime()>=deadline) { throw new IllegalStateException("Stage creation response lost; inspect unique stage name, no retry"); }
+					sleep(100);
+				}
+			}
+			public String compile(String item,byte[] bytes) throws IOException {
+				StoppedUploadRecovery result;
+				try {
+					result=Layout.JSON.fromJson(uploadStoppedScript(root,root,item,new String(bytes,StandardCharsets.UTF_8),true,true),StoppedUploadRecovery.class);
+				} catch (StoppedUploadFailure failure) {
+					StoppedUploadRecovery observed=failure.recovery;
+					throw new ScriptMigration.CompilationFailure(new ScriptMigration.CompilationObservation(observed.item(),observed.phase(),
+						observed.compiledAsset(),observed.assetReadbackVerified(),observed.runningState(),observed.observed(),observed.error()));
+				}
+				if (!result.runningState().equals("stopped")||result.compiledAsset()==null) { throw new IOException("Stopped compilation not verified"); }
+				return result.compiledAsset();
+			}
+			public void remove(String item) {
+				checkStoppedUploadTarget(connection,root,root);
+				TaskInventory.Item original=requireScript(taskList(root),item);
+				if ((original.baseMask()&original.ownerMask()&0x8000)==0) { throw new IllegalStateException("Fresh original Copy permission lost before removal"); }
+				taskRemove(root,item,true,true);
+			}
+			public void rename(TaskInventory.Item item,String asset,String name,String description) {
+				checkStoppedUploadTarget(connection,root,root);
+				TaskInventory.Item current=requireScript(taskList(root),item.id());
+				if (!sameScriptItem(item,current)||(current.ownerMask()&current.baseMask()&0x4000)==0||scriptRunning(root,item.id())) {
+					throw new IllegalStateException("Staged owned/stopped item changed before installation");
+				}
+				TaskInventory.Item renamed=new TaskInventory.Item(item.id(),item.parent(),asset,item.creator(),item.owner(),item.group(),
+					item.baseMask(),item.ownerMask(),item.groupMask(),item.everyoneMask(),item.nextOwnerMask(),item.groupOwned(),
+					item.type(),item.inventoryType(),item.flags(),item.saleType(),item.salePrice(),name,description,item.creationDate());
+				guardedSend(connection,PrimPackets.taskMetadata(connection.identity(),resolve(connection.region(),root).id.value,renamed),()->connected(connection));
+				await(()->requireScript(taskList(root),item.id()).name().equals(name),refreshTimeoutMillis,"Exact stopped replacement name not read back");
+			}
+		};
+		return Layout.JSON.toJson(ScriptMigration.run(plan,parent,previewHash,sources,backend,refreshTimeoutMillis));
 	}
 	private static String helperSource(String agent,String owner,String startupToken) throws IOException {
 		try (var in=Prims.class.getResourceAsStream("/JSLPrimCapture.lsl")) {
@@ -1186,7 +1443,7 @@ public class Prims extends Handler {
 		requireAppendSupported(baseline,Layout.diff(baseline,layout).stream().filter(c->c.action().equals("add")).count());
 		return withSession(()->applyInternal(baseline,layout,options));
 	}
-	private static void journal(Path file,Reindex.Recovery state,boolean create) {
+	private static void journal(Path file,Object state,boolean create) {
 		String json=new com.google.gson.GsonBuilder().serializeNulls().create().toJson(state)+"\n";
 		try {
 			Files.writeString(file,json,StandardCharsets.UTF_8,create?StandardOpenOption.CREATE_NEW:StandardOpenOption.APPEND,
@@ -1965,6 +2222,27 @@ public class Prims extends Handler {
 	                                     @Param(name="execute",description="Explicit true to upload") String execute,
 	                                     @Param(name="confirmReplace",description="Explicit true replacement confirmation") String confirm) throws IOException {
 		return primScriptUploadCommand(event,target,item,file,running,execute,confirm);
+	}
+	@CmdHelp(description="Migration-only exact-item stopped compilation on a bot-owned standalone copy; never starts/resets scripts")
+	public String primScriptUploadStoppedCommand(CommandEvent event,
+		@Param(name="root",description="Exact standalone root UUID") String root,
+		@Param(name="target",description="Exact root/child prim UUID containing the script") String target,
+		@Param(name="item",description="Exact existing task script UUID") String item,
+		@Param(name="file",description="Local preprocessed LSL source") String file,
+		@Param(name="execute",description="Explicit true to upload; otherwise preview") String execute,
+		@Param(name="confirmReplace",description="Explicit true replacement confirmation") String confirm) throws IOException {
+		localFile(event); return uploadStoppedScript(root,target,item,Files.readString(Path.of(file)),flag(execute),flag(confirm));
+	}
+	@CmdHelp(description="Preview-bound protected Copy backups and stopped source staging/replacement; never starts runtime scripts")
+	public String hudScriptMigrateCommand(CommandEvent event,
+		@Param(name="manifest",description="Local reviewed source/hash/post-link baseline manifest") String file,
+		@Param(name="backupParent",description="Owned Objects/custom folder UUID; a new child folder is created") String parent,
+		@Param(name="execute",description="Explicit true to back up/stage/replace; default preview") String execute,
+		@Param(name="confirmReplace",description="Explicit true to remove only verified backed-up originals") String confirm,
+		@Param(name="previewHash",description="Matching hash returned by reviewed preview") String preview,
+		@Param(name="migrationFile",description="New JSONL recovery journal required for execute") String journal) throws Exception {
+		localFile(event); return migrateScripts(Layout.parse(Files.readString(Path.of(file)),ScriptManifest.class),parent,
+			flag(execute),flag(confirm),preview,journal==null?null:Path.of(journal));
 	}
 	@CmdHelp(description="Explicitly create/install/compile the interrogation helper; never performed by hudCapture")
 	public String primHelperInstallCommand(CommandEvent event,@Param(name="target",description="HUD root selector") String target,

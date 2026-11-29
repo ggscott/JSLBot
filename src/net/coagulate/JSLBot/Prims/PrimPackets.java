@@ -143,6 +143,13 @@ public final class PrimPackets {
 		packet.binventoryblock.vtransactionid=new LLUUID();
 		return packet;
 	}
+	public static UpdateTaskInventory taskMetadata(Identity identity,int localId,TaskInventory.Item item) {
+		UpdateTaskInventory packet=agent(new UpdateTaskInventory(),identity);
+		packet.bupdatedata.vlocalid=new U32(localId); packet.bupdatedata.vkey=new U8(0);
+		inventory(packet.binventorydata,item);
+		packet.binventorydata.vtransactionid=new LLUUID();
+		return packet;
+	}
 	static void inventory(Block target,TaskInventory.Item i) {
 		set(target,"vitemid",new LLUUID(i.id())); set(target,"vfolderid",new LLUUID(i.parent()));
 		set(target,"vcreatorid",new LLUUID(i.creator())); set(target,"vownerid",new LLUUID(i.owner()));

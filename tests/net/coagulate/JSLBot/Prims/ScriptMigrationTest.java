@@ -1,0 +1,173 @@
+package net.coagulate.JSLBot.Prims;
+
+import org.junit.jupiter.api.Test;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+class ScriptMigrationTest {
+	static String id(int i) { return String.format("abcdefab-0000-0000-0000-%012d",i); }
+	static TaskInventory.Item item(String uuid,String parent,String name,int mask,String description) {
+		return new TaskInventory.Item(uuid,parent,"00000000-0000-0000-0000-000000000000",id(1),id(1),id(1),mask,mask,0,0,mask,false,
+			10,10,0,0,0,name,description,1);
+	}
+	static TaskInventory.Item copy(TaskInventory.Item i,String uuid,String parent,String name,String description,int mask) {
+		return new TaskInventory.Item(uuid,parent,i.asset(),i.creator(),i.owner(),i.group(),mask,mask,
+			i.groupMask(),i.everyoneMask(),i.nextOwnerMask(),i.groupOwned(),i.type(),i.inventoryType(),
+			i.flags(),i.saleType(),i.salePrice(),name,description,i.creationDate());
+	}
+	static class Sim implements ScriptMigration.Backend {
+		Map<String,TaskInventory.Item> scope=new TreeMap<>(),original;
+		List<TaskInventory.Item> folder=new ArrayList<>();
+		List<ScriptMigration.Recovery> journal=new ArrayList<>();
+		List<String> events=new ArrayList<>();
+		int copies,stages,compiles,removes,renames;
+		boolean noCopy,lostBackup,ambiguousBackup,changedPermissions,compileFail,lostStage,removeLost,renameLost,scopeDrift,journalFail;
+		boolean backupAssetDrift;
+		TaskInventory.Item asset(TaskInventory.Item i,String asset) {
+			return new TaskInventory.Item(i.id(),i.parent(),asset,i.creator(),i.owner(),i.group(),i.baseMask(),i.ownerMask(),
+				i.groupMask(),i.everyoneMask(),i.nextOwnerMask(),i.groupOwned(),i.type(),i.inventoryType(),i.flags(),
+				i.saleType(),i.salePrice(),i.name(),i.description(),i.creationDate());
+		}
+		Sim() {
+			scope.put(key(id(1001)),item(id(1001),id(1),"HUD",565248,"configuration-secret"));
+			scope.put(key(id(1002)),item(id(1002),id(1),"LSHUD_State",565248,"configuration-secret"));
+			scope.put(key(id(1003)),item(id(1003),id(1),"JSLPrimCapture",2147483647,""));
+			scope.put(key(id(1004)),item(id(1004),id(1),"Attacher",565248,""));
+			scope.put(key(id(1005)),item(id(1005),id(1),"UI",565248,""));
+			scope.put(id(2)+":"+id(1006),item(id(1006),id(2),"child unchanged",565248,""));
+			original=new TreeMap<>(scope);
+		}
+		String key(String item) { return id(1)+":"+Reindex.id(item); }
+		public String agent() { return id(1); }
+		public Map<String,TaskInventory.Item> scope() {
+			if (noCopy) {
+				TaskInventory.Item old=scope.get(key(id(1001)));
+				scope.put(key(old.id()),ScriptMigrationTest.copy(old,old.id(),old.parent(),old.name(),old.description(),0x82000));
+			}
+			return new TreeMap<>(scope);
+		}
+		public void geometry() { events.add("geometry-unchanged"); }
+		public void createFolder(String parent,String folder,String name) { events.add("create-folder"); }
+		public List<TaskInventory.Item> folder(String id) { return List.copyOf(folder); }
+		public void copy(String original,String folderId) {
+			events.add("copy"); copies++;
+			TaskInventory.Item old=scope.get(key(original)); assertEquals(0,stages); assertEquals(0,removes);
+			if (lostBackup) { return; }
+			TaskInventory.Item b=ScriptMigrationTest.copy(old,id(7000+copies),folderId,old.name(),old.description(),changedPermissions?0xe000:old.ownerMask());
+			if (backupAssetDrift) { b=asset(b,id(17000+copies)); }
+			folder.add(b);
+			if (ambiguousBackup) { folder.add(ScriptMigrationTest.copy(old,id(8000+copies),folderId,old.name(),old.description(),old.ownerMask())); }
+		}
+		public TaskInventory.Item stage(String name) throws IOException {
+			events.add("stage-stopped"); assertEquals(2,copies); assertEquals(0,removes); stages++;
+			TaskInventory.Item staged=item(id(9000+stages),id(1),name,0xe000,"staging");
+			scope.put(key(staged.id()),staged);
+			if (lostStage) { throw new IOException("stage response lost"); }
+			return staged;
+		}
+		public String compile(String item,byte[] source) throws IOException {
+			events.add("compile-stopped"); compiles++; assertEquals(0,removes);
+			if (backupAssetDrift) { folder.set(0,asset(folder.get(0),id(19000))); }
+			if (compileFail) { throw new IOException("private-source-text configuration-secret"); }
+			if (scopeDrift) {
+				TaskInventory.Item helper=scope.get(key(id(1003)));
+				scope.put(key(helper.id()),ScriptMigrationTest.copy(helper,helper.id(),helper.parent(),"changed helper","",helper.ownerMask()));
+			}
+			return id(11000+compiles);
+		}
+		public void remove(String item) {
+			events.add("remove-backed-original"); assertEquals(2,copies); assertEquals(2,compiles); removes++;
+			if (!removeLost) { scope.remove(key(item)); }
+		}
+		public void rename(TaskInventory.Item staged,String asset,String name,String description) {
+			events.add("install-stopped"); renames++;
+			if (!renameLost) { scope.put(key(staged.id()),ScriptMigrationTest.copy(staged,staged.id(),staged.parent(),name,description,staged.ownerMask())); }
+		}
+		public void journal(ScriptMigration.Recovery state,boolean create) throws IOException {
+			if (journalFail) { throw new IOException("journal inaccessible"); }
+			journal.add(state);
+		}
+	}
+	ScriptMigration.Plan plan() {
+		String hash=ScriptMigration.hash("approved source".getBytes(StandardCharsets.UTF_8));
+		return new ScriptMigration.Plan(id(1),ScriptMigration.hash("measured baseline".getBytes(StandardCharsets.UTF_8)),
+			List.of(new ScriptMigration.Entry("HUD",id(1001),hash),new ScriptMigration.Entry("LSHUD_State",id(1002),hash)));
+	}
+	ScriptMigration.Recovery run(Sim sim) throws Exception {
+		var plan=plan(); byte[] source="approved source".getBytes(StandardCharsets.UTF_8);
+		return ScriptMigration.run(plan,id(3),ScriptMigration.previewHash(plan,id(3)),
+			Map.of(id(1001),source,id(1002),source),sim,10);
+	}
+	@Test void copyProtectedOriginalsCompileAllStagesThenInstallStoppedAndPreserveEveryUnmentionedItem() throws Exception {
+		Sim sim=new Sim(); var result=run(sim);
+		assertTrue(result.complete()); assertEquals(2,sim.copies); assertEquals(2,sim.compiles); assertEquals(2,sim.removes);
+		assertTrue(sim.events.lastIndexOf("compile-stopped")<sim.events.indexOf("remove-backed-original"));
+		for (var c:result.replacements()) {
+			assertEquals(565248,c.backup().ownerMask()); assertTrue(c.installed()); assertTrue((c.staged().ownerMask()&0x4000)!=0);
+			assertFalse(c.assetReadbackVerified(),"Hidden task asset IDs cannot independently verify the compiled asset");
+			assertFalse(sim.scope.containsKey(sim.key(c.original())));
+		}
+		for (String unchanged:List.of(sim.key(id(1003)),sim.key(id(1004)),sim.key(id(1005)),id(2)+":"+id(1006))) {
+			assertEquals(sim.original.get(unchanged),sim.scope.get(unchanged));
+		}
+		String json=Layout.JSON.toJson(result);
+		assertFalse(json.contains("configuration-secret")); assertFalse(json.contains("approved source"));
+		assertFalse(result.limitations().isEmpty(),"Zero asset identities must be explicitly unknown");
+	}
+	@Test void noCopyOrWrongPreviewCannotCreateFolderOrMutateAnyTaskItem() {
+		Sim sim=new Sim(); sim.noCopy=true;
+		assertThrows(IllegalArgumentException.class,()->run(sim)); assertTrue(sim.events.isEmpty());
+		assertThrows(IllegalArgumentException.class,()->ScriptMigration.run(plan(),id(3),"bad",Map.of(),sim,10));
+	}
+	@Test void lostAmbiguousOrPermissionChangingBackupBlocksStagingAndAllRemovals() {
+		for (int n=0;n<3;n++) {
+			Sim sim=new Sim(); sim.lostBackup=n==0; sim.ambiguousBackup=n==1; sim.changedPermissions=n==2;
+			assertThrows(IOException.class,()->run(sim)); assertEquals(0,sim.stages); assertEquals(0,sim.removes);
+			assertEquals(sim.original,sim.scope); assertFalse(sim.journal.get(sim.journal.size()-1).complete());
+		}
+	}
+	@Test void compileFailureKeepsOriginalsAndDoesNotLeakCompilerSourceOrConfiguration() {
+		Sim sim=new Sim(); sim.compileFail=true;
+		String error=assertThrows(IOException.class,()->run(sim)).getMessage();
+		assertEquals(0,sim.removes); assertEquals(2,sim.folder.size()); assertEquals(1,sim.stages);
+		assertTrue(sim.scope.keySet().containsAll(sim.original.keySet()));
+		assertFalse(error.contains("private-source-text")); assertFalse(error.contains("configuration-secret"));
+		assertNull(assertThrows(IOException.class,()->{ throw new IOException(error); }).getCause());
+	}
+	@Test void failuresBetweenCreateRemoveAndRenameKeepKnownBackupsAndNeverRetryOrRollback() {
+		for (int n=0;n<3;n++) {
+			Sim sim=new Sim(); sim.lostStage=n==0; sim.removeLost=n==1; sim.renameLost=n==2;
+			assertThrows(IOException.class,()->run(sim)); assertEquals(2,sim.folder.size());
+			assertTrue(sim.stages<=2); assertTrue(sim.removes<=1); assertTrue(sim.renames<=1);
+			assertFalse(sim.journal.get(sim.journal.size()-1).complete());
+		}
+	}
+	@Test void unexpectedHelperChangeAndPersistenceFailureCannotProceedToRemoval() {
+		Sim sim=new Sim(); sim.scopeDrift=true;
+		assertThrows(IOException.class,()->run(sim)); assertEquals(0,sim.removes);
+		Sim persistence=new Sim(); persistence.journalFail=true;
+		assertThrows(IOException.class,()->run(persistence)); assertTrue(persistence.events.equals(List.of("geometry-unchanged")));
+	}
+	@Test void helperUiAttacherAndDuplicateNamesAreNotValidReplacementTargets() {
+		for (String name:List.of("JSLPrimCapture","UI","Attacher")) {
+			assertThrows(IllegalArgumentException.class,()->new ScriptMigration.Plan(id(1),plan().baselineSha256(),
+				List.of(new ScriptMigration.Entry(name,id(1003),plan().entries().get(0).sha256()))));
+		}
+		assertThrows(IllegalArgumentException.class,()->new ScriptMigration.Plan(id(1),plan().baselineSha256(),
+			List.of(plan().entries().get(0),plan().entries().get(0))));
+	}
+	@Test void rootNameCollisionBlocksBeforeMutationButMatchingChildNameHasAnIndependentNamespace() throws Exception {
+		Sim collision=new Sim(); collision.scope.put(collision.key(id(1099)),item(id(1099),id(1),"HUD",565248,""));
+		assertThrows(IllegalArgumentException.class,()->run(collision)); assertTrue(collision.events.isEmpty());
+		Sim child=new Sim(); var old=child.scope.get(id(2)+":"+id(1006));
+		child.scope.put(id(2)+":"+id(1006),copy(old,old.id(),old.parent(),"HUD",old.description(),old.ownerMask()));
+		assertTrue(run(child).complete()); assertEquals("HUD",child.scope.get(id(2)+":"+id(1006)).name());
+	}
+	@Test void visibleBackupAssetChangeAfterCompilationBlocksEveryOriginalRemoval() {
+		Sim sim=new Sim(); sim.backupAssetDrift=true;
+		assertThrows(IOException.class,()->run(sim)); assertEquals(2,sim.compiles); assertEquals(0,sim.removes);
+		assertTrue(sim.scope.keySet().containsAll(sim.original.keySet()));
+	}
+}
