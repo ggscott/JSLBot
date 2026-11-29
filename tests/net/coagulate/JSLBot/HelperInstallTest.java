@@ -26,6 +26,8 @@ class HelperInstallTest {
 		boolean xmlChatReply,wrongProbeSource,wrongProbeToken;
 		boolean startupReply=true,staleStartupToken,startupAsMetadata;
 		boolean shoutOnlyReply;
+		boolean listenerReports;
+		String listenerStage="accepted",compilationNonce;
 		int chatType=8;
 		Regional replyRegion;
 		Regional startupRegion;
@@ -59,7 +61,7 @@ class HelperInstallTest {
 				}
 			} else if (message instanceof ChatFromViewer request) {
 				sent.add(message);
-				if (!helperReply) { return; }
+				if (!helperReply&&!listenerReports) { return; }
 				ByteBuffer wire=ByteBuffer.allocate(request.size()); request.writeBytes(wire); wire.flip();
 				ChatFromViewer received=new ChatFromViewer(); received.readBytes(wire);
 				assertEquals(client.getUUID(),received.bagentdata.vagentid);
@@ -71,6 +73,17 @@ class HelperInstallTest {
 				assertTrue(received.bchatdata.vmessage.value.length<254);
 				if (shoutOnlyReply&&received.bchatdata.vtype.value!=2) { return; }
 				String token=wrongProbeToken?UUID.randomUUID().toString():fields[1];
+				if (listenerReports) {
+					if (!listenerStage.equals("none")&&!listenerStage.equals("source_only")) {
+						helperMessage("JSLPRIM|"+token+"|listen|entered");
+						helperMessage("JSLPRIM|"+token+"|listen|"+listenerStage);
+					}
+					int entered=listenerStage.equals("none")?0:1;
+					helperMessage("JSLPRIMDIAG|"+compilationNonce+"|"+Layout.JSON.toJson(new Capture.ListenerSnapshot(
+						HudReadTest.ROOT,2,-782190,true,entered,listenerStage.equals("source_only")?1:0,
+						0,0,listenerStage.equals("reject_root")?1:0,0,0,listenerStage.equals("accepted")?1:0)));
+				}
+				if (!helperReply) { return; }
 				if (changeProbePoint) { root(HudReadTest.ROOT,42,37,HudReadTest.WEARER,InventoryHandoffTest.ITEM); }
 				helperMessage("JSLPRIM|"+token+"|meta|"+Layout.JSON.toJson(
 					new Capture.Meta(HudReadTest.ROOT,wrongProbeWearer?HudReadTest.OWNER:HudReadTest.WEARER,38,1)));
@@ -108,6 +121,7 @@ class HelperInstallTest {
 			var nonce=java.util.regex.Pattern.compile("(?m)^string STARTUP_TOKEN = \"([^\"]+)\";")
 				.matcher(new String(source,StandardCharsets.UTF_8));
 			assertTrue(nonce.find()); InventoryHandoff.id(nonce.group(1));
+			compilationNonce=nonce.group(1);
 			if (startupReply) {
 				String token=staleStartupToken?UUID.randomUUID().toString():nonce.group(1);
 				Regional previous=replyRegion;
@@ -116,6 +130,10 @@ class HelperInstallTest {
 					helperMessage("JSLPRIM|"+token+"|"+(startupAsMetadata?"meta":"ready")+"|"+Layout.JSON.toJson(
 						new Capture.Meta(HudReadTest.ROOT,HudReadTest.WEARER,38,1)));
 				} finally { replyRegion=previous; }
+			}
+			if (listenerReports) {
+				helperMessage("JSLPRIMDIAG|"+compilationNonce+"|"+Layout.JSON.toJson(new Capture.ListenerSnapshot(
+					HudReadTest.ROOT,1,-782190,true,0,0,0,0,0,0,0,0)));
 			}
 			LLSDMap result=new LLSDMap(); result.put("state",new LLSDString("complete")); result.put("compiled",new LLSDBoolean(true));
 			return result;
@@ -291,6 +309,32 @@ class HelperInstallTest {
 		service.root(HudReadTest.ROOT,42,38,HudReadTest.OWNER,null);
 		assertThrows(IllegalArgumentException.class,()->service.probeHelper(HudReadTest.ROOT,"shout"));
 		assertEquals(2,service.sent.stream().filter(m->m instanceof ChatFromViewer).count());
+	}
+	@Test void oneExistingItemRecoveryCorrelatesListenerDiagnosticsWithoutAnotherUploadOrMetadataFallback() throws Exception {
+		for (String stage:List.of("none","source_only","reject_root","accepted")) {
+			Service service=fixture(); service.listenerReports=true; service.listenerStage=stage;
+			service.helperReply=false; service.xmlChatReply=stage.equals("source_only");
+			TaskInventory.Item helper=script(SCRIPT,"JSLPrimCapture",0x7fffffff);
+			TaskInventory.Item restricted=script("11111111-2222-3333-4444-555555555555","Restricted script",0x8000);
+			service.items.addAll(List.of(helper,restricted));
+			String error=assertThrows(IOException.class,()->service.recoverHelper(HudReadTest.ROOT,SCRIPT,true,true)).getMessage();
+			assertTrue(error.contains("Passed phases: compilation, running state, startup/listener acknowledgement; failed phase: probe"));
+			assertTrue(error.contains("compilationListener{frames=2")); assertFalse(error.contains(service.compilationNonce));
+			if (stage.equals("none")) { assertTrue(error.contains("\"entered\":0")); }
+			if (stage.equals("source_only")) { assertTrue(error.contains("\"sourceRejected\":1")); }
+			if (stage.equals("reject_root")) { assertTrue(error.contains("rejected request: root check")); }
+			if (stage.equals("accepted")) { assertTrue(error.contains("requestListen{entered=true, accepted=true")); }
+			assertEquals(1,service.uploads); assertEquals(List.of(helper,restricted),service.items);
+			assertEquals(1,service.sent.stream().filter(m->m instanceof ChatFromViewer).count());
+			assertFalse(service.sent.stream().anyMatch(m->m instanceof RezScript||m instanceof RemoveTaskInventory||m instanceof ScriptReset));
+			String source=new String(service.source,StandardCharsets.UTF_8);
+			assertTrue(source.contains("if (id != BOT)")); assertTrue(source.contains("if (llGetOwner() != OWNER)"));
+			assertTrue(source.contains("if (llList2Key(fields, 3) != rootKey())")); assertTrue(source.contains("llListenRemove(listenerHandle)"));
+			assertTrue(source.contains("llListen(CHANNEL, \"\", BOT, \"\")"));
+			service.loggedIn();
+			assertTrue(assertThrows(IllegalStateException.class,()->service.probeHelper(HudReadTest.ROOT)).getMessage().contains("not armed/expired"));
+			assertEquals(1,service.uploads);
+		}
 	}
 	@Test void recoveryRejectsRestrictedOrAmbiguousHelpersAndMalformedEventReplies() throws Exception {
 		Service service=fixture();

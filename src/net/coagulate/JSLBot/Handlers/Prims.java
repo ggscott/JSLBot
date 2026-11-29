@@ -22,6 +22,8 @@ import net.coagulate.JSLBot.LLSD.*;
 public class Prims extends Handler {
 	private record CaptureRequest(Regional region,Capture capture) {}
 	private final Map<String,CaptureRequest> captures=new ConcurrentHashMap<>();
+	private record ListenerWindow(Connection connection,Capture trace,long expires) {}
+	private final Map<String,ListenerWindow> listenerWindows=new ConcurrentHashMap<>();
 	private final Object sendLock=new Object();
 	private final long spacingMillis;
 	private final long captureTimeoutMillis;
@@ -82,7 +84,7 @@ public class Prims extends Handler {
 		if (value<min||value>max) { throw new IllegalArgumentException(key+" must be "+min+".."+max+" ms"); }
 		return value;
 	}
-	@Override public void loggedIn() { loginStarted=System.nanoTime(); manualSelections.clear(); inventoryOffers.clear(); }
+	@Override public void loggedIn() { loginStarted=System.nanoTime(); manualSelections.clear(); inventoryOffers.clear(); listenerWindows.clear(); }
 	@Override public void maintenance() {
 		if (bot.quitting()) {
 			int cancelled=commandWorker.shutdownNow().size();
@@ -198,6 +200,7 @@ public class Prims extends Handler {
 		}
 		String rootId=Layout.uuid(root.fullid.toUUIDString()),token=UUID.randomUUID().toString();
 		Capture capture=new Capture(rootId,token);
+		attachListenerTrace(rootId,capture);
 		CaptureRequest pending=new CaptureRequest(region,capture);
 		if (captures.putIfAbsent(rootId,pending)!=null) { throw new IllegalStateException("Capture already in progress"); }
 		try {
@@ -488,6 +491,10 @@ public class Prims extends Handler {
 		helperChat(event.region(),Inventory.primUUID(chat,"SourceID"),message.toString(),type.get(),true);
 	}
 	private void helperChat(Regional region,String source,String message,int type,boolean xml) {
+		if (message.startsWith("JSLPRIMDIAG|")) {
+			ListenerWindow window=listenerWindow(Layout.uuid(source));
+			if (window!=null) { window.trace().receiveListenerSummary(source,message,window.connection().region()==region,type); }
+		}
 		if (message.startsWith("JSLPRIMWRITE|")) {
 			String[] fields=message.split("\\|",3);
 			TextReply pending=fields.length==3?textReplies.get(fields[1]):null;
@@ -676,10 +683,29 @@ public class Prims extends Handler {
 			throw new IllegalStateException("Helper probe/capture already active; no helper upload sent");
 		}
 		try {
+			synchronized (listenerWindows) {
+				for (String id:listenerWindows.keySet()) { listenerWindow(id); }
+				if (listenerWindows.size()>=32&&!listenerWindows.containsKey(uuid)) { throw new IllegalStateException("Listener diagnostic window limit reached; no upload sent"); }
+				listenerWindows.put(uuid,new ListenerWindow(connection,startup,System.nanoTime()+120_000_000_000L));
+			}
 			uploadScript(uuid,item,source,true,true,true);
 			connected(connection);
 			verifyHelperMetadata(connection,root,parent,point,startup.awaitMetadata(helperTimeoutMillis));
 		} finally { captures.remove(uuid,pending); }
+	}
+	private ListenerWindow listenerWindow(String root) {
+		ListenerWindow window=listenerWindows.get(root);
+		if (window!=null&&(System.nanoTime()>=window.expires()||bot.getRegional()!=window.connection().region()||
+		    bot.getSession()==null||bot.getUUID()==null||
+		    !window.connection().session().equalsIgnoreCase(bot.getSession().toUUIDString())||
+		    !window.connection().agent().equalsIgnoreCase(bot.getUUID().toUUIDString()))) {
+			listenerWindows.remove(root,window); return null;
+		}
+		return window;
+	}
+	private void attachListenerTrace(String root,Capture capture) {
+		ListenerWindow window=listenerWindow(root);
+		if (window!=null) { capture.listenerTrace(window.trace()); }
 	}
 	private ObjectData helperRoot(Connection connection,String selector,boolean modify) {
 		Regional region=connection.region();
@@ -710,6 +736,7 @@ public class Prims extends Handler {
 		String uuid=Layout.uuid(root.fullid.toUUIDString()),token=UUID.randomUUID().toString();
 		int parent=root.primState.parentId(),point=parent==0?0:attachmentPoint(root.primState.attachmentState());
 		Capture pending=new Capture(uuid,token);
+		attachListenerTrace(uuid,pending);
 		CaptureRequest requestState=new CaptureRequest(connection.region(),pending);
 		if (captures.putIfAbsent(uuid,requestState)!=null) { throw new IllegalStateException("Helper probe/capture already active"); }
 		try {

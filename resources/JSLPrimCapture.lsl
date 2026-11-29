@@ -10,11 +10,54 @@ string payload;
 integer part;
 integer total;
 integer chunkSize;
+integer listenerHandle;
+float diagnosticUntil;
+float diagnosticNext;
+integer diagnosticFrames;
+integer diagnosticSequence;
+integer diagnosticEntered;
+integer rejectedSource;
+integer rejectedOwner;
+integer rejectedProtocol;
+integer rejectedRoot;
+integer rejectedToken;
+integer rejectedAction;
+integer diagnosticAccepted;
 
 key rootKey() {
     if (llGetLinkNumber() == 0) return llGetKey();
     return llGetLinkKey(1);
 }
+integer boundedIncrement(integer value) {
+    if (value < 255) return value + 1;
+    return value;
+}
+integer diagnosticsActive() {
+    return diagnosticUntil > 0.0 && llGetTime() < diagnosticUntil;
+}
+diagnosticReply(string message) {
+    if (llGetOwner() == BOT && diagnosticFrames < 64) {
+        ++diagnosticFrames;
+        llOwnerSay(message);
+    }
+}
+diagnosticSummary(integer active) {
+    if (llStringLength(STARTUP_TOKEN) != 36) return;
+    string enabled = JSON_FALSE;
+    if (active) enabled = JSON_TRUE;
+    ++diagnosticSequence;
+    diagnosticReply("JSLPRIMDIAG|" + STARTUP_TOKEN + "|" +
+        llList2Json(JSON_OBJECT, ["root", rootKey(), "sequence", diagnosticSequence,
+            "channel", CHANNEL, "active", enabled, "entered", diagnosticEntered,
+            "sourceRejected", rejectedSource, "ownerRejected", rejectedOwner,
+            "protocolRejected", rejectedProtocol, "rootRejected", rejectedRoot,
+            "tokenRejected", rejectedToken, "actionRejected", rejectedAction,
+            "accepted", diagnosticAccepted]));
+}
+requestDiagnostic(string token, string stage, integer enabled) {
+    if (enabled) diagnosticReply("JSLPRIM|" + token + "|listen|" + stage);
+}
+
 key linkKey(integer link) {
     if (link == 1 && llGetNumberOfPrims() == 1) return llGetKey();
     return llGetLinkKey(link);
@@ -73,21 +116,68 @@ default {
         BOT = (key)llToLower((string)BOT);
         OWNER = (key)llToLower((string)OWNER);
         if (llGetOwner() != BOT || llGetOwner() != OWNER) return;
-        llListen(CHANNEL, "", BOT, "");
+        key speaker = BOT;
+        if (llStringLength(STARTUP_TOKEN) == 36) {
+            // Temporarily observe rejected senders; the original authorization checks remain below.
+            speaker = NULL_KEY;
+            diagnosticUntil = llGetTime() + 120.0;
+            diagnosticNext = llGetTime() + 5.0;
+            llSetTimerEvent(0.25);
+        }
+        listenerHandle = llListen(CHANNEL, "", speaker, "");
         if (llStringLength(STARTUP_TOKEN) == 36) sendMetadata(STARTUP_TOKEN, "ready");
+        if (diagnosticsActive()) diagnosticSummary(TRUE);
     }
     on_rez(integer start) { llResetScript(); }
     changed(integer changes) {
         if (changes & CHANGED_OWNER) llResetScript();
-        if (changes & CHANGED_LINK) { request = ""; llSetTimerEvent(0.0); }
+        if (changes & CHANGED_LINK) {
+            request = "";
+            if (diagnosticUntil == 0.0) llSetTimerEvent(0.0);
+        }
     }
     listen(integer channel, string name, key id, string message) {
         list fields = llParseStringKeepNulls(message, ["|"], []);
-        if (llList2String(fields, 0) != "JSLPRIM" || id != BOT || llGetOwner() != OWNER ||
-            llList2Key(fields, 3) != rootKey()) return;
         string token = llList2String(fields, 1);
-        if (llStringLength(token) != 36) return;
+        integer diagnostic = diagnosticsActive();
+        integer tokenValid = FALSE;
+        if (llStringLength(token) == 36) {
+            if ((key)token) tokenValid = TRUE;
+        }
+        integer correlate = diagnostic && id == BOT && tokenValid;
+        if (diagnostic) diagnosticEntered = boundedIncrement(diagnosticEntered);
+        requestDiagnostic(token, "entered", correlate);
+        if (id != BOT) {
+            if (diagnostic) rejectedSource = boundedIncrement(rejectedSource);
+            return;
+        }
+        if (llGetOwner() != OWNER) {
+            if (diagnostic) rejectedOwner = boundedIncrement(rejectedOwner);
+            requestDiagnostic(token, "reject_owner", correlate);
+            return;
+        }
+        if (llList2String(fields, 0) != "JSLPRIM") {
+            if (diagnostic) rejectedProtocol = boundedIncrement(rejectedProtocol);
+            requestDiagnostic(token, "reject_protocol", correlate);
+            return;
+        }
+        if (llList2Key(fields, 3) != rootKey()) {
+            if (diagnostic) rejectedRoot = boundedIncrement(rejectedRoot);
+            requestDiagnostic(token, "reject_root", correlate);
+            return;
+        }
+        if (llStringLength(token) != 36) {
+            if (diagnostic) rejectedToken = boundedIncrement(rejectedToken);
+            return;
+        }
         string action = llList2String(fields, 2);
+        if (action != "probe" && action != "capture" && action != "text") {
+            if (diagnostic) rejectedAction = boundedIncrement(rejectedAction);
+            requestDiagnostic(token, "reject_action", correlate);
+            return;
+        }
+        if (diagnostic) diagnosticAccepted = boundedIncrement(diagnosticAccepted);
+        requestDiagnostic(token, "accepted", correlate);
         if (action == "probe") {
             sendMetadata(token, "meta");
             return;
@@ -119,8 +209,27 @@ default {
         llSetTimerEvent(0.25);
     }
     timer() {
+        if (diagnosticUntil > 0.0) {
+            if (!diagnosticsActive()) {
+                diagnosticSummary(FALSE);
+                diagnosticUntil = 0.0;
+                llListenRemove(listenerHandle);
+                listenerHandle = llListen(CHANNEL, "", BOT, "");
+            } else if (llGetTime() >= diagnosticNext) {
+                diagnosticSummary(TRUE);
+                diagnosticNext = llGetTime() + 5.0;
+            }
+        }
+        if (request == "") {
+            if (!diagnosticsActive()) llSetTimerEvent(0.0);
+            return;
+        }
         if (payload == "") {
-            if (currentLink > count) { llSetTimerEvent(0.0); request = ""; return; }
+            if (currentLink > count) {
+                request = "";
+                if (!diagnosticsActive()) llSetTimerEvent(0.0);
+                return;
+            }
             payload = primJSON(currentLink);
             part = 0;
             chunkSize = 600;
