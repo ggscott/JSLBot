@@ -73,6 +73,14 @@ class ReindexTest {
 		@Override protected void checkReindexEditable(Layout.Snapshot snapshot) {
 			if (readonly) { throw new IllegalStateException("Missing fresh ownership/Modify"); }
 		}
+		@Override protected void checkUnlinkedReindexAdditions(Layout.Snapshot snapshot,List<Layout.Change> changes) {
+			for (Layout.Prim existing:unlinked.values()) {
+				if (changes.stream().anyMatch(c->Objects.equals(c.edit().name(),existing.name())||
+					Objects.equals(c.edit().description(),existing.description()))) {
+					throw new IllegalStateException("Existing unlinked prim; explicit verified cleanup required: "+existing.uuid());
+				}
+			}
+		}
 		@Override public List<TaskInventory.Item> taskList(String uuid) {
 			if (captures>=2&&uuid.equalsIgnoreCase(id(1))&&(helperAssetDrift||uppercaseAssets)) {
 				return List.of(item(5001,"JSLPrimCapture",helperAssetDrift?id(9999):id(6001).toUpperCase(Locale.ROOT)),
@@ -164,6 +172,15 @@ class ReindexTest {
 		assertEquals(1,sim.rezzes); assertEquals(0,sim.links); assertEquals(id(1001),last(file).created().get(79));
 		assertFalse(last(file).complete()); assertEquals(78,last(file).lastAuthenticatedSnapshot().primCount());
 		assertEquals(2,sim.stopped.size());
+	}
+	@Test void newRunCannotSilentlyCreateAnotherCopyWhileTheIdentifiedLeftoverRemains() throws Exception {
+		Sim sim=new Sim(); sim.failRezAfterId=true; var before=sim.snapshot();
+		assertThrows(IllegalStateException.class,()->sim.apply(before,additions(),execute(directory.resolve("first-failed.jsonl"))));
+		sim.failRezAfterId=false; int stopped=sim.stopped.size(); Path retry=directory.resolve("retry-blocked.jsonl");
+		assertThrows(IllegalStateException.class,()->sim.apply(before,additions(),execute(retry)));
+		assertEquals(1,sim.rezzes); assertEquals(0,sim.links); assertEquals(stopped,sim.stopped.size());
+		assertEquals("prepared-no-mutations",last(retry).phase()); assertTrue(last(retry).created().isEmpty());
+		assertTrue(sim.unlinked.containsKey(id(1001)),"The module neither adopts nor deletes the leftover");
 	}
 	@Test void linkTimeoutRetainsPendingUuidAndLastAuthenticatedMapNotAClaimedFinalMap() throws Exception {
 		Sim sim=new Sim(); sim.failLinkAfterInsertion=true; Path file=directory.resolve("link-failed.jsonl");

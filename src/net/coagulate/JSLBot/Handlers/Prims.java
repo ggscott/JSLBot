@@ -1454,17 +1454,17 @@ public class Prims extends Handler {
 			throw new IllegalArgumentException("Rez geometry/labels first, then capture/link and apply measured appearance");
 		}
 		if (!execute) { return new RezResult(true,null,"Preview: rez new prim with explicit world-space parameters"); }
-		Regional region=bot.getRegional();
+		Connection connection=connection(); Regional region=connection.region();
 		Set<Integer> before=region.getObjects();
 		send(region,PrimPackets.rez(identity(),spec.position(),spec.rotation(),spec.scale(),spec.shape()));
-		await(()->!newPrims(region,before,spec.position()).isEmpty(),15000,
+		await(()->{ connected(connection); return !newPrims(region,before,spec.position()).isEmpty(); },15000,
 		      "Rez not observed; do not retry blindly because a prim may have been created");
-		sleep(750);
+		sleep(750); connected(connection);
 		List<ObjectData> candidates=newPrims(region,before,spec.position());
 		if (candidates.size()!=1) { throw new IllegalStateException("Ambiguous rez result; inspect prims before continuing: "+
 			candidates.stream().map(p->p.fullid.toUUIDString()).toList()); }
 		ObjectData object=candidates.get(0); String uuid=object.fullid.toUUIDString();
-		editable(region,uuid);
+		editable(region,uuid); connected(connection);
 		if (identified!=null) {
 			if (!object.fullProperties.owner().equalsIgnoreCase(bot.getUUID().toUUIDString())) {
 				throw new IllegalStateException("Reindex rez candidate is not bot-owned: "+uuid+"; candidate was not labelled or linked");
@@ -1472,15 +1472,43 @@ public class Prims extends Handler {
 			identified.accept(uuid);
 		}
 		Layout.Edit label=new Layout.Edit("update",1,uuid,spec.name(),spec.description(),null,null,null,null,null,null);
-		for (Message packet: PrimPackets.edit(identity(),object.id.value,label,object.primState,6)) { sendChecked(region,packet,object,uuid); }
-		refresh(region,List.of(object));
-		if (!Objects.equals(spec.name(),object.name)||spec.description()!=null&&!spec.description().equals(object.description)||
-		    !near(spec.position(),object.primState.position(),.001)||!near(spec.scale(),object.primState.scale(),.001)||
-		    !near(spec.rotation(),object.primState.rotation(),.001)||
-		    spec.shape()!=null&&!object.primState.shape().entrySet().containsAll(spec.shape().entrySet())) {
-			throw new IllegalStateException("Rezzed prim parameters not verified: "+uuid);
+		for (Message packet: PrimPackets.edit(identity(),object.id.value,label,object.primState,6)) {
+			connected(connection); sendChecked(region,packet,object,uuid);
 		}
+		connected(connection);
+		refresh(region,List.of(object),spec);
+		connected(connection);
 		return new RezResult(false,uuid,"Prim rezzed and identity/name read back");
+	}
+	private static List<String> rezPropertyMismatches(Layout.Edit expected,ObjectData.Properties actual) {
+		List<String> result=new ArrayList<>();
+		if (actual==null) { result.add("properties expected=ObjectProperties observed=unavailable"); return result; }
+		if (expected.name()!=null&&!expected.name().equals(actual.name())) { mismatch(result,"name",expected.name(),actual.name()); }
+		if (expected.description()!=null&&!expected.description().equals(actual.description())) {
+			mismatch(result,"description",expected.description(),actual.description());
+		}
+		return result;
+	}
+	private static List<String> rezGeometryMismatches(Layout.Edit expected,PrimTracking.State actual) {
+		List<String> result=new ArrayList<>();
+		if (actual==null) { result.add("geometry expected=full ObjectUpdate observed=unavailable"); return result; }
+		if (actual.pcode()!=9) { mismatch(result,"pcode",9,actual.pcode()); }
+		if (actual.parentId()!=0) { mismatch(result,"parentId",0,actual.parentId()); }
+		if (actual.attachmentState()!=0) { mismatch(result,"attachmentState",0,actual.attachmentState()); }
+		if (!near(expected.position(),actual.position(),.001)) { mismatch(result,"position",expected.position(),actual.position()); }
+		if (!near(expected.scale(),actual.scale(),.001)) { mismatch(result,"scale",expected.scale(),actual.scale()); }
+		if (!near(expected.rotation(),actual.rotation(),.001)) { mismatch(result,"rotation",expected.rotation(),actual.rotation()); }
+		Map<String,Integer> shape=new TreeMap<>(PrimPackets.boxShape());
+		if (expected.shape()!=null) { shape.putAll(expected.shape()); }
+		for (var entry:shape.entrySet()) {
+			if (!entry.getValue().equals(actual.shape().get(entry.getKey()))) {
+				mismatch(result,"shape."+entry.getKey(),entry.getValue(),actual.shape().get(entry.getKey()));
+			}
+		}
+		return result;
+	}
+	private static void mismatch(List<String> result,String field,Object expected,Object observed) {
+		result.add(field+" expected="+Layout.JSON.toJson(expected)+" observed="+Layout.JSON.toJson(observed));
 	}
 	private List<ObjectData> newPrims(Regional region,Set<Integer> before,Layout.Vec position) {
 		List<ObjectData> result=new ArrayList<>();
@@ -1543,6 +1571,7 @@ public class Prims extends Handler {
 		journal(options.migrationFile(),Reindex.recovery(phase,before,current,created,scripts,false,null),true);
 		try {
 			checkReindexEditable(current);
+			checkUnlinkedReindexAdditions(current,changes);
 			TaskInventory.Item helper=null;
 			for (Layout.Prim p: current.prims()) {
 				for (TaskInventory.Item item: taskList(p.uuid())) {
@@ -1570,11 +1599,8 @@ public class Prims extends Handler {
 				Layout.Snapshot protectedBefore=current;
 				verifyReindexScripts(current,helper,scripts,options.migrationFile(),before,created);
 				checkReindexEditable(current);
-				Layout.Prim root=current.byLink(1); Layout.Edit e=change.edit();
-				Layout.Vec rotated=PrimTracking.rotate(root.rotation(),e.position());
-				Layout.Edit world=new Layout.Edit("add",e.link(),null,e.name(),e.description(),
-					new Layout.Vec(root.position().x()+rotated.x(),root.position().y()+rotated.y(),root.position().z()+rotated.z()),
-					PrimTracking.worldRotation(root.rotation(),e.rotation()),e.scale(),e.shape(),null,null);
+				Layout.Edit e=change.edit(); Layout.Edit world=reindexWorldEdit(current.byLink(1),e);
+				checkUnlinkedReindexAdditions(current,List.of(change));
 				phase="rez-pending-plan:"+change.link();
 				journal(options.migrationFile(),Reindex.recovery(phase,before,current,created,scripts,false,null),false);
 				String uuid=Reindex.id(rezReindexPrim(world,identified->{
@@ -1644,6 +1670,41 @@ public class Prims extends Handler {
 			throw new IllegalStateException("Reindex stopped; no rollback/retry or script resume. Inspect migration journal "+
 				options.migrationFile()+" and recapture before recovery; state: "+Layout.JSON.toJson(recovery),failure);
 		}
+	}
+	private static Layout.Edit reindexWorldEdit(Layout.Prim root,Layout.Edit edit) {
+		Layout.Vec rotated=PrimTracking.rotate(root.rotation(),edit.position());
+		return new Layout.Edit("add",edit.link(),null,edit.name(),edit.description(),
+			new Layout.Vec(root.position().x()+rotated.x(),root.position().y()+rotated.y(),root.position().z()+rotated.z()),
+			PrimTracking.worldRotation(root.rotation(),edit.rotation()),edit.scale(),edit.shape(),null,null);
+	}
+	protected void checkUnlinkedReindexAdditions(Layout.Snapshot snapshot,List<Layout.Change> changes) {
+		Connection connection=connection(); Regional region=connection.region();
+		Set<String> protectedIds=Reindex.index(snapshot).keySet();
+		List<Layout.Edit> worlds=changes.stream().map(c->reindexWorldEdit(snapshot.byLink(1),c.edit())).toList();
+		List<ObjectData> candidates=new ArrayList<>();
+		for (int local:region.getObjects()) {
+			ObjectData object=region.getObject(local);
+			if (object.fullid==null||protectedIds.contains(Reindex.id(object.fullid.toUUIDString()))) { continue; }
+			if (unlinkedRezCollision(object,worlds)) { candidates.add(object); }
+		}
+		if (candidates.isEmpty()) { connected(connection); return; }
+		refresh(region,candidates); connected(connection);
+		List<String> collisions=candidates.stream().filter(p->unlinkedRezCollision(p,worlds))
+			.map(p->p.fullid.toUUIDString()+" local:"+Integer.toUnsignedString(p.id.value)).toList();
+		if (!collisions.isEmpty()) {
+			throw new IllegalStateException("Existing unlinked prim(s) match a planned addition by label or position: "+collisions+
+				"; no adoption or automatic deletion. Review prior journal created UUIDs; explicitly delete only a verified owned "+
+				"single-prim leftover before a new run. Do not delete unrelated objects.");
+		}
+	}
+	private static boolean unlinkedRezCollision(ObjectData object,List<Layout.Edit> worlds) {
+		PrimTracking.State state=object.primState;
+		if (state!=null&&(state.pcode()!=9||state.parentId()!=0)) { return false; }
+		return worlds.stream().anyMatch(e->e.name()!=null&&(e.name().equals(object.name)||
+			object.fullProperties!=null&&e.name().equals(object.fullProperties.name()))||
+			e.description()!=null&&(e.description().equals(object.description)||
+			object.fullProperties!=null&&e.description().equals(object.fullProperties.description()))||
+			state!=null&&near(e.position(),state.position(),.1));
 	}
 	protected void checkReindexEditable(Layout.Snapshot snapshot) {
 		Regional region=bot.getRegional(); ObjectData root=editable(region,snapshot.root());
@@ -2011,17 +2072,24 @@ public class Prims extends Handler {
 			}
 		}
 	}
-	private record RefreshTarget(ObjectData object,String uuid,int local,long prim,long properties) {
+	private record RefreshTarget(ObjectData object,String uuid,int local,long prim,long properties,Layout.Edit expected) {
 		boolean sameIdentity() { return object.id.value==local&&object.fullid!=null&&object.fullid.toUUIDString().equals(uuid); }
-		boolean primStale() { return object.primState==null||object.completePrimRevision<=prim; }
-		boolean propertiesStale() { return object.fullProperties==null||object.fullPropertiesRevision<=properties; }
-		boolean complete() { return object.primState!=null&&object.completePrimRevision>prim&&
-			object.fullProperties!=null&&object.fullPropertiesRevision>properties&&sameIdentity()&&object.primState.uuid().equals(uuid); }
+		boolean primStale() { return object.primState==null||object.completePrimRevision<=prim||
+			expected!=null&&!rezGeometryMismatches(expected,object.primState).isEmpty(); }
+		boolean propertiesStale() { return object.fullProperties==null||object.fullPropertiesRevision<=properties||
+			expected!=null&&!rezPropertyMismatches(expected,object.fullProperties).isEmpty(); }
+		boolean complete() { return !primStale()&&!propertiesStale()&&sameIdentity()&&object.primState.uuid().equals(uuid); }
 		String stale() {
 			List<String> fields=new ArrayList<>();
 			if (object.primState==null||object.completePrimRevision<=prim) { fields.add("prim (last full update="+object.completePrimAt+", decode error="+object.primError+")"); }
 			if (object.fullProperties==null||object.fullPropertiesRevision<=properties) {
 				fields.add("properties/ObjectProperties (last full reply="+(object.fullProperties==null?0:object.fullProperties.receivedAt())+")");
+			}
+			if (expected!=null) {
+				if (object.completePrimRevision<=prim) { mismatch(fields,"primRevision",">"+prim,object.completePrimRevision); }
+				if (object.fullPropertiesRevision<=properties) { mismatch(fields,"propertiesRevision",">"+properties,object.fullPropertiesRevision); }
+				fields.addAll(rezPropertyMismatches(expected,object.fullProperties));
+				fields.addAll(rezGeometryMismatches(expected,object.primState));
 			}
 			return uuid+" local:"+Integer.toUnsignedString(local)+" stale: "+String.join(", ",fields);
 		}
@@ -2037,13 +2105,17 @@ public class Prims extends Handler {
 		}
 	}
 	private static IllegalStateException incompleteRefresh(List<RefreshTarget> targets,int retries) {
-		return new IllegalStateException("Fresh read incomplete: "+String.join("; ",
+		String prefix=targets.stream().anyMatch(t->t.expected()!=null)?"Rezzed prim parameters not verified: ":"Fresh read incomplete: ";
+		return new IllegalStateException(prefix+String.join("; ",
 			targets.stream().filter(t->!t.complete()).map(RefreshTarget::stale).toList())+"; retries: "+retries);
 	}
 	void refresh(Regional region,List<ObjectData> objects) {
+		refresh(region,objects,null);
+	}
+	private void refresh(Regional region,List<ObjectData> objects,Layout.Edit expected) {
 		safeWaitThread();
 		LLUUID session=bot.getSession();
-		List<RefreshTarget> targets=objects.stream().map(p->new RefreshTarget(p,p.fullid.toUUIDString(),p.id.value,p.completePrimRevision,p.fullPropertiesRevision)).toList();
+		List<RefreshTarget> targets=objects.stream().map(p->new RefreshTarget(p,p.fullid.toUUIDString(),p.id.value,p.completePrimRevision,p.fullPropertiesRevision,expected)).toList();
 		List<RefreshTarget> temporary=new ArrayList<>();
 		RuntimeException failure=null;
 		long deadline=System.nanoTime()+(refreshTimeoutMillis+spacingMillis*(9L*targets.size()+1))*1_000_000;
