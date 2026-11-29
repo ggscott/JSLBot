@@ -40,10 +40,29 @@ public class Prims extends Handler {
 		job->{ Thread thread=new Thread(job,"Prim command worker"); thread.setDaemon(true); return thread; });
 	private long nextSend;
 	private static final class TaskRequest {
-		final Regional region;
+		final Connection connection;
+		final ObjectData object;
+		final String uuid;
+		final int local;
+		volatile boolean requested;
 		volatile boolean received;
 		volatile String filename;
-		TaskRequest(Regional region) { this.region=region; }
+		volatile boolean ambiguous;
+		volatile boolean invalid;
+		short serial;
+		TaskRequest(Connection connection,ObjectData object) {
+			this.connection=connection; this.object=object; uuid=object.fullid.toUUIDString(); local=object.id.value;
+		}
+		boolean sameIdentity() {
+			return object.id.value==local&&object.fullid!=null&&object.fullid.toUUIDString().equals(uuid)&&
+				connection.region().getObject(new LLUUID(uuid))==object&&connection.region().getObject(local)==object;
+		}
+		String target() { return uuid+" local:"+Integer.toUnsignedString(local); }
+		synchronized void receive(String name,short version) {
+			if (received) {
+				if (!filename.equals(name)||serial!=version) { ambiguous=true; }
+			} else { filename=name; serial=version; received=true; }
+		}
 	}
 	private record Download(Regional region,TaskInventory.Transfer transfer) {}
 	private static final class ScriptReply {
@@ -742,19 +761,20 @@ public class Prims extends Handler {
 	}
 	public List<TaskInventory.Item> taskList(String selector) {
 		safeWaitThread();
-		Regional region=bot.getRegional(); ObjectData object=resolve(region,selector);
+		Connection connection=connection(); Regional region=connection.region(); ObjectData object=resolve(region,selector);
 		refresh(region,List.of(object));
+		connected(connection);
 		requireAttachmentOwner(region,object);
 		if (!object.fullProperties.owner().equalsIgnoreCase(bot.getUUID().toUUIDString())&&(object.primState.flags()&4)==0) {
 			throw new IllegalArgumentException("Task inventory owner/Modify permission is missing or unknown");
 		}
-		String uuid=object.fullid.toUUIDString(); TaskRequest pending=new TaskRequest(region);
+		String uuid=object.fullid.toUUIDString(); TaskRequest pending=new TaskRequest(connection,object);
 		if (taskRequests.size()>=32||taskRequests.putIfAbsent(uuid,pending)!=null) {
 			throw new IllegalStateException("Task inventory request already active or limit reached");
 		}
 		try {
-			RequestTaskInventory request=new RequestTaskInventory(bot); request.binventorydata.vlocalid=object.id;
-			send(region,request); await(()->pending.received,15000,"Task inventory reply timed out");
+			requestTaskHeader(pending);
+			requireTaskCurrent(pending);
 			if (pending.filename.isEmpty()) { return List.of(); }
 			long id=ThreadLocalRandom.current().nextLong();
 			TaskInventory.Transfer transfer=new TaskInventory.Transfer(); Download download=new Download(region,transfer);
@@ -764,18 +784,66 @@ public class Prims extends Handler {
 				xfer.bxferid.vfilename=PrimPackets.text(pending.filename); xfer.bxferid.vfilepath=new U8(4);
 				xfer.bxferid.vdeleteoncompletion=PrimPackets.bool(true); xfer.bxferid.vusebigpackets=PrimPackets.bool(false);
 				xfer.bxferid.vvfiletype.value=-1;
+				requireTaskCurrent(pending);
 				send(region,xfer);
 				byte[] data=transfer.await(30000);
-				if (bot.getRegional()!=region) { throw new IllegalStateException("Region changed during inventory download"); }
-				return TaskInventory.parse(PrimTracking.string(data));
+				requireTaskCurrent(pending);
+				List<TaskInventory.Item> items=TaskInventory.parse(PrimTracking.string(data));
+				requireTaskCurrent(pending);
+				return items;
 			} finally { downloads.remove(id,download); }
 		} finally { taskRequests.remove(uuid,pending); }
 	}
+	private static final int TASK_HEADER_RETRIES=2;
+	private void requireTaskCurrent(TaskRequest pending) {
+		connected(pending.connection);
+		if (!pending.sameIdentity()) { throw new IllegalStateException("Task inventory target identity changed: "+pending.target()); }
+		if (pending.invalid) { throw new IllegalStateException("Invalid task inventory header: "+pending.target()); }
+		if (pending.ambiguous) { throw new IllegalStateException("Conflicting task inventory headers: "+pending.target()); }
+	}
+	private void requestTaskHeader(TaskRequest pending) {
+		long deadline=System.nanoTime()+(refreshTimeoutMillis+spacingMillis*(TASK_HEADER_RETRIES+2))*1_000_000;
+		int sent=0;
+		for (int round=0;round<=TASK_HEADER_RETRIES;round++) {
+			requireTaskCurrent(pending);
+			if (pending.received) { return; }
+			if (System.nanoTime()>=deadline) { break; }
+			synchronized(sendLock) {
+				long left=nextSend-System.nanoTime();
+				if (left>0) { sleep(Math.max(1,(left+999999)/1_000_000)); }
+				requireTaskCurrent(pending);
+				if (pending.received) { return; }
+				if (System.nanoTime()>=deadline) { break; }
+				RequestTaskInventory request=new RequestTaskInventory();
+				request.bagentdata.vagentid=new LLUUID(pending.connection.agent());
+				request.bagentdata.vsessionid=new LLUUID(pending.connection.session());
+				request.binventorydata.vlocalid=new U32(pending.local);
+				pending.requested=true;
+				send(pending.connection.region(),request); sent++;
+			}
+			long waitMillis=refreshTimeoutMillis/(TASK_HEADER_RETRIES+1)+
+				(round==TASK_HEADER_RETRIES?refreshTimeoutMillis%(TASK_HEADER_RETRIES+1):0);
+			long roundDeadline=Math.min(deadline,System.nanoTime()+waitMillis*1_000_000);
+			while (!pending.received&&System.nanoTime()<roundDeadline) {
+				requireTaskCurrent(pending);
+				long remaining=(roundDeadline-System.nanoTime())/1_000_000;
+				sleep(Math.max(1,Math.min(25,remaining)));
+			}
+		}
+		requireTaskCurrent(pending);
+		if (!pending.received) {
+			throw new IllegalStateException("Task inventory reply timed out: "+pending.target()+"; retries: "+Math.max(0,sent-1));
+		}
+	}
 	public void replyTaskInventoryUDPImmediate(UDPEvent event) {
 		ReplyTaskInventory_bInventoryData data=((ReplyTaskInventory)event.body()).binventorydata;
+		if (data.vtaskid==null) { return; }
 		TaskRequest request=taskRequests.get(data.vtaskid.toUUIDString());
-		if (request!=null&&request.region==event.region()) {
-			request.filename=PrimTracking.string(data.vfilename.value); request.received=true;
+		if (request!=null&&request.requested&&request.connection.region()==event.region()&&bot.getRegional()==event.region()&&
+		    bot.getSession()!=null&&request.connection.session().equalsIgnoreCase(bot.getSession().toUUIDString())&&
+		    bot.getUUID()!=null&&request.connection.agent().equalsIgnoreCase(bot.getUUID().toUUIDString())&&request.sameIdentity()) {
+			if (data.vfilename==null||data.vfilename.value==null||data.vserial==null) { request.invalid=true; return; }
+			request.receive(PrimTracking.string(data.vfilename.value),data.vserial.value);
 		}
 	}
 	public void sendXferPacketUDPImmediate(UDPEvent event) {
