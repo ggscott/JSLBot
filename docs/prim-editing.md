@@ -71,6 +71,80 @@ Failures report selected inventory/root IDs, points, prior attachments and recov
 
 Optional `Prims.handoffTimeoutMillis` defaults to 15000 (range 10..120000) for delivery/attachment readback, in addition to existing CAPS HTTP timeouts. All waiting commands use the existing bounded prim worker; `inventoryOffers` is immediate. Typed equivalents are `pendingInventoryOffers`, `acceptInventory`, `inventoryObject`, `attachInventory` and `detachAttachment` on `bot.api().prims()`, using a separate API thread.
 
+## Explicitly rez one separate inventory working copy
+
+`inventoryRez` uses `RezObject`, not `ObjectAdd` or an attachment packet. It
+previews by default and requires both confirmations to send one request:
+
+```text
+inventoryRez item <unworn-inventory-object-UUID> expectedLinks 78
+inventoryRez item <unworn-inventory-object-UUID> expectedLinks 78 execute true confirmRez true
+```
+
+`expectedLinks` is mandatory: agent inventory metadata has no link count. Use the
+verified source count, not a guessed count. The typed API is
+`rezInventory(item, optionalRayEnd, expectedLinks, execute, confirmRez)`.
+It independently refreshes the source before submission and after readback,
+requiring bot ownership, object type, Copy and Modify. `RemoveItem` is false;
+no-copy moves are never supported. Hidden zero asset IDs are preserved in the
+viewer-compatible inventory checksum; no asset upload is involved.
+
+**Worn source items are rejected**, including when attachment state changes
+during preflight. This follows the official viewer's rez-on-land/object checks.
+No automatic detach, reattach or inventory duplication is performed. Obtain an
+unworn editable item or separately approve/manage unwearing through the viewer
+or existing attachment commands. Unmapped attachments prevent proving the item
+is unworn and therefore also block the command.
+
+Placement refreshes the avatar and every seated-parent transform, rather than
+using the bot's possibly seat-relative status position. The default vertical
+ground ray is 2m east of the avatar, from 2m above its world Z to 2m below
+(bounded by Z 0..4096). A fresh `AgentDataUpdateRequest` supplies the active group;
+no group, land or account configuration is changed. To choose another nearby
+ray end, supply **all** `x`, `y`, `z` in region coordinates:
+
+```text
+inventoryRez item <unworn-inventory-object-UUID> expectedLinks 78 x 130 y 139 z 900
+```
+
+The end must be within 5m of the freshly resolved avatar and below the ray
+start. Only standard 256m regions are supported. Coordinates describe the ray,
+**not a guaranteed root center**: the simulator chooses the surface placement
+and may shift the root for the inventory object's bounds. Inspect the preview;
+do not reuse stale chair coordinates after the avatar moves.
+
+Readback requires one newly selected standalone root within 5m of the ray end,
+new local/UUID identities, a fresh `ObjectProperties` owner/Modify/source-name
+check and exactly the expected number of new linkset members, quiet for 750ms.
+Zero owner fields in object updates are not treated as permission denials.
+Previous attachments must remain unchanged. Success reports the source item,
+new root UUID/local ID, ownership/mask and link count. This is bounded
+viewer-style observation, not a transaction-ID acknowledgment from the
+simulator; concurrent matching rezzes are ambiguous. Link numbers are verified
+by subsequent helper capture, not inferred from update order.
+
+The observation uses `Prims.handoffTimeoutMillis` (default 15000ms), in addition
+to the bounded fresh-read and inventory HTTP requests. A timeout, count
+mismatch or partial failure reports observed root UUID/local IDs and the source
+item. **A copy may already exist: never retry blindly.** No automatic cleanup,
+object move, script install/reset/enable, upload or layout apply occurs. Existing
+scripts contained in the inventory object may naturally run on rez.
+
+After a separately authorized successful rez, use only the returned new root:
+
+```text
+primRead target <new-standalone-root-UUID>
+hudCapture target <new-standalone-root-UUID> file "C:\hud\rezzed-copy.json" state rezzed-editable-copy
+```
+
+Capture uses an already installed/running helper; if it is missing, stopped or
+nonresponsive, stop for approval rather than installing/recovering it. Never
+substitute the worn production HUD. Background texture upload (including its
+actual fee quote) and any in-world layout/script changes require separate
+approval. The equipment preview's floating-text clearance remains unverified:
+invisible anchor footprints are not glyph bounds, and future timer text can
+collide across the two FX columns depending on font/zoom/countdown length.
+
 ## Interrogate the HUD yourself through JSLBot
 
 After normal login/auto-attachment, wait for a stable expanded HUD and use:

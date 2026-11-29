@@ -143,7 +143,7 @@ public final class PrimPackets {
 		packet.binventoryblock.vtransactionid=new LLUUID();
 		return packet;
 	}
-	private static void inventory(Block target,TaskInventory.Item i) {
+	static void inventory(Block target,TaskInventory.Item i) {
 		set(target,"vitemid",new LLUUID(i.id())); set(target,"vfolderid",new LLUUID(i.parent()));
 		set(target,"vcreatorid",new LLUUID(i.creator())); set(target,"vownerid",new LLUUID(i.owner()));
 		set(target,"vgroupid",new LLUUID(i.group())); set(target,"vbasemask",new U32(i.baseMask()));

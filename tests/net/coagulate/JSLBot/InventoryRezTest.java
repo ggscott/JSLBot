@@ -1,0 +1,160 @@
+package net.coagulate.JSLBot;
+
+import net.coagulate.JSLBot.Handlers.*;
+import net.coagulate.JSLBot.Packets.Message;
+import net.coagulate.JSLBot.Packets.Messages.*;
+import net.coagulate.JSLBot.Packets.Types.*;
+import net.coagulate.JSLBot.Prims.*;
+import org.junit.jupiter.api.Test;
+import java.io.IOException;
+import java.nio.*;
+import java.util.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+class InventoryRezTest {
+	static class Service extends InventoryHandoffTest.Service {
+		final Map<Integer,ObjectUpdate_bObjectData> geometry=new HashMap<>();
+		boolean rezReply=true,ambiguous,foreign,lateWear,missingGroup;
+		Service(InventoryHandoffTest.Bot bot,Configuration config) { super(bot,config); }
+		void update(int local,String uuid,int parent,int pcode,Layout.Vec position,Layout.Rotation rotation) {
+			var data=new ObjectUpdate_bObjectData();
+			data.vid=new U32(local); data.vfullid=new LLUUID(uuid); data.vparentid=new U32(parent);
+			data.vpcode=new U8(pcode); data.vupdateflags=new U32(pcode==9&&parent==0?2:0);
+			data.vscale=new LLVector3(.01f,.7f,.3f);
+			ByteBuffer bytes=ByteBuffer.allocate(60).order(ByteOrder.LITTLE_ENDIAN);
+			bytes.putFloat((float)position.x()).putFloat((float)position.y()).putFloat((float)position.z());
+			bytes.position(36); bytes.putFloat((float)rotation.x()).putFloat((float)rotation.y()).putFloat((float)rotation.z());
+			data.vobjectdata.value=bytes.array(); geometry.put(local,data);
+			deliver(data);
+		}
+		void deliver(ObjectUpdate_bObjectData data) {
+			client.region.getObject(data.vid.value).requested=true;
+			var update=new ObjectUpdate(); update.bobjectdata=List.of(data);
+			objects().objectUpdateUDPImmediate(new UDPEvent(client,client.region,update,"ObjectUpdate"));
+		}
+		@Override protected void send(Regional region,Message message) {
+			sent.add(message);
+			if (message instanceof RequestMultipleObjects request) {
+				for (var data:request.bobjectdata) {
+					if (geometry.containsKey(data.vid.value)) { deliver(geometry.get(data.vid.value)); }
+					else {
+						ObjectData object=region.getObject(data.vid.value);
+						root(object.fullid.toUUIDString(),object.id.value,38,HudReadTest.WEARER,object.attachmentItemId);
+					}
+				}
+			}
+			if (message instanceof ObjectSelect select) {
+				for (var data:select.bobjectdata) {
+					var properties=new ObjectProperties_bObjectData();
+					properties.vobjectid=region.getObject(data.vobjectlocalid.value).fullid;
+					properties.vownerid=new LLUUID(foreign?HudReadTest.OWNER:HudReadTest.WEARER);
+					properties.vownermask=new U32(0xe000); properties.vname=new Variable1(client.inventory.object.name());
+					var reply=new ObjectProperties(); reply.bobjectdata=List.of(properties);
+					objects().objectPropertiesUDPImmediate(new UDPEvent(client,region,reply,"ObjectProperties"));
+				}
+			}
+			if (message instanceof AgentDataUpdateRequest&&!missingGroup) {
+				var reply=new AgentDataUpdate(); reply.bagentdata.vagentid=client.getUUID();
+				agentDataUpdateUDPImmediate(new UDPEvent(client,region,reply,"AgentDataUpdate"));
+				if (lateWear) { root(InventoryHandoffTest.OFFER,42,38,HudReadTest.WEARER,InventoryHandoffTest.ITEM); }
+			}
+			if (message instanceof RezObject&&rezReply) {
+				update(88,InventoryHandoffTest.COPY,0,9,new Layout.Vec(130,139,901.25),new Layout.Rotation(0,0,0,1));
+				update(89,InventoryHandoffTest.OFFER,88,9,new Layout.Vec(0,.5,0),new Layout.Rotation(0,0,0,1));
+				if (ambiguous) { update(90,HudReadTest.ROOT,0,9,new Layout.Vec(131,139,901),new Layout.Rotation(0,0,0,1)); }
+			}
+		}
+		long rezCount() { return sent.stream().filter(p->p instanceof RezObject).count(); }
+	}
+	record Fixture(InventoryHandoffTest.Bot bot,Service service) {}
+	static Fixture fixture() throws Exception {
+		LLCATruster.doNotUse(); Configuration config=HudReadTest.config(); config.put("handoffTimeoutMillis","1200");
+		InventoryHandoffTest.Bot bot=new InventoryHandoffTest.Bot(config);
+		var prepare=Brain.class.getDeclaredMethod("prepare"); prepare.setAccessible(true); prepare.invoke(bot.brain());
+		Service service=new Service(bot,config);
+		service.update(7,HudReadTest.WEARER,0,47,new Layout.Vec(128,139,901),new Layout.Rotation(0,0,0,1));
+		service.sent.clear(); return new Fixture(bot,service);
+	}
+	@Test void previewAndMissingConfirmationNeverRezAndCommandIsRegistered() throws Exception {
+		var f=fixture();
+		assertTrue(f.bot.brain().getCommands().contains("inventoryrezcommand"));
+		assertTrue(f.service.rezInventory(InventoryHandoffTest.ITEM,null,2,false,false).startsWith("Preview"));
+		assertEquals(0,f.service.rezCount());
+		assertThrows(IllegalArgumentException.class,()->f.service.rezInventory(InventoryHandoffTest.ITEM,null,2,true,false));
+		assertEquals(0,f.service.rezCount());
+		assertThrows(IllegalArgumentException.class,()->f.service.inventoryRezCommand(null,InventoryHandoffTest.ITEM,null,null,null,null,"true","true"));
+		assertThrows(IllegalArgumentException.class,()->f.service.inventoryRezCommand(null,InventoryHandoffTest.ITEM,"2","130",null,null,null,null));
+	}
+	@Test void freshInventoryPermissionsAndWornOrLateWornSourcesAreRejected() throws Exception {
+		var f=fixture();
+		for (var item:List.of(InventoryHandoffTest.item(HudReadTest.OWNER,0xe000),
+			InventoryHandoffTest.item(HudReadTest.WEARER,0x4000),InventoryHandoffTest.item(HudReadTest.WEARER,0x8000))) {
+			f.bot.inventory.object=item;
+			assertThrows(IllegalArgumentException.class,()->f.service.rezInventory(InventoryHandoffTest.ITEM,null,2,true,true));
+		}
+		f.bot.inventory.object=InventoryHandoffTest.item(HudReadTest.WEARER,0xe000);
+		f.service.root(InventoryHandoffTest.OFFER,42,38,HudReadTest.WEARER,InventoryHandoffTest.ITEM);
+		assertTrue(assertThrows(IllegalArgumentException.class,()->f.service.rezInventory(InventoryHandoffTest.ITEM,null,2,true,true)).getMessage().contains("currently worn"));
+		f.bot.region.killObject(42); f.service.lateWear=true;
+		assertThrows(IOException.class,()->f.service.rezInventory(InventoryHandoffTest.ITEM,null,2,true,true));
+		assertEquals(0,f.service.rezCount());
+	}
+	@Test void newStandaloneLinksetUsesFreshPropertiesDespiteZeroRawOwnerAndKeepsSource() throws Exception {
+		var f=fixture();
+		// Preserve another worn inventory-backed HUD, not the selected source.
+		f.service.root(HudReadTest.ROOT,42,38,HudReadTest.WEARER,InventoryHandoffTest.OFFER);
+		String result=f.service.rezInventory(InventoryHandoffTest.ITEM,null,2,true,true);
+		assertTrue(result.contains("NEW root "+InventoryHandoffTest.COPY));
+		assertTrue(result.contains("local 88")); assertTrue(result.contains("links 2"));
+		assertEquals(new LLUUID(),f.bot.region.getObject(88).updateOwner);
+		assertEquals(HudReadTest.WEARER,f.bot.region.getObject(88).fullProperties.owner());
+		assertTrue(f.bot.region.getObjects().contains(42));
+		assertEquals(1,f.service.rezCount()); assertTrue(f.bot.inventory.queries>=3);
+		assertFalse(f.service.sent.stream().anyMatch(m->m instanceof ObjectDetach||m instanceof RezScript||m instanceof DeRezObject));
+	}
+	@Test void timeoutsCountMismatchAmbiguityAndWrongOwnerRetainIdentitiesWithoutRetry() throws Exception {
+		for (int mode=0;mode<4;mode++) {
+			var f=fixture(); f.service.rezReply=mode!=0; f.service.ambiguous=mode==2; f.service.foreign=mode==3;
+			int count=mode==1?3:2;
+			String failure=assertThrows(IOException.class,()->f.service.rezInventory(InventoryHandoffTest.ITEM,null,count,true,true)).getMessage();
+			assertTrue(failure.contains(InventoryHandoffTest.ITEM)); assertTrue(failure.contains("do not retry blindly"));
+			if (mode!=0) { assertTrue(failure.contains(InventoryHandoffTest.COPY)); }
+			assertEquals(1,f.service.rezCount());
+		}
+	}
+	@Test void seatedAvatarPlacementRefreshesAndRotatesSeatRelativeCoordinates() throws Exception {
+		var f=fixture();
+		double half=Math.sqrt(.5);
+		f.service.update(8,InventoryHandoffTest.OFFER,0,9,new Layout.Vec(128,139,901),new Layout.Rotation(0,0,half,half));
+		f.service.update(7,HudReadTest.WEARER,8,47,new Layout.Vec(1,0,0),new Layout.Rotation(0,0,0,1));
+		String preview=f.service.rezInventory(InventoryHandoffTest.ITEM,null,2,false,false);
+		assertTrue(preview.contains("\"x\": 130.0")); assertTrue(preview.contains("\"y\": 140.0"));
+		f.bot.region.killObject(8);
+		assertThrows(IllegalStateException.class,()->f.service.rezInventory(InventoryHandoffTest.ITEM,null,2,true,true));
+		assertEquals(0,f.service.rezCount());
+	}
+	@Test void missingFreshGroupOrOutOfBoundsRayStopsBeforeRez() throws Exception {
+		var f=fixture(); f.service.missingGroup=true;
+		assertThrows(IllegalStateException.class,()->f.service.rezInventory(InventoryHandoffTest.ITEM,null,2,true,true));
+		assertThrows(IllegalArgumentException.class,()->f.service.rezInventory(InventoryHandoffTest.ITEM,new Layout.Vec(255,139,900),2,true,true));
+		assertEquals(0,f.service.rezCount());
+	}
+	@Test void finalInventoryReadCannotHideLinksetChangesOrAnotherNewRoot() throws Exception {
+		for (boolean otherRoot:List.of(false,true)) {
+			var f=fixture();
+			f.bot.inventory=new InventoryHandoffTest.FakeInventory(f.bot,HudReadTest.config()) {
+				@Override public TaskInventory.Item refreshPrimItem(LLUUID id) throws IOException {
+					TaskInventory.Item result=super.refreshPrimItem(id);
+					if (queries==3) {
+						if (otherRoot) {
+							f.service.update(90,HudReadTest.ROOT,0,9,new Layout.Vec(131,139,901),new Layout.Rotation(0,0,0,1));
+						} else { f.bot.region.killObject(89); }
+					}
+					return result;
+				}
+			};
+			String failure=assertThrows(IOException.class,()->f.service.rezInventory(InventoryHandoffTest.ITEM,null,2,true,true)).getMessage();
+			assertTrue(failure.contains(InventoryHandoffTest.COPY)); assertEquals(1,f.service.rezCount());
+		}
+	}
+}

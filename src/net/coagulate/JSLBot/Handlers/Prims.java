@@ -62,6 +62,12 @@ public class Prims extends Handler {
 	private final Map<String,TextReply> textReplies=new ConcurrentHashMap<>();
 	private final ThreadLocal<String> operationSession=new ThreadLocal<>();
 	private final ThreadLocal<Runnable> beforeSend=new ThreadLocal<>();
+	private static final class RezGroupRequest {
+		final Connection connection;
+		volatile String group;
+		RezGroupRequest(Connection connection) { this.connection=connection; }
+	}
+	private volatile RezGroupRequest rezGroupRequest;
 	public record Options(boolean execute,boolean confirmTopology,boolean confirmDelete,boolean pauseScripts) {
 		public static Options preview() { return new Options(false,false,false,false); }
 	}
@@ -350,6 +356,177 @@ public class Prims extends Handler {
 			}
 		}
 	}
+	public void agentDataUpdateUDPImmediate(UDPEvent event) {
+		RezGroupRequest request=rezGroupRequest;
+		AgentDataUpdate message=(AgentDataUpdate)event.body();
+		if (request!=null&&event.region()==request.connection.region()&&bot.getSession()!=null&&
+		    request.connection.session().equalsIgnoreCase(bot.getSession().toUUIDString())&&
+		    request.connection.agent().equalsIgnoreCase(message.bagentdata.vagentid.toUUIDString())) {
+			request.group=message.bagentdata.vactivegroupid.toUUIDString();
+		}
+	}
+	private String rezGroup(Connection connection) {
+		RezGroupRequest request=new RezGroupRequest(connection); rezGroupRequest=request;
+		try {
+			AgentDataUpdateRequest packet=new AgentDataUpdateRequest();
+			packet.bagentdata.vagentid=new LLUUID(connection.agent()); packet.bagentdata.vsessionid=new LLUUID(connection.session());
+			guardedSend(connection,packet,()->connected(connection));
+			await(()->{ connected(connection); return request.group!=null; },refreshTimeoutMillis,"Fresh active group unavailable; no rez sent");
+			return request.group;
+		} finally { rezGroupRequest=null; }
+	}
+	private List<ObjectData> rezAvatarChain(Connection connection) {
+		List<ObjectData> chain=new ArrayList<>(); ObjectData node=wearer(connection);
+		Set<Integer> seen=new HashSet<>();
+		while (true) {
+			if (chain.size()>=16||!seen.add(node.id.value)||node.fullid==null) {
+				throw new IllegalStateException("Avatar parent geometry unavailable or cyclic; no rez sent");
+			}
+			ObjectData target=node; String uuid=node.fullid.toUUIDString(); long revision=node.completePrimRevision;
+			RequestMultipleObjects packet=new RequestMultipleObjects(bot);
+			var data=new RequestMultipleObjects_bObjectData(); data.vid=node.id; data.vcachemisstype=new U8(0);
+			packet.bobjectdata=List.of(data);
+			guardedSend(connection,packet,()->connected(connection));
+			await(()->{
+				connected(connection);
+				if (target.fullid==null||!uuid.equals(target.fullid.toUUIDString())||connection.region().getObject(new LLUUID(uuid))!=target) {
+					throw new IllegalStateException("Avatar/seat identity changed; no rez sent");
+				}
+				return target.primState!=null&&target.completePrimRevision>revision;
+			},refreshTimeoutMillis,"Fresh avatar/seat geometry unavailable: "+uuid+"; no rez sent");
+			chain.add(node);
+			if (node.primState.parentId()==0) { return chain; }
+			int parent=node.primState.parentId();
+			if (!connection.region().getObjects().contains(parent)) { throw new IllegalStateException("Avatar seat parent not cached; no rez sent"); }
+			node=connection.region().getObject(parent);
+		}
+	}
+	private void requireUnworn(Connection connection,String item) {
+		for (ObjectData root:attachmentRoots(connection)) {
+			if (root.attachmentItemId==null||root.attachmentItemId.equalsIgnoreCase(root.fullid.toUUIDString())) {
+				throw new IllegalStateException("Attachment inventory mapping unavailable: "+root.fullid.toUUIDString()+"; cannot verify source is unworn");
+			}
+			if (item.equalsIgnoreCase(root.attachmentItemId)) {
+				throw new IllegalArgumentException("Inventory item "+item+" is currently worn. The supported viewer rez path rejects worn items; no detach or rez sent");
+			}
+		}
+	}
+	private Set<String> rezMembers(Connection connection,ObjectData root,Set<Integer> oldLocals,Set<String> oldUUIDs) {
+		Set<String> result=new TreeSet<>(); result.add(root.fullid.toUUIDString());
+		for (int local:connection.region().getObjects()) {
+			ObjectData child=connection.region().getObject(local); var state=child.primState;
+			if (state!=null&&state.parentId()==root.id.value&&state.pcode()==9) {
+				if (child.fullid==null||oldLocals.contains(local)||oldUUIDs.contains(child.fullid.toUUIDString())) {
+					throw new IllegalStateException("Linkset contains an existing/unknown prim; no cleanup performed");
+				}
+				result.add(child.fullid.toUUIDString());
+			}
+		}
+		return result;
+	}
+	public synchronized String rezInventory(String item,Layout.Vec position,int expectedLinks,boolean execute,boolean confirmRez) throws IOException {
+		if (expectedLinks<1||expectedLinks>256) { throw new IllegalArgumentException("Specify expectedLinks 1..256 from a verified source linkset"); }
+		Connection connection=connection(); TaskInventory.Item source=inventoryObject(item);
+		InventoryRez.copyableObject(source,connection.agent());
+		List<ObjectData> attachments=attachmentRoots(connection);
+		if (!attachments.isEmpty()) { refresh(connection.region(),attachments); }
+		Map<String,Integer> before=attachmentMap(connection); requireUnworn(connection,source.id());
+		List<ObjectData> chain=rezAvatarChain(connection);
+		List<PrimTracking.State> poses=chain.stream().map(p->p.primState).toList();
+		Layout.Vec avatar=InventoryRez.worldPosition(poses); InventoryRez.Ray ray=InventoryRez.ray(avatar,position);
+		String group=rezGroup(connection);
+		RezObject packet=InventoryRez.packet(connection.identity(),source,group,ray);
+		if (!execute) { return "Preview: copy-only inventory rez item "+source.id()+", expectedLinks "+expectedLinks+
+			", activeGroup "+group+", ground ray "+Layout.JSON.toJson(ray)+
+			"; preserves attachments, no RezObject sent. Existing object scripts may run on rez"; }
+		require(confirmRez,"confirmRez");
+		if (!source.equals(inventoryObject(source.id()))) { throw new IllegalStateException("Inventory metadata changed during preflight; no rez sent"); }
+		Set<Integer> oldLocals=Set.copyOf(connection.region().getObjects());
+		Set<String> oldUUIDs=new HashSet<>();
+		for (int local:oldLocals) {
+			ObjectData object=connection.region().getObject(local);
+			if (object.fullid!=null) { oldUUIDs.add(object.fullid.toUUIDString()); }
+		}
+		Map<String,Integer> observed=new LinkedHashMap<>();
+		boolean[] attempted={false};
+		try {
+			guardedSend(connection,packet,()->{
+				connected(connection); requireUnworn(connection,source.id());
+				if (!attachmentMap(connection).equals(before)) { throw new IllegalStateException("Attachments changed before send; no rez sent"); }
+				for (int i=0;i<chain.size();i++) {
+					ObjectData node=chain.get(i);
+					if (node.primState==null||node.fullid==null||!node.primState.uuid().equals(poses.get(i).uuid())||
+					    !node.fullid.toUUIDString().equals(poses.get(i).uuid())||connection.region().getObject(node.fullid)!=node) {
+						throw new IllegalStateException("Avatar/seat geometry changed before send; no rez sent");
+					}
+				}
+				if (InventoryRez.distance(avatar,InventoryRez.worldPosition(chain.stream().map(p->p.primState).toList()))>.5) {
+					throw new IllegalStateException("Avatar moved during preflight; no rez sent");
+				}
+				attempted[0]=true;
+			});
+			long deadline=System.nanoTime()+handoffTimeoutMillis*1_000_000;
+			ObjectData verified=null; Set<String> stable=Set.of(); long quiet=System.nanoTime();
+			while (true) {
+				connected(connection);
+				if (!attachmentMap(connection).equals(before)) { throw new IllegalStateException("Attachments changed during rez readback"); }
+				observeRezRoots(connection,oldLocals,oldUUIDs,ray,observed);
+				if (verified==null&&observed.size()==1) {
+					var entry=observed.entrySet().iterator().next();
+					verified=connection.region().getObject(entry.getValue());
+					refresh(connection.region(),List.of(verified)); connected(connection);
+				}
+				if (verified!=null) {
+					String uuid=observed.keySet().iterator().next();
+					verifyRezRoot(connection,verified,uuid,source.name(),ray);
+					Set<String> members=rezMembers(connection,verified,oldLocals,oldUUIDs);
+					if (!members.equals(stable)) { stable=members; quiet=System.nanoTime(); }
+					if (stable.size()>expectedLinks) { throw new IllegalStateException("Observed "+stable.size()+" links, expected "+expectedLinks); }
+					if (stable.size()==expectedLinks&&System.nanoTime()-quiet>=750_000_000L) {
+						if (!source.equals(inventoryObject(source.id()))) { throw new IllegalStateException("Source inventory changed after rez"); }
+						connected(connection);
+						observeRezRoots(connection,oldLocals,oldUUIDs,ray,observed);
+						verifyRezRoot(connection,verified,uuid,source.name(),ray);
+						if (!attachmentMap(connection).equals(before)||!rezMembers(connection,verified,oldLocals,oldUUIDs).equals(stable)) {
+							throw new IllegalStateException("Attachments/linkset changed during final inventory read");
+						}
+						var state=verified.primState; var properties=verified.fullProperties;
+						return "Inventory rez verified: source item "+source.id()+", NEW root "+state.uuid()+
+							", local "+Integer.toUnsignedString(state.localId())+", owner "+properties.owner()+
+							", ownerMask "+Integer.toUnsignedLong(properties.ownerMask())+", parentId 0, attachmentState 0, links "+stable.size()+
+							"; copied source retained, previous attachments preserved; scripts were not installed/changed";
+					}
+				}
+				if (System.nanoTime()>=deadline) { throw new IllegalStateException("Rez readback timed out; observed links "+stable.size()+", expected "+expectedLinks); }
+				sleep(25);
+			}
+		} catch (IOException|RuntimeException e) {
+			throw new IOException("Inventory rez "+(attempted[0]?"submitted or attempted":"not submitted")+" for source item "+source.id()+", ray "+Layout.JSON.toJson(ray)+
+				"; observed NEW roots (UUID:local)="+Layout.JSON.toJson(observed)+
+				(attempted[0]?". A copy may exist; do not retry blindly. ":". No RezObject submitted. ")+
+				"No automatic detach, delete, move, upload or script edit. "+e.getMessage(),e);
+		}
+	}
+	private void observeRezRoots(Connection connection,Set<Integer> oldLocals,Set<String> oldUUIDs,InventoryRez.Ray ray,Map<String,Integer> observed) {
+		for (int local:connection.region().getObjects()) {
+			ObjectData object=connection.region().getObject(local); var state=object.primState;
+			if (!oldLocals.contains(local)&&state!=null&&state.pcode()==9&&state.parentId()==0&&state.attachmentState()==0&&
+			    (state.flags()&2)!=0&&!oldUUIDs.contains(state.uuid())&&InventoryRez.distance(state.position(),ray.end())<=5) {
+				observed.put(state.uuid(),local);
+			}
+		}
+		if (observed.size()>1) { throw new IllegalStateException("Ambiguous newly selected roots near the rez ray"); }
+	}
+	private void verifyRezRoot(Connection connection,ObjectData root,String uuid,String name,InventoryRez.Ray ray) {
+		var state=root.primState; var properties=root.fullProperties;
+		if (state==null||properties==null||root.fullid==null||!uuid.equals(state.uuid())||
+		    !uuid.equals(root.fullid.toUUIDString())||connection.region().getObject(root.fullid)!=root||
+		    state.localId()!=root.id.value||state.parentId()!=0||state.pcode()!=9||state.attachmentState()!=0||
+		    !properties.owner().equalsIgnoreCase(connection.agent())||(properties.ownerMask()&0x4000)==0||
+		    !properties.name().equals(name)||InventoryRez.distance(state.position(),ray.end())>5) {
+			throw new IllegalStateException("New root identity, standalone geometry, source name, owner or Modify did not verify");
+		}
+	}
 	public synchronized String attachInventory(String item,int point,boolean execute,boolean confirmAttach,boolean allowNoCopy) throws IOException {
 		Connection connection=connection();
 		TaskInventory.Item object=inventoryObject(item);
@@ -460,6 +637,20 @@ public class Prims extends Handler {
 	@CmdHelp(description="Refresh and inspect one owned editable inventory object")
 	public String inventoryItemCommand(CommandEvent event,@Param(name="item",description="Inventory item UUID") String item) throws IOException {
 		return Layout.JSON.toJson(inventoryObject(item));
+	}
+	@CmdHelp(description="Preview or confirm one copy-only rez from unworn agent inventory; no automatic retry")
+	public String inventoryRezCommand(CommandEvent event,
+		@Param(name="item",description="Unworn bot-owned Copy+Modify object inventory UUID") String item,
+		@Param(name="expectedLinks",description="Required expected prim count 1..256, e.g. 78 for the measured HUD") String count,
+		@Param(name="x",description="Optional region ray-end X; supply all x/y/z or omit all for near-avatar ground ray") String x,
+		@Param(name="y",description="Optional region ray-end Y") String y,
+		@Param(name="z",description="Optional region ray-end Z, not guaranteed root center") String z,
+		@Param(name="execute",description="Explicit true; default preview") String execute,
+		@Param(name="confirmRez",description="Explicit true rez confirmation") String confirm) throws IOException {
+		if (count==null) { throw new IllegalArgumentException("expectedLinks is required; inventory metadata does not contain link count"); }
+		if ((x!=null||y!=null||z!=null)&&(x==null||y==null||z==null)) { throw new IllegalArgumentException("Supply all x/y/z or omit all"); }
+		Layout.Vec position=x==null?null:new Layout.Vec(Double.parseDouble(x),Double.parseDouble(y),Double.parseDouble(z));
+		return rezInventory(item,position,Integer.parseInt(count),flag(execute),flag(confirm));
 	}
 	@CmdHelp(description="Attach a delivered owned editable object to a vacant HUD point; never replace")
 	public String primAttachCommand(CommandEvent event,@Param(name="item",description="Inventory item UUID") String item,
@@ -1124,11 +1315,7 @@ public class Prims extends Handler {
 		double dot=Math.abs(a.x()*b.x()+a.y()*b.y()+a.z()*b.z()+a.w()*b.w()); return 1-dot<e;
 	}
 	private static Layout.Vec worldPosition(PrimTracking.State root,Layout.Vec local) {
-		Layout.Rotation q=root.rotation();
-		double tx=2*(q.y()*local.z()-q.z()*local.y()),ty=2*(q.z()*local.x()-q.x()*local.z()),tz=2*(q.x()*local.y()-q.y()*local.x());
-		return new Layout.Vec(root.position().x()+local.x()+q.w()*tx+q.y()*tz-q.z()*ty,
-		                      root.position().y()+local.y()+q.w()*ty+q.z()*tx-q.x()*tz,
-		                      root.position().z()+local.z()+q.w()*tz+q.x()*ty-q.y()*tx);
+		return PrimTracking.worldPosition(root,local);
 	}
 	private static Layout.Rotation worldRotation(Layout.Rotation a,Layout.Rotation b) {
 		return new Layout.Rotation(a.w()*b.x()+a.x()*b.w()+a.y()*b.z()-a.z()*b.y(),

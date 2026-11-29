@@ -13,6 +13,13 @@ public final class PrimTracking {
 	                    Layout.Vec position,Layout.Rotation rotation,Layout.Vec scale,
 	                    Map<String,Integer> shape,String textureEntry,Layout.Text text,String mediaUrl,
 	                    long updatedAt) {}
+	public static Layout.Vec worldPosition(State parent,Layout.Vec local) {
+		Layout.Rotation q=parent.rotation();
+		double tx=2*(q.y()*local.z()-q.z()*local.y()),ty=2*(q.z()*local.x()-q.x()*local.z()),tz=2*(q.x()*local.y()-q.y()*local.x());
+		return new Layout.Vec(parent.position().x()+local.x()+q.w()*tx+q.y()*tz-q.z()*ty,
+		                      parent.position().y()+local.y()+q.w()*ty+q.z()*tx-q.x()*tz,
+		                      parent.position().z()+local.z()+q.w()*tz+q.x()*ty-q.y()*tx);
+	}
 
 	public static State full(ObjectUpdate_bObjectData data) {
 		ByteBuffer b=ByteBuffer.wrap(data.vobjectdata.value).order(ByteOrder.LITTLE_ENDIAN);

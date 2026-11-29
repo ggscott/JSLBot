@@ -10,6 +10,23 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class PacketInventoryTest {
 	static PrimPackets.Identity identity() { return new PrimPackets.Identity(LayoutTest.ROOT,LayoutTest.CHILD); }
+	@Test void inventoryRezCopiesExactItemPermissionsAndCrcWithoutRemovingOrAttaching() {
+		var item=new TaskInventory.Item(LayoutTest.CHILD,LayoutTest.ROOT,"00000000-0000-0000-0000-000000000000",
+			LayoutTest.ROOT,LayoutTest.ROOT,LayoutTest.CHILD,0x7fffffff,0xe000,7,8,0x8000,false,6,6,256,0,0,"HUD","copy",123);
+		var ray=InventoryRez.ray(new Layout.Vec(128,139,901),new Layout.Vec(130,139,900));
+		RezObject packet=InventoryRez.packet(identity(),item,LayoutTest.CHILD,ray);
+		ByteBuffer wire=ByteBuffer.allocate(packet.size()); packet.writeBytes(wire); wire.flip();
+		RezObject decoded=new RezObject(); decoded.readBytes(wire);
+		assertEquals(LayoutTest.CHILD.toUpperCase(Locale.ROOT),decoded.binventorydata.vitemid.toUUIDString());
+		assertEquals(PrimPackets.crc(item),decoded.binventorydata.vcrc.value);
+		assertEquals(0,decoded.brezdata.vremoveitem.value); assertEquals(1,decoded.brezdata.vrezselected.value);
+		assertEquals(0,decoded.brezdata.vbypassraycast.value); assertEquals(0,decoded.brezdata.vrayendisintersection.value);
+		assertEquals(new LLUUID(),decoded.brezdata.vfromtaskid); assertEquals(new LLUUID(),decoded.brezdata.vraytargetid);
+		assertEquals(new LLUUID(),decoded.binventorydata.vtransactionid);
+		assertEquals(256,decoded.brezdata.vitemflags.value); assertEquals(7,decoded.brezdata.vgroupmask.value);
+		assertEquals(8,decoded.brezdata.veveryonemask.value); assertEquals(0x8000,decoded.brezdata.vnextownermask.value);
+		assertEquals(903,decoded.brezdata.vraystart.z); assertEquals(900,decoded.brezdata.vrayend.z);
+	}
 	@Test void childTransformsUseUnlinkedMultipleUpdateAndCanonicalQuaternion() {
 		Layout.Edit edit=new Layout.Edit("update",2,LayoutTest.CHILD,null,null,new Layout.Vec(1,2,3),
 		                 new Layout.Rotation(0,0,-.6,-.8),new Layout.Vec(1,1,1),null,null,null);
