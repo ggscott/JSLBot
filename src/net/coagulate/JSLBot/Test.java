@@ -84,7 +84,7 @@ public class Test {
 		final String lastname=in.nextLine();
 		System.out.print("Bot's password: ");
 		final String password=in.nextLine();
-		System.out.println("Handlers: CnC,Sink,Health,Regions,Teleportation,Agent,Objects,Prims,Groups,Inventory");
+		System.out.println("Handlers: CnC,Sink,Health,Regions,Teleportation,Agent,Objects,Prims,Groups,Inventory,Auditor");
 		System.out.println("Login Location: home");
 		System.out.println("Authoriser: OwnerOnly");
 		System.out.print("Owner UUID: ");
@@ -98,7 +98,7 @@ public class Test {
 		m.put("firstname",firstname);
 		m.put("lastname",lastname);
 		m.put("CnC.authoriser","OwnerOnly");
-		m.put("handlers","CnC,Sink,Health,Regions,Teleportation,Agent,Objects,Prims,Groups,Inventory");
+		m.put("handlers","CnC,Sink,Health,Regions,Teleportation,Agent,Objects,Prims,Groups,Inventory,Auditor");
 		m.put("loginlocation","home");
 		m.put("CnC.authorisation.owneruuid",owneruuid);
 		m.put("CnC.authorisation.ownerusername",ownername);

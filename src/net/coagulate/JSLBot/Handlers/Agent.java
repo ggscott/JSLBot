@@ -4,6 +4,7 @@ import net.coagulate.JSLBot.*;
 import net.coagulate.JSLBot.JSLBot.CmdHelp;
 import net.coagulate.JSLBot.JSLBot.Param;
 import net.coagulate.JSLBot.Packets.Messages.*;
+import net.coagulate.JSLBot.Packets.Packet;
 import net.coagulate.JSLBot.Packets.Types.LLUUID;
 import net.coagulate.JSLBot.Packets.Types.LLVector3;
 import net.coagulate.JSLBot.Packets.Types.U64;
@@ -223,19 +224,38 @@ public class Agent extends Handler {
 			}
 		}
 	}
+
+	 public void avatarSitResponseUDPImmediate(@Nonnull final UDPEvent event) {
+		log.info("Received AvatarSitResponse");
+		@Nonnull final AgentSit sit=new AgentSit(bot);
+		bot.send(sit);
+		log.info("Sent AgentSit");
+	}
 	
 	@Nonnull
 	@CmdHelp(description="Have the avatar sit on an object")
 	public String sitOnCommand(final CommandEvent command,
 	                           @Nonnull @Param(name="uuid", description="UUID of the prim to sit on")
 	                           final String uuid) {
+		if (uuid == null || uuid.isEmpty()) {
+			return "Error: You must provide a valid UUID. Syntax: *siton uuid <UUID>";
+		}
 		@Nonnull final AgentRequestSit sit=new AgentRequestSit(bot);
 		sit.btargetobject.vtargetid=new LLUUID(uuid);
 		sit.btargetobject.voffset=new LLVector3(0,0,0);
-		bot.send(sit,true);
+		@Nonnull final Packet p=new Packet(sit);
+		p.setZeroCode(true);
+		p.setReliable(false);
+		bot.send(p);
+		log.info("AgentRequestSit sent for UUID " + uuid);
 		return "0 - Sit request sent";
 	}
 	
+	/* public void avatarSitResponseUDPImmediate(@Nonnull final UDPEvent event) {
+		@Nonnull final AgentSit sit=new AgentSit(bot);
+		bot.send(sit,true);
+	} */
+
 	@Nonnull
 	@CmdHelp(description="Have the avatar stand")
 	public String standCommand(final CommandEvent command) {

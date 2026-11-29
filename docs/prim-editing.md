@@ -12,7 +12,17 @@ mvn package
 java -jar ".\bin\JSLBot-Release-jar-with-dependencies.jar" "C:\bot\account.config" --console
 ```
 
-The existing launcher creates a **serialized Java configuration**, not an INI file, and prompts locally if it does not exist. New configurations include `Prims`. For an existing configuration, add `Prims` to its `handlers` value using your existing `Configuration` integration, before constructing the bot; keep `Objects`, `CnC`, `Agent`, `Regions` and `Inventory` loaded. Optional `Prims.spacingMillis` defaults to 200 and must be 100..10000. `Prims.captureTimeoutMillis` defaults to 180000 and must be 1000..900000; increase it explicitly for unusually large linksets.
+The existing launcher creates a **serialized Java configuration**, not an INI file, and prompts locally if it does not exist. New configurations include both `Prims` and develop's `Auditor`. This branch includes develop's existing handlers and configuration behavior; it does not disable auditing or rewrite existing configurations.
+
+For an existing configuration, preserve its full `handlers` list and append `,Prims` once using your existing `Configuration` integration, before constructing the bot. Retain `Auditor` and any custom handlers; keep `Objects`, `CnC`, `Agent`, `Regions` and `Inventory` loaded. Merely updating the jar does not add `Prims` to an existing serialized config. Optional `Prims.spacingMillis` defaults to 200 and must be 100..10000. `Prims.captureTimeoutMillis` defaults to 180000 and must be 1000..900000; increase it explicitly for unusually large linksets.
+
+An offline packaged initialization check is also available after `mvn verify`:
+
+```powershell
+java -cp ".\bin\test-classes;.\bin\JSLBot-Release-jar-with-dependencies.jar" net.coagulate.JSLBot.InitializationTest
+```
+
+On Linux, use `:` instead of `;` between classpath entries. This uses a synthetic in-memory configuration, initializes `Auditor` and `Prims` from the jar, and never starts/logs in the bot or reads an account config.
 
 Use the bot's normal locally configured account/grid login. The account must own or have simulator Modify rights on the objects. Keep `CnC.authoriser=OwnerOnly` with its configured owner identity for remote commands. The local console is trusted, but still requires explicit write/destructive confirmations. File commands require actual local-console provenance, not a remote caller's name. The Java API is for trusted in-process callers.
 

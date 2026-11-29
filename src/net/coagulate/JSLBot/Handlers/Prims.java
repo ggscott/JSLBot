@@ -313,8 +313,7 @@ public class Prims extends Handler {
 		request.put("everyone_mask",new LLSDInteger(0)); request.put("group_mask",new LLSDInteger(0));
 		request.put("next_owner_mask",new LLSDInteger(0)); request.put("expected_upload_cost",new LLSDInteger(0));
 		LLSDMap result=region.circuit().getCAPS().uploadScript("NewFileAgentInventory",request,source.getBytes(StandardCharsets.UTF_8));
-		if (!(result.get("new_inventory_item") instanceof LLSDUUID created)) { throw new IOException("Created script inventory UUID missing"); }
-		String id=created.toLLUUID().toUUIDString();
+		String id=Inventory.primUUID(result,"new_inventory_item");
 		taskAdd(selector,id,true,false);
 		TaskInventory.Item item=taskList(selector).stream().filter(i->i.name().equals("JSLPrimCapture")).findFirst()
 		                            .orElseThrow(()->new IllegalStateException("Installed helper not found"));
