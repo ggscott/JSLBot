@@ -51,6 +51,7 @@ class HudReadTest {
 		boolean geometry=true,properties=true;
 		boolean familyReply,helperReply;
 		String owner=OWNER;
+		String creator="55555555-5555-5555-5555-555555555555";
 		TestPrims(OfflineBot bot,Configuration config) { super(bot,config); client=bot; }
 		@Override protected void send(Regional region,Message message) {
 			sent.add(message);
@@ -59,6 +60,7 @@ class HudReadTest {
 				ObjectProperties reply=new ObjectProperties();
 				var data=new ObjectProperties_bObjectData();
 				data.vobjectid=new LLUUID(ROOT); data.vownerid=new LLUUID(owner);
+				data.vcreatorid=new LLUUID(creator);
 				data.vownermask=new U32(581632); data.vname=new Variable1("LSCS"); data.vdescription=new Variable1("current HUD");
 				reply.bobjectdata=List.of(data);
 				((net.coagulate.JSLBot.Handlers.Objects)client.getHandler("Objects")).objectPropertiesUDPImmediate(
@@ -121,6 +123,7 @@ class HudReadTest {
 		for (int attempt=0;attempt<2;attempt++) {
 			var result=com.google.gson.JsonParser.parseString(f.prims.primReadCommand(f.event(),ROOT)).getAsJsonObject();
 			assertEquals(OWNER,result.get("owner").getAsString());
+			assertEquals(f.prims.creator,result.get("creator").getAsString());
 			assertEquals(WEARER,result.get("wearer").getAsString());
 			assertEquals("ObjectProperties",result.get("propertiesSource").getAsString());
 			assertEquals(581632,result.get("ownerMask").getAsInt());

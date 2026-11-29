@@ -1349,6 +1349,7 @@ public class Prims extends Handler {
 		if (properties==null) { unknowns.add("Permissions not received"); }
 		result.put("unknowns",unknowns);
 		result.put("owner",properties==null?null:properties.owner()); result.put("group",properties==null?null:properties.group());
+		result.put("creator",properties==null?null:properties.creator());
 		result.put("ownerMask",properties==null?null:Integer.toUnsignedLong(properties.ownerMask()));
 		result.put("groupMask",properties==null?null:Integer.toUnsignedLong(properties.groupMask()));
 		result.put("everyoneMask",properties==null?null:Integer.toUnsignedLong(properties.everyoneMask()));
