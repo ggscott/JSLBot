@@ -21,7 +21,10 @@ import java.text.SimpleDateFormat;
 
 public class Auditor extends Handler implements Runnable {
 	private final Set<Integer> processedObjects = ConcurrentHashMap.newKeySet();
-	private final Map<LLUUID, ObjectData> pendingInventoryRequests = new ConcurrentHashMap<>();
+	private record PendingInventory(ObjectData object,Regional region,LLUUID session,AtomicBoolean claimed) {}
+	private record OwnedXfer(Regional region,LLUUID session) {}
+	private final Map<LLUUID, PendingInventory> pendingInventoryRequests = new ConcurrentHashMap<>();
+	private final Map<Long,OwnedXfer> ownedXfers=new ConcurrentHashMap<>();
 	private final Map<String, LLUUID> filenameToTask = new ConcurrentHashMap<>();
 	private final ConcurrentLinkedQueue<ObjectData> inspectionQueue = new ConcurrentLinkedQueue<>();
 	private final AtomicBoolean isAuditing = new AtomicBoolean(false);
@@ -95,6 +98,7 @@ public class Auditor extends Handler implements Runnable {
 		for (Long staleXfer : toRemove) {
 			xferTimestamps.remove(staleXfer);
 			activeXfers.remove(staleXfer);
+			ownedXfers.remove(staleXfer);
 			System.out.println("Cleaned up stale xfer: " + staleXfer);
 		}
 	}
@@ -224,6 +228,7 @@ public class Auditor extends Handler implements Runnable {
 			filenameToTask.clear();
 			xferFileToObject.clear();
 			activeXfers.clear();
+			ownedXfers.clear();
 			xferTimestamps.clear();
 			isAuditing.set(false);
 		} catch (InterruptedException e) {
@@ -292,7 +297,7 @@ public class Auditor extends Handler implements Runnable {
 			bot.send(propReq, true);
 
 			// Ask for the task inventory
-			pendingInventoryRequests.put(od.fullid, od);
+			pendingInventoryRequests.put(od.fullid,new PendingInventory(od,bot.getRegional(),bot.getSession(),new AtomicBoolean()));
 			RequestTaskInventory req = new RequestTaskInventory();
 			req.bagentdata.vagentid = bot.getUUID();
 			req.bagentdata.vsessionid = bot.getSession();
@@ -310,15 +315,23 @@ public class Auditor extends Handler implements Runnable {
 
 	public void replyTaskInventoryUDPImmediate(@Nonnull final UDPEvent event) {
 		@Nonnull final ReplyTaskInventory msg = (ReplyTaskInventory)event.body();
-		String filename = msg.binventorydata.vfilename.toString();
+		if (!isAuditing.get()) { return; }
+		String filename = net.coagulate.JSLBot.Prims.PrimTracking.string(msg.binventorydata.vfilename.value);
 		LLUUID taskid = msg.binventorydata.vtaskid;
-		if (filename != null && !filename.isEmpty()) {
+		PendingInventory pending=taskid==null?null:pendingInventoryRequests.get(taskid);
+		if (pending==null||pending.region()!=event.region()||event.region()!=bot.getRegional()||
+		    !pending.session().equals(bot.getSession())) { return; }
+		if (!pending.claimed().compareAndSet(false,true)) { return; }
+		if (!filename.isEmpty()) {
 			if (taskid != null) {
 				filenameToTask.put(filename, taskid);
 			}
 			// Issue RequestXfer
 			RequestXfer req = new RequestXfer();
-			req.bxferid.vid = new U64("0"); // Server uses 0 for a new request ID usually
+			long id;
+			do { id=java.util.concurrent.ThreadLocalRandom.current().nextLong(1,Long.MAX_VALUE); }
+			while (ownedXfers.putIfAbsent(id,new OwnedXfer(event.region(),pending.session()))!=null);
+			req.bxferid.vid.value=id;
 			req.bxferid.vfilename = msg.binventorydata.vfilename;
 			req.bxferid.vfilepath = new U8(0);
 			req.bxferid.vdeleteoncompletion = new BOOL();
@@ -329,6 +342,8 @@ public class Auditor extends Handler implements Runnable {
 			req.bxferid.vvfiletype = new S16();
 			req.bxferid.vvfiletype.value = (short)0;
 
+			activeXfers.put(id,new ArrayList<>());
+			xferTimestamps.put(id,System.currentTimeMillis());
 			bot.send(req, true);
 		}
 	}
@@ -336,6 +351,10 @@ public class Auditor extends Handler implements Runnable {
 	public void sendXferPacketUDPImmediate(@Nonnull final UDPEvent event) {
 		@Nonnull final SendXferPacket msg = (SendXferPacket)event.body();
 		long xferId = msg.bxferid.vid.value;
+		OwnedXfer owner=ownedXfers.get(xferId);
+		List<byte[]> accepted=activeXfers.get(xferId);
+		if (!isAuditing.get()||owner==null||accepted==null||owner.region()!=event.region()||event.region()!=bot.getRegional()||
+		    !owner.session().equals(bot.getSession())) { return; }
 		int packetNum = msg.bxferid.vpacket.value;
 		byte[] data = msg.bdatapacket.vdata.value;
 
@@ -343,7 +362,7 @@ public class Auditor extends Handler implements Runnable {
 		boolean isFinal = (packetNum & 0x80000000) != 0;
 		packetNum = packetNum & 0x7FFFFFFF;
 
-		activeXfers.computeIfAbsent(xferId, k -> new ArrayList<>()).add(data);
+		accepted.add(data);
 		xferTimestamps.put(xferId, System.currentTimeMillis());
 
 		// Acknowledge
@@ -353,6 +372,7 @@ public class Auditor extends Handler implements Runnable {
 		bot.send(ack, true);
 
 		if (isFinal) {
+			ownedXfers.remove(xferId);
 			xferTimestamps.remove(xferId);
 			List<byte[]> chunks = activeXfers.remove(xferId);
 			if (chunks != null) {
@@ -447,7 +467,8 @@ public class Auditor extends Handler implements Runnable {
 											if (sourceCodeLeak) reason += "IP Risk: Exposed LSL Source Code ";
 
 											System.out.println("VULNERABILITY FOUND: " + name + " - " + reason);
-											ObjectData od = pendingInventoryRequests.get(objId);
+											PendingInventory pending = pendingInventoryRequests.get(objId);
+											ObjectData od = pending==null?null:pending.object();
 											String objName = od != null && od.name != null ? od.name : "Unknown";
 											String location = "Unknown Loc";
 											if (od != null && od.getX() >= 0 && od.getY() >= 0 && od.getZ() >= 0) {

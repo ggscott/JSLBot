@@ -34,6 +34,7 @@ public class Prims extends Handler {
 	private final InventoryHandoff.Offers inventoryOffers=new InventoryHandoff.Offers();
 	private volatile long loginStarted;
 	private final Set<String> manualSelections=ConcurrentHashMap.newKeySet();
+	private final Object selectionLock=new Object();
 	private final java.util.concurrent.ThreadPoolExecutor commandWorker=new java.util.concurrent.ThreadPoolExecutor(
 		1,1,0,java.util.concurrent.TimeUnit.MILLISECONDS,new java.util.concurrent.ArrayBlockingQueue<>(8),
 		job->{ Thread thread=new Thread(job,"Prim command worker"); thread.setDaemon(true); return thread; });
@@ -1367,9 +1368,11 @@ public class Prims extends Handler {
 	}
 
 	public void selectPrim(String selector,boolean selected) {
-		Regional region=bot.getRegional(); ObjectData object=resolve(region,selector);
-		send(region,PrimPackets.select(identity(),object.id.value,selected));
-		if (selected) { manualSelections.add(object.fullid.toUUIDString()); } else { manualSelections.remove(object.fullid.toUUIDString()); }
+		synchronized(selectionLock) {
+			Regional region=bot.getRegional(); ObjectData object=resolve(region,selector);
+			send(region,PrimPackets.select(identity(),object.id.value,selected));
+			if (selected) { manualSelections.add(object.fullid.toUUIDString()); } else { manualSelections.remove(object.fullid.toUUIDString()); }
+		}
 	}
 	public synchronized RezResult rezPrim(Layout.Edit spec,boolean execute) {
 		return rezPrimInternal(spec,execute,null);
@@ -1942,6 +1945,8 @@ public class Prims extends Handler {
 	}
 	private record RefreshTarget(ObjectData object,String uuid,int local,long prim,long properties) {
 		boolean sameIdentity() { return object.id.value==local&&object.fullid!=null&&object.fullid.toUUIDString().equals(uuid); }
+		boolean primStale() { return object.primState==null||object.completePrimRevision<=prim; }
+		boolean propertiesStale() { return object.fullProperties==null||object.fullPropertiesRevision<=properties; }
 		boolean complete() { return object.primState!=null&&object.completePrimRevision>prim&&
 			object.fullProperties!=null&&object.fullPropertiesRevision>properties&&sameIdentity()&&object.primState.uuid().equals(uuid); }
 		String stale() {
@@ -1953,47 +1958,81 @@ public class Prims extends Handler {
 			return uuid+" local:"+Integer.toUnsignedString(local)+" stale: "+String.join(", ",fields);
 		}
 	}
+	private static final int REFRESH_RETRIES=2;
+	private void checkRefreshTargets(Regional region,LLUUID session,List<RefreshTarget> targets) {
+		if (bot.getRegional()!=region) { throw new IllegalStateException("Region changed while awaiting prim/property replies"); }
+		if (!session.equals(bot.getSession())) { throw new IllegalStateException("Login changed while awaiting prim/property replies"); }
+		for (RefreshTarget target:targets) {
+			if (!target.sameIdentity()||region.getObject(new LLUUID(target.uuid()))!=target.object()) {
+				throw new IllegalStateException("Prim identity changed during read: "+target.uuid());
+			}
+		}
+	}
+	private static IllegalStateException incompleteRefresh(List<RefreshTarget> targets,int retries) {
+		return new IllegalStateException("Fresh read incomplete: "+String.join("; ",
+			targets.stream().filter(t->!t.complete()).map(RefreshTarget::stale).toList())+"; retries: "+retries);
+	}
 	void refresh(Regional region,List<ObjectData> objects) {
 		safeWaitThread();
 		LLUUID session=bot.getSession();
 		List<RefreshTarget> targets=objects.stream().map(p->new RefreshTarget(p,p.fullid.toUUIDString(),p.id.value,p.completePrimRevision,p.fullPropertiesRevision)).toList();
 		List<RefreshTarget> temporary=new ArrayList<>();
 		RuntimeException failure=null;
+		long deadline=System.nanoTime()+(refreshTimeoutMillis+spacingMillis*(9L*targets.size()+1))*1_000_000;
+		int retries=0;
 		try {
-			for (RefreshTarget target: targets) {
-				ObjectData object=target.object();
-				RequestMultipleObjects request=new RequestMultipleObjects(bot);
-				RequestMultipleObjects_bObjectData data=new RequestMultipleObjects_bObjectData();
-				data.vid=object.id; data.vcachemisstype=new U8(0); request.bobjectdata=List.of(data); send(region,request);
-				if (!manualSelections.contains(target.uuid())) { temporary.add(target); }
-				send(region,PrimPackets.select(identity(),object.id.value,true));
-			}
-			long deadline=System.nanoTime()+refreshTimeoutMillis*1_000_000;
-			while (!targets.stream().allMatch(RefreshTarget::complete)) {
-				if (bot.getRegional()!=region) { throw new IllegalStateException("Region changed while awaiting prim/property replies"); }
-				if (!session.equals(bot.getSession())) { throw new IllegalStateException("Login changed while awaiting prim/property replies"); }
-				for (RefreshTarget target: targets) {
-					if (!target.sameIdentity()) { throw new IllegalStateException("Prim identity changed during read: "+target.uuid()); }
+			for (int round=0;round<=REFRESH_RETRIES;round++) {
+				checkRefreshTargets(region,session,targets);
+				if (round>0&&targets.stream().allMatch(RefreshTarget::complete)) { return; }
+				retries=round;
+				for (RefreshTarget target:targets) {
+					checkRefreshTargets(region,session,targets);
+					if (System.nanoTime()>=deadline) { throw incompleteRefresh(targets,retries); }
+					if (round==0||target.primStale()) {
+						RequestMultipleObjects request=new RequestMultipleObjects(bot);
+						RequestMultipleObjects_bObjectData data=new RequestMultipleObjects_bObjectData();
+						data.vid=new U32(target.local()); data.vcachemisstype=new U8(0);
+						request.bobjectdata=List.of(data); send(region,request);
+					}
+					if (round==0) {
+						synchronized(selectionLock) {
+							if (!manualSelections.contains(target.uuid())) { temporary.add(target); }
+							checkRefreshTargets(region,session,targets);
+							send(region,PrimPackets.select(identity(),target.local(),true));
+						}
+					} else if (target.propertiesStale()) {
+						synchronized(selectionLock) {
+							if (!manualSelections.contains(target.uuid())) {
+								send(region,PrimPackets.select(identity(),target.local(),false));
+							}
+							checkRefreshTargets(region,session,targets);
+							send(region,PrimPackets.select(identity(),target.local(),true));
+						}
+					}
 				}
-				if (System.nanoTime()>=deadline) {
-					throw new IllegalStateException("Fresh read incomplete: "+String.join("; ",targets.stream().filter(t->!t.complete()).map(RefreshTarget::stale).toList()));
+				long waitMillis=refreshTimeoutMillis/(REFRESH_RETRIES+1)+
+					(round==REFRESH_RETRIES?refreshTimeoutMillis%(REFRESH_RETRIES+1):0);
+				long roundDeadline=Math.min(deadline,System.nanoTime()+waitMillis*1_000_000);
+				while (!targets.stream().allMatch(RefreshTarget::complete)&&System.nanoTime()<roundDeadline) {
+					checkRefreshTargets(region,session,targets);
+					long remaining=(roundDeadline-System.nanoTime())/1_000_000;
+					sleep(Math.max(1,Math.min(25,remaining)));
 				}
-				sleep(25);
+				checkRefreshTargets(region,session,targets);
+				if (targets.stream().allMatch(RefreshTarget::complete)) { return; }
 			}
-			if (bot.getRegional()!=region||!session.equals(bot.getSession())) { throw new IllegalStateException("Connection changed during prim read"); }
-			for (RefreshTarget target: targets) {
-				if (!target.sameIdentity()||region.getObject(new LLUUID(target.uuid()))!=target.object()) {
-					throw new IllegalStateException("Prim identity changed during read: "+target.uuid());
-				}
-			}
+			throw incompleteRefresh(targets,retries);
 		} catch (RuntimeException e) { failure=e; throw e; }
 		finally {
 			for (RefreshTarget target: temporary) {
 				try {
-					if (bot.getRegional()!=region||!session.equals(bot.getSession())||!target.sameIdentity()) {
-						throw new IllegalStateException("Connection/prim identity changed; temporary selection cannot be restored");
+					synchronized(selectionLock) {
+						if (manualSelections.contains(target.uuid())) { continue; }
+						if (bot.getRegional()!=region||!session.equals(bot.getSession())||!target.sameIdentity()) {
+							throw new IllegalStateException("Connection/prim identity changed; temporary selection cannot be restored");
+						}
+						send(region,PrimPackets.select(identity(),target.local(),false));
 					}
-					send(region,PrimPackets.select(identity(),target.local(),false));
 				}
 				catch (RuntimeException e) {
 					if (failure!=null) { failure.addSuppressed(e); } else { failure=e; }
