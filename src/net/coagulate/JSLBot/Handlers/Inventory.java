@@ -244,8 +244,15 @@ public class Inventory extends Handler implements Runnable {
 	                         final LLSDMap metadata) {
 		InventoryItem item=new InventoryItem(id,parent,name,desc,assetid,type,invtype);
 		item.metadata=metadata;
+		InventoryAtom previous;
 		synchronized(inventory) {
-			inventory.put(id,item);
+			previous=inventory.put(id,item);
+		}
+		if (previous instanceof InventoryItem old&&!old.parent.equals(parent)) {
+			synchronized(inventorytree) {
+				Set<LLUUID> children=inventorytree.get(old.parent);
+				if (children!=null) { children.remove(id); }
+			}
 		}
 		addInventoryChild(parent,id);
 		return item;
@@ -291,7 +298,7 @@ public class Inventory extends Handler implements Runnable {
 	public String inventoryFindCommand(final CommandEvent event,
 	                                   @Nonnull @JSLBot.Param(description="Substring of item name to find", name="name")
 	                                   final String name) {
-		synchronized(inventorytree) {
+		synchronized(inventory) {
 			if (!inventorycomplete) {
 				return "2 - Inventory download is not yet complete";
 			}
@@ -345,17 +352,10 @@ public class Inventory extends Handler implements Runnable {
 		if (!inventorycomplete) {
 			throw new IllegalStateException("Unable to search inventory, not yet completed initial download");
 		}
-		synchronized(inventorytree) {
-			for (final Map.Entry<LLUUID,InventoryAtom> entry: inventory.entrySet()) {
-				if (entry.getKey().equals(uuid)) {
-					final InventoryAtom atom=entry.getValue();
-					if (atom instanceof InventoryItem) {
-						return (InventoryItem)atom;
-					}
-				}
-			}
+		synchronized(inventory) {
+			InventoryAtom atom=inventory.get(uuid);
+			return atom instanceof InventoryItem item?item:null;
 		}
-		return null;
 	}
 	
 	/**
@@ -479,17 +479,7 @@ public class Inventory extends Handler implements Runnable {
 		public net.coagulate.JSLBot.Prims.TaskInventory.Item primItem(LLUUID id) throws IOException {
 			InventoryItem item=inventoryFind(id);
 			if (item==null||item.metadata==null) {
-				LLSDMap request=new LLSDMap(),entry=new LLSDMap();
-				entry.put("item_id",new LLSDUUID(id)); entry.put("owner_id",new LLSDUUID(bot.getUUID()));
-				LLSDArray items=new LLSDArray(); items.add(entry); request.put("items",items);
-				LLSDMap reply=bot.getCAPS().invokeCAPS("FetchInventory2","",new LLSD(request));
-				if (reply==null||!(reply.get("items") instanceof LLSDArray found)||found.get().size()!=1) {
-					throw new IOException("Agent inventory item unavailable");
-				}
-				LLSDMap data=(LLSDMap)found.get().get(0);
-				item=processItem(id,new LLUUID(primUUID(data,"parent_id")),data.get("name").toString(),
-				            new LLUUID(primUUID(data,"asset_id")),((LLSDInteger)data.get("type")).get(),
-				            ((LLSDInteger)data.get("inv_type")).get(),data.get("desc").toString(),data);
+				item=cachePrimResponse(id,requestPrimItem(id));
 			}
 			LLSDMap data=item.metadata,p=(LLSDMap)data.get("permissions"),sale=(LLSDMap)data.get("sale_info");
 			if (p==null||sale==null) { throw new IOException("Agent inventory permission/sale metadata missing"); }
@@ -500,6 +490,46 @@ public class Inventory extends Handler implements Runnable {
 			       p.get("is_owner_group") instanceof LLSDBoolean b&&b.get(),item.type,item.invtype,integer(data,"flags"),
 			       integer(sale,"sale_type"),integer(sale,"sale_price"),item.name,item.desc,integer(data,"created_at"));
 		}
+	public static class ItemUnavailableException extends IOException {
+			public ItemUnavailableException(String message) { super(message); }
+	}
+	public net.coagulate.JSLBot.Prims.TaskInventory.Item refreshPrimItem(LLUUID id) throws IOException {
+			net.coagulate.JSLBot.Prims.InventoryHandoff.id(id.toUUIDString());
+			inventoryFind(id); // Preserve the initial-download readiness gate.
+			LLUUID session=bot.getSession();
+			var region=bot.getRegional();
+			LLSDMap response=requestPrimItem(id);
+			if (!session.equals(bot.getSession())||region!=bot.getRegional()) { throw new IOException("Connection changed during inventory refresh"); }
+			cachePrimResponse(id,response);
+			return primItem(id);
+	}
+	protected LLSDMap requestPrimItem(LLUUID id) throws IOException {
+			LLSDMap request=new LLSDMap(),entry=new LLSDMap();
+			entry.put("item_id",new LLSDUUID(id)); entry.put("owner_id",new LLSDUUID(bot.getUUID()));
+			LLSDArray items=new LLSDArray(); items.add(entry); request.put("items",items);
+			return bot.getCAPS().invokeCAPS("FetchInventory2","",new LLSD(request));
+	}
+	private InventoryItem cachePrimResponse(LLUUID id,LLSDMap reply) throws IOException {
+			if (reply==null||!(reply.get("items") instanceof LLSDArray found)) { throw new IOException("Invalid FetchInventory2 response"); }
+			if (found.get().isEmpty()) { throw new ItemUnavailableException("Inventory item not delivered/available: "+id.toUUIDString()); }
+			if (found.get().size()!=1||!(found.get().get(0) instanceof LLSDMap data)) { throw new IOException("Unexpected inventory item response"); }
+			if (!id.equals(new LLUUID(primUUID(data,"item_id")))) { throw new IOException("FetchInventory2 returned a different item; cache unchanged"); }
+			if (!(data.get("permissions") instanceof LLSDMap permissions)||
+			    !bot.getUUID().equals(new LLUUID(primUUID(permissions,"owner_id")))) {
+				throw new IOException("Returned inventory item is not owned by the bot; cache unchanged");
+			}
+			return processItem(id,new LLUUID(primUUID(data,"parent_id")),data.get("name").toString(),
+				new LLUUID(primUUID(data,"asset_id")),integer(data,"type"),integer(data,"inv_type"),data.get("desc").toString(),data);
+	}
+	public void requireOwnedFolder(LLUUID id) {
+			inventoryFind(id);
+			synchronized(inventory) {
+				if (!(inventory.get(id) instanceof InventoryCategory folder)||!folder.agentid.equals(bot.getUUID())||
+				    (folder.type!=6&&folder.type!=-1)) {
+					throw new IllegalArgumentException("Choose a cached bot-owned Objects/custom inventory folder");
+				}
+			}
+	}
 		private static int integer(LLSDMap map,String key) throws IOException {
 			if (!(map.get(key) instanceof LLSDInteger value)) { throw new IOException("Inventory metadata missing "+key); }
 			return value.get();

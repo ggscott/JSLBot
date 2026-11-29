@@ -39,6 +39,8 @@ public class Objects extends Handler {
 			od.agent=(obj.vpcode.value&255)==47;
 			od.updateOwner=obj.vownerid;
 			try {
+				od.attachmentItemId=net.coagulate.JSLBot.Prims.InventoryHandoff.attachmentItem(
+					net.coagulate.JSLBot.Prims.PrimTracking.string(obj.vnamevalue.value));
 				od.primState=net.coagulate.JSLBot.Prims.PrimTracking.full(obj);
 				od.completePrimAt=od.primState.updatedAt();
 				od.primError=null;
@@ -215,9 +217,11 @@ public class Objects extends Handler {
 		@Nonnull final Regional region=event.region();
 		for (@Nonnull final ObjectUpdateCompressed_bObjectData data: ouc.bobjectdata) {
 			try {
-				final net.coagulate.JSLBot.Prims.PrimTracking.State state=
-						net.coagulate.JSLBot.Prims.PrimTracking.compressed(data);
+				final var decoded=net.coagulate.JSLBot.Prims.PrimTracking.decodeCompressed(data);
+				final net.coagulate.JSLBot.Prims.PrimTracking.State state=decoded.state();
 				final ObjectData object=region.getObject(state.localId());
+				if (object.fullid==null||!object.fullid.toUUIDString().equalsIgnoreCase(state.uuid())) { object.attachmentItemId=null; }
+				if (decoded.nameValues()!=null) { object.attachmentItemId=net.coagulate.JSLBot.Prims.InventoryHandoff.attachmentItem(decoded.nameValues()); }
 				object.primState=state;
 				object.completePrimAt=state.updatedAt();
 				object.primError=null;

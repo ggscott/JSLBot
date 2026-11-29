@@ -24,6 +24,7 @@ public class ObjectData {
 	public volatile long completePrimRevision;
 	public volatile long fullPropertiesRevision;
 	public volatile LLUUID updateOwner;
+	public volatile String attachmentItemId;
 	public volatile net.coagulate.JSLBot.Prims.PrimTracking.State primState;
 	public volatile long propertiesAt;
 	public volatile long completePrimAt;

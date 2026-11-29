@@ -1,6 +1,6 @@
 # Prim editing and bot-driven HUD interrogation
 
-`Handlers.Prims` exposes console commands and `bot.api().prims()` for prim work. `Prims.Layout`, `PrimTracking`, `TextureEntry`, `PrimPackets`, `Capture`, and `TaskInventory` implement snapshots, explicit patches, protocol codecs and bounded readback. This does not implement equipment gameplay or change GPHUD sources.
+`Handlers.Prims` exposes console commands and `bot.api().prims()` for prim work. `Prims.Layout`, `PrimTracking`, `TextureEntry`, `PrimPackets`, `Capture`, `TaskInventory` and `InventoryHandoff` implement snapshots, explicit patches, protocol codecs, bounded readback and confirmed inventory/attachment handoff. This does not implement equipment gameplay or change GPHUD sources.
 
 ## Local runtime setup
 
@@ -29,6 +29,41 @@ On Linux, use `:` instead of `;` between classpath entries. This uses a syntheti
 Use the bot's normal locally configured account/grid login. Read-only discovery identifies the wearer by attachment parentage, independently of object ownership; an experience-attached HUD may still belong to another account. Editing generally requires ownership or simulator Modify rights, but foreign-owned worn attachments are read-only through this module. Use a separate bot-owned editable working copy before task/script inspection, edits or helper installation. Keep `CnC.authoriser=OwnerOnly` with its configured owner identity for remote commands. The local console is trusted, but still requires explicit write/destructive confirmations. File commands require actual local-console provenance, not a remote caller's name. The Java API is for trusted in-process callers.
 
 No extra credentials are introduced. Never send account configuration, passwords, capability URLs, or complete chat/network logs to another agent. Share only the structured capture output. Tests never log into a grid. The module does not silently attach, detach, or rez an inventory HUD: normal login/auto-attachment must make the HUD available on the bot's avatar.
+
+## Receive and explicitly wear an editable working copy
+
+Keep `Inventory`, `Objects`, `CnC` and `Prims` enabled and wait for the normal initial inventory download. No new handler/configuration or credentials are required. Have the owner offer a trusted, **modifiable object copy** to the bot through the viewer's agent-to-agent inventory offer. Existing scripts in an object may run when it is attached; this interface does not automatically install, inspect or pause them.
+
+```text
+inventoryOffers
+inventoryAccept offer <offer-transaction-UUID> item <offered-inventory-item-UUID>
+inventoryAccept offer <offer-transaction-UUID> item <offered-inventory-item-UUID> execute true confirmAccept true
+inventoryItem item <delivered-inventory-item-UUID>
+hudDiscover
+primAttach item <delivered-inventory-item-UUID> point 37
+primAttach item <delivered-inventory-item-UUID> point 37 execute true confirmAttach true
+```
+
+The first accept/attach invocation only previews. Choose **a currently vacant point**, not necessarily 37: allowed points are 31..38, never point 0/default or body points. Offers are only recorded, never automatically accepted or declined. `inventoryOffers` includes status/detail for retained offers without session credentials. Offers expire after 15 minutes and cannot be accepted across a session/circuit change. Acceptance requires both the selected transaction and exact item UUID; it defaults to the bot's Objects folder, or takes `folder <cached-owned-Objects-or-custom-folder-UUID>`.
+
+Acceptance uses the transaction-correlated `InventoryAccepted` reply and destination-folder UUID. A fresh, ID-checked `FetchInventory2` response must confirm the item in that folder with bot ownership and Modify permission. A successful reply alone is not delivery. `inventoryItem` always refreshes rather than trusting stale cache metadata; bootstrap-incomplete, unavailable CAPS, absent items, wrong IDs/owners or insufficient permissions are errors. An unverified acceptance is not resubmitted automatically: inspect the item and request a new copy if needed. Acceptance **never attaches** anything.
+
+`primAttach` independently refreshes the item, reads existing attachments and rejects an occupied point or an already worn item. It sends the protocol's **add-only** flag, not replacement, and requires `allowNoCopy true` additionally for no-copy objects. Completion requires a new root carrying the exact `AttachItemID` name-value, bot parentage/ownership/Modify permission, the requested point and preservation of previous attachment UUIDs/points. Name similarity is not sufficient. `primRead` exposes `attachmentItemId`; inventory IDs and in-world root UUIDs are different identities.
+
+Do not silently remove the current LSCS HUD to make room. If you intentionally need its point, first confirm that the separate editable copy exists, then use this **separate** step:
+
+```text
+primDetach target <current-LSCS-root-UUID> replacement <verified-working-copy-inventory-item-UUID>
+primDetach target <current-LSCS-root-UUID> replacement <verified-working-copy-inventory-item-UUID> execute true confirmDetach true confirmForeignDetach true
+```
+
+Detach targets one unambiguous root worn by the bot at a HUD point. The replacement is freshly verified before any removal, but is **not attached automatically**. Foreign-owned/temporary attachments require the additional `confirmForeignDetach` acknowledgment: removing one may make it disappear without putting a copy in the bot's inventory, and the owner may need to reissue it. This wearer-only, explicitly confirmed removal does not permit foreign script/task inspection or prim edits. Owned attachments do not require that extra flag. Other attachments must remain present at their original points.
+
+Failures report selected inventory/root IDs, points, prior attachments and recovery limits; they never trigger automatic detach, replace, reattach, trash or retry. If attach times out, it may already have worn the copy: inspect `hudDiscover`, `primRead` and `inventoryItem` before repeating. If detach times out, the old HUD may still be worn. Saved original inventory identity is reported when available; no rollback or recovery of a foreign temporary HUD is promised.
+
+**Protocol limits:** acceptance currently supports online agent offers of one object with the standard 17-byte bucket. Task-object offers and folder/non-object/offline/group-flagged agent offers are listed but cannot be accepted by this path; group-notice transfers are not captured. A grid that remaps the offered inventory UUID, omits `AttachItemID`, rejects add-only attachment or refuses a temporary HUD's detach yields an explicit unverified result, not a name-based guess or forced removal. Runtime attachment packets do not maintain Current Outfit Folder links or guarantee persistence across login. No inventory-offer or detach-completion acknowledgment is assumed; inventory refresh and avatar/object updates provide readback.
+
+Optional `Prims.handoffTimeoutMillis` defaults to 15000 (range 10..120000) for delivery/attachment readback, in addition to existing CAPS HTTP timeouts. All waiting commands use the existing bounded prim worker; `inventoryOffers` is immediate. Typed equivalents are `pendingInventoryOffers`, `acceptInventory`, `inventoryObject`, `attachInventory` and `detachAttachment` on `bot.api().prims()`, using a separate API thread.
 
 ## Interrogate the HUD yourself through JSLBot
 

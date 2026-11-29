@@ -27,7 +27,9 @@ public final class PrimTracking {
 		                 new Layout.Text(string(data.vtext.value),new Layout.Vec((c[0]&255)/255.0,(c[1]&255)/255.0,
 		                 (c[2]&255)/255.0),(c[3]&255)/255.0),string(data.vmediaurl.value),System.currentTimeMillis());
 	}
-	public static State compressed(ObjectUpdateCompressed_bObjectData data) {
+	public record Compressed(State state,String nameValues) {}
+	public static State compressed(ObjectUpdateCompressed_bObjectData data) { return decodeCompressed(data).state(); }
+	public static Compressed decodeCompressed(ObjectUpdateCompressed_bObjectData data) {
 		ByteBuffer b=ByteBuffer.wrap(data.vdata.value).order(ByteOrder.LITTLE_ENDIAN);
 		String uuid=new LLUUID(b).toUUIDString(); int id=b.getInt(),pcode=b.get()&255,state=b.get()&255;
 		b.getInt(); b.get(); b.get();
@@ -48,7 +50,7 @@ public final class PrimTracking {
 		int extras=b.get()&255;
 		for (int i=0;i<extras;i++) { b.getShort(); skip(b,b.getInt()); }
 		if ((flags&0x10)!=0) { skip(b,25); }
-		if ((flags&0x100)!=0) { zero(b); }
+		String nameValues=(flags&0x100)!=0?zero(b):null;
 		Map<String,Integer> shape=new LinkedHashMap<>();
 		shape.put("vpathcurve",b.get()&255);
 		shape.put("vpathbegin",b.getShort()&65535); shape.put("vpathend",b.getShort()&65535);
@@ -61,8 +63,8 @@ public final class PrimTracking {
 		int length=b.getInt();
 		if (length<0||length>b.remaining()) { throw new IllegalArgumentException("Invalid texture length"); }
 		byte[] texture=new byte[length]; b.get(texture);
-		return new State(uuid,id,parent,pcode,state,data.vupdateflags.value,position,rotation,scale,Map.copyOf(shape),
-		                 Base64.getEncoder().encodeToString(texture),text,media,System.currentTimeMillis());
+		return new Compressed(new State(uuid,id,parent,pcode,state,data.vupdateflags.value,position,rotation,scale,Map.copyOf(shape),
+		                 Base64.getEncoder().encodeToString(texture),text,media,System.currentTimeMillis()),nameValues);
 	}
 	public static State terse(State old,byte[] raw,byte[] texture) {
 		if (old==null) { return null; }

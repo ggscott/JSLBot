@@ -1,0 +1,200 @@
+package net.coagulate.JSLBot;
+
+import net.coagulate.JSLBot.Handlers.*;
+import net.coagulate.JSLBot.Packets.Message;
+import net.coagulate.JSLBot.Packets.Messages.*;
+import net.coagulate.JSLBot.Packets.Types.*;
+import net.coagulate.JSLBot.Prims.*;
+import org.junit.jupiter.api.Test;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+class InventoryHandoffTest {
+	static final String ITEM="AAAAAAAA-1111-2222-3333-444444444444";
+	static final String OFFER="BBBBBBBB-1111-2222-3333-444444444444";
+	static final String FOLDER="CCCCCCCC-1111-2222-3333-444444444444";
+	static final String COPY="DDDDDDDD-1111-2222-3333-444444444444";
+	static TaskInventory.Item item(String owner,int mask) {
+		return new TaskInventory.Item(ITEM,FOLDER,ITEM,owner,owner,ITEM,mask,mask,0,0,mask,false,
+			6,6,0,0,0,"HUD copy","Editable working copy",1);
+	}
+	static ImprovedInstantMessage offer(int dialog) {
+		var message=new ImprovedInstantMessage();
+		message.bagentdata.vagentid=new LLUUID(HudReadTest.OWNER);
+		message.bmessageblock.vtoagentid=new LLUUID(HudReadTest.WEARER);
+		message.bmessageblock.vid=new LLUUID(OFFER); message.bmessageblock.vdialog=new U8(dialog);
+		message.bmessageblock.vfromagentname=new Variable1("Owner"); message.bmessageblock.vmessage=new Variable2("HUD copy");
+		byte[] bucket=new byte[17]; bucket[0]=6; new LLUUID(ITEM).write(ByteBuffer.wrap(bucket,1,16));
+		message.bmessageblock.vbinarybucket=new Variable2(bucket);
+		return message;
+	}
+	static class Bot extends HudReadTest.OfflineBot {
+		FakeInventory inventory;
+		Bot(Configuration config) { super(config); inventory=new FakeInventory(this,config); }
+		@Override public Handler getHandler(String name) {
+			return name.equals("Inventory")&&inventory!=null?inventory:super.getHandler(name);
+		}
+	}
+	static class FakeInventory extends Inventory {
+		TaskInventory.Item object=item(HudReadTest.WEARER,0xe000);
+		int missing,queries;
+		boolean unavailable;
+		FakeInventory(JSLBot bot,Configuration config) { super(bot,config); }
+		@Override public TaskInventory.Item refreshPrimItem(LLUUID id) throws IOException {
+			queries++;
+			if (unavailable||missing-->0) { throw new ItemUnavailableException("not delivered"); }
+			assertEquals(ITEM,id.toUUIDString()); return object;
+		}
+		@Override public LLUUID folderForType(int type) { return new LLUUID(FOLDER); }
+		@Override public void requireOwnedFolder(LLUUID id) {
+			if (!id.equals(new LLUUID(FOLDER))) { throw new IllegalArgumentException("wrong folder"); }
+		}
+	}
+	static class Service extends Prims {
+		final Bot client;
+		final List<Message> sent=new ArrayList<>();
+		boolean attachReply=true,detachReply=true,missingItemMapping,removeOriginal,changeSession;
+		int resultPoint=37;
+		Service(Bot bot,Configuration config) { super(bot,config); client=bot; }
+		void root(String uuid,int local,int point,String owner,String item) {
+			var object=client.region.getObject(local); object.requested=true;
+			var data=new ObjectUpdate_bObjectData();
+			data.vid=new U32(local); data.vfullid=new LLUUID(uuid); data.vpcode=new U8(9); data.vparentid=new U32(7);
+			data.vstate=new U8(((point&15)<<4)|((point&0xf0)>>4)); data.vownerid=new LLUUID(owner);
+			data.vscale=new LLVector3(1,1,1); data.vobjectdata.value=new byte[60];
+			data.vnamevalue=new Variable2(item==null?"":"AttachItemID STRING RW SV "+item);
+			var packet=new ObjectUpdate(); packet.bobjectdata=List.of(data);
+			objects().objectUpdateUDPImmediate(new UDPEvent(client,client.region,packet,"ObjectUpdate"));
+		}
+		net.coagulate.JSLBot.Handlers.Objects objects() { return (net.coagulate.JSLBot.Handlers.Objects)client.getHandler("Objects"); }
+		@Override protected void send(Regional region,Message message) {
+			sent.add(message);
+			if (message instanceof RequestMultipleObjects request) {
+				for (var d:request.bobjectdata) {
+					ObjectData o=region.getObject(d.vid.value);
+					root(o.fullid.toUUIDString(),o.id.value,(o.primState.attachmentState()&15)*16+(o.primState.attachmentState()>>4),
+						o.updateOwner.toUUIDString(),o.attachmentItemId);
+				}
+			}
+			if (message instanceof ObjectSelect select) {
+				for (var d:select.bobjectdata) {
+					ObjectData o=region.getObject(d.vobjectlocalid.value);
+					var p=new ObjectProperties_bObjectData(); p.vobjectid=o.fullid; p.vownerid=o.updateOwner;
+					p.vownermask=new U32(0xe000); p.vname=new Variable1(o.id.value==42?"LSCS":"HUD copy");
+					var reply=new ObjectProperties(); reply.bobjectdata=List.of(p);
+					objects().objectPropertiesUDPImmediate(new UDPEvent(client,region,reply,"ObjectProperties"));
+				}
+			}
+			if (message instanceof RezSingleAttachmentFromInv&&attachReply) {
+				if (removeOriginal) { region.killObject(42); }
+				root(COPY,88,resultPoint,HudReadTest.WEARER,missingItemMapping?null:ITEM);
+			}
+			if (message instanceof ObjectDetach detach&&detachReply) { region.killObject(detach.bobjectdata.get(0).vobjectlocalid.value); }
+			if (message instanceof RezSingleAttachmentFromInv&&changeSession) { client.session=LLUUID.random(); }
+		}
+	}
+	record Fixture(Bot bot,Service service) {}
+	static Fixture fixture() throws Exception {
+		LLCATruster.doNotUse(); Configuration config=HudReadTest.config(); config.put("handoffTimeoutMillis","500");
+		Bot bot=new Bot(config);
+		var prepare=Brain.class.getDeclaredMethod("prepare"); prepare.setAccessible(true); prepare.invoke(bot.brain());
+		Service service=new Service(bot,config);
+		ObjectData avatar=bot.region.getObject(7); avatar.agent=true; avatar.fullid=new LLUUID(HudReadTest.WEARER);
+		service.root(HudReadTest.ROOT,42,38,HudReadTest.OWNER,null);
+		return new Fixture(bot,service);
+	}
+	@Test void offersArePassiveSelectedConfirmedAndDeliveryIsRefreshedBeforeAnyAttach() throws Exception {
+		Fixture f=fixture();
+		assertTrue(f.bot.brain().getCommands().containsAll(Set.of("inventoryofferscommand","inventoryacceptcommand",
+			"inventoryitemcommand","primattachcommand","primdetachcommand")));
+		f.service.improvedInstantMessageUDPImmediate(new UDPEvent(f.bot,f.bot.region,offer(4),"ImprovedInstantMessage"));
+		assertTrue(f.service.sent.isEmpty()); assertEquals(1,f.service.pendingInventoryOffers().size());
+		assertTrue(f.service.acceptInventory(OFFER,ITEM,FOLDER,false,false).startsWith("Preview"));
+		assertThrows(IllegalArgumentException.class,()->f.service.acceptInventory(OFFER,COPY,FOLDER,true,true));
+		assertThrows(IllegalArgumentException.class,()->f.service.acceptInventory(OFFER,ITEM,FOLDER,true,false));
+		assertTrue(f.service.sent.isEmpty());
+		f.bot.inventory.missing=1;
+		assertTrue(f.service.acceptInventory(OFFER,ITEM,FOLDER,true,true).contains("HUD copy"));
+		assertTrue(f.bot.inventory.queries>=2); assertEquals("delivered",f.service.pendingInventoryOffers().get(0).status());
+		assertEquals(1,f.service.sent.size());
+		ImprovedInstantMessage response=(ImprovedInstantMessage)f.service.sent.get(0);
+		assertEquals(OFFER,response.bmessageblock.vid.toUUIDString()); assertEquals(5,response.bmessageblock.vdialog.value);
+		assertArrayEquals(new LLUUID(FOLDER).content().array(),response.bmessageblock.vbinarybucket.value);
+		assertThrows(IllegalStateException.class,()->f.service.acceptInventory(OFFER,ITEM,FOLDER,true,true));
+		f.service.improvedInstantMessageUDPImmediate(new UDPEvent(f.bot,f.bot.region,offer(4),"ImprovedInstantMessage"));
+		assertEquals("delivered",f.service.pendingInventoryOffers().get(0).status());
+		assertFalse(Layout.JSON.toJson(f.service.pendingInventoryOffers()).contains(f.bot.session.toUUIDString()));
+	}
+	@Test void taskOffersExpiryAndConnectionDriftCannotBeAccepted() {
+		var offers=new InventoryHandoff.Offers(); Object region=new Object();
+		offers.receive(offer(9),HudReadTest.WEARER,HudReadTest.ROOT,region,0);
+		assertFalse(offers.list().get(0).supported());
+		assertThrows(IllegalArgumentException.class,()->offers.selected(OFFER,ITEM,HudReadTest.ROOT,region,1));
+		offers.clear(); offers.receive(offer(4),HudReadTest.WEARER,HudReadTest.ROOT,region,0);
+		assertThrows(IllegalStateException.class,()->offers.selected(OFFER,ITEM,HudReadTest.ROOT,new Object(),1));
+		assertThrows(IllegalStateException.class,()->offers.selected(OFFER,ITEM,COPY,region,1));
+		assertThrows(IllegalStateException.class,()->offers.selected(OFFER,ITEM,HudReadTest.ROOT,region,16*60*1000));
+	}
+	@Test void attachRejectsOccupiedUnsafeMissingForeignAndUnconfirmedCopiesWithoutDetach() throws Exception {
+		Fixture f=fixture();
+		assertThrows(IllegalArgumentException.class,()->f.service.attachInventory(ITEM,38,true,true,false));
+		assertThrows(IllegalArgumentException.class,()->f.service.attachInventory(ITEM,0,true,true,false));
+		assertThrows(IllegalArgumentException.class,()->f.service.attachInventory(ITEM,37,true,false,false));
+		f.bot.inventory.unavailable=true;
+		assertThrows(IOException.class,()->f.service.attachInventory(ITEM,37,true,true,false));
+		f.bot.inventory.unavailable=false; f.bot.inventory.object=item(HudReadTest.OWNER,0xe000);
+		assertThrows(IllegalArgumentException.class,()->f.service.attachInventory(ITEM,37,true,true,false));
+		assertFalse(f.service.sent.stream().anyMatch(m->m instanceof RezSingleAttachmentFromInv||m instanceof ObjectDetach));
+	}
+	@Test void attachCorrelatesItemMappingAndPreservesExistingForeignHud() throws Exception {
+		Fixture f=fixture();
+		assertTrue(f.service.attachInventory(ITEM,37,true,true,false).contains("Attachment verified"));
+		assertTrue(f.bot.region.hasObject(42)); assertTrue(f.bot.region.hasObject(88));
+		var packet=(RezSingleAttachmentFromInv)f.service.sent.stream().filter(m->m instanceof RezSingleAttachmentFromInv).findFirst().orElseThrow();
+		assertEquals(37|0x80,packet.bobjectdata.vattachmentpt.value&255);
+		assertEquals(ITEM,packet.bobjectdata.vitemid.toUUIDString());
+		assertFalse(f.service.sent.stream().anyMatch(m->m instanceof ObjectDetach));
+	}
+	@Test void failedDeliveryIsNotAutoRetriedOrAttachedAndNoCopyNeedsExtraConsent() throws Exception {
+		Fixture f=fixture(); f.bot.inventory.unavailable=true;
+		f.service.improvedInstantMessageUDPImmediate(new UDPEvent(f.bot,f.bot.region,offer(4),"ImprovedInstantMessage"));
+		assertTrue(assertThrows(IOException.class,()->f.service.acceptInventory(OFFER,ITEM,FOLDER,true,true)).getMessage().contains("Do not accept again blindly"));
+		assertEquals("delivery-unverified",f.service.pendingInventoryOffers().get(0).status());
+		assertThrows(IllegalStateException.class,()->f.service.acceptInventory(OFFER,ITEM,FOLDER,true,true));
+		assertTrue(f.bot.region.hasObject(42));
+		assertFalse(f.service.sent.stream().anyMatch(m->m instanceof RezSingleAttachmentFromInv));
+		Fixture noCopy=fixture(); noCopy.bot.inventory.object=item(HudReadTest.WEARER,0x4000);
+		assertThrows(IllegalArgumentException.class,()->noCopy.service.attachInventory(ITEM,37,true,true,false));
+		assertTrue(noCopy.service.attachInventory(ITEM,37,true,true,true).contains("Attachment verified"));
+	}
+	@Test void attachmentFailuresDoNotAutoDetachRetryOrHidePartialState() throws Exception {
+		for (int mode=0;mode<3;mode++) {
+			Fixture f=fixture();
+			f.service.missingItemMapping=mode==0; f.service.removeOriginal=mode==1; f.service.changeSession=mode==2;
+			assertTrue(assertThrows(IllegalStateException.class,()->f.service.attachInventory(ITEM,37,true,true,false)).getMessage().contains("No automatic detach/retry"));
+			assertEquals(1,f.service.sent.stream().filter(m->m instanceof RezSingleAttachmentFromInv).count());
+			assertFalse(f.service.sent.stream().anyMatch(m->m instanceof ObjectDetach));
+		}
+	}
+	@Test void foreignDetachRequiresReplacementAndSeparateConfirmationAndNeverAttaches() throws Exception {
+		Fixture f=fixture();
+		f.bot.inventory.unavailable=true;
+		assertThrows(IOException.class,()->f.service.detachAttachment(HudReadTest.ROOT,ITEM,true,true,true));
+		f.bot.inventory.unavailable=false;
+		assertThrows(IllegalArgumentException.class,()->f.service.detachAttachment(HudReadTest.ROOT,ITEM,true,false,true));
+		assertThrows(IllegalArgumentException.class,()->f.service.detachAttachment(HudReadTest.ROOT,ITEM,true,true,false));
+		assertTrue(f.bot.region.hasObject(42));
+		assertTrue(f.service.detachAttachment(HudReadTest.ROOT,ITEM,true,true,true).contains("owner must reissue"));
+		assertFalse(f.bot.region.hasObject(42));
+		assertEquals(1,f.service.sent.stream().filter(m->m instanceof ObjectDetach).count());
+		assertFalse(f.service.sent.stream().anyMatch(m->m instanceof RezSingleAttachmentFromInv));
+	}
+	@Test void detachedResultTimeoutReportsRecoveryAndLeavesCurrentHudAlone() throws Exception {
+		Fixture f=fixture(); f.service.detachReply=false;
+		String error=assertThrows(IOException.class,()->f.service.detachAttachment(HudReadTest.ROOT,ITEM,true,true,true)).getMessage();
+		assertTrue(error.contains("replacement item="+ITEM)); assertTrue(error.contains("no attach/retry/rollback"));
+		assertTrue(f.bot.region.hasObject(42));
+	}
+}

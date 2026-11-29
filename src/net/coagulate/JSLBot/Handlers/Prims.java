@@ -25,6 +25,8 @@ public class Prims extends Handler {
 	private final long spacingMillis;
 	private final long captureTimeoutMillis;
 	private final long refreshTimeoutMillis,helperTimeoutMillis,discoveryTimeoutMillis;
+	private final long handoffTimeoutMillis;
+	private final InventoryHandoff.Offers inventoryOffers=new InventoryHandoff.Offers();
 	private volatile long loginStarted;
 	private final Set<String> manualSelections=ConcurrentHashMap.newKeySet();
 	private final java.util.concurrent.ThreadPoolExecutor commandWorker=new java.util.concurrent.ThreadPoolExecutor(
@@ -54,6 +56,7 @@ public class Prims extends Handler {
 	}
 	private final Map<String,TextReply> textReplies=new ConcurrentHashMap<>();
 	private final ThreadLocal<String> operationSession=new ThreadLocal<>();
+	private final ThreadLocal<Runnable> beforeSend=new ThreadLocal<>();
 	public record Options(boolean execute,boolean confirmTopology,boolean confirmDelete,boolean pauseScripts) {
 		public static Options preview() { return new Options(false,false,false,false); }
 	}
@@ -71,13 +74,14 @@ public class Prims extends Handler {
 		refreshTimeoutMillis=timeout(config,"refreshTimeoutMillis",15000,10,60000);
 		helperTimeoutMillis=timeout(config,"helperTimeoutMillis",15000,10,60000);
 		discoveryTimeoutMillis=timeout(config,"discoveryTimeoutMillis",10000,500,30000);
+		handoffTimeoutMillis=timeout(config,"handoffTimeoutMillis",15000,10,120000);
 	}
 	private static long timeout(Configuration config,String key,long defaultValue,long min,long max) {
 		long value=Long.parseLong(config.get(key,Long.toString(defaultValue)));
 		if (value<min||value>max) { throw new IllegalArgumentException(key+" must be "+min+".."+max+" ms"); }
 		return value;
 	}
-	@Override public void loggedIn() { loginStarted=System.nanoTime(); manualSelections.clear(); }
+	@Override public void loggedIn() { loginStarted=System.nanoTime(); manualSelections.clear(); inventoryOffers.clear(); }
 	@Override public void maintenance() {
 		if (bot.quitting()) {
 			int cancelled=commandWorker.shutdownNow().size();
@@ -85,7 +89,7 @@ public class Prims extends Handler {
 		}
 	}
 	public static boolean needsWorker(String method) {
-		return !Set.of("primFindCommand","hudDiffCommand","hudCheckCommand").contains(method);
+		return !Set.of("primFindCommand","hudDiffCommand","hudCheckCommand","inventoryOffersCommand").contains(method);
 	}
 	public String submitCommand(CommandEvent event,java.util.function.Supplier<String> action,java.util.function.Consumer<String> reply) {
 		String id=UUID.randomUUID().toString().substring(0,8);
@@ -232,6 +236,238 @@ public class Prims extends Handler {
 			return new Layout.Snapshot(1,rootId,attached?meta.wearer():null,meta.attachmentPoint(),region.handle(),
 			                           Objects.requireNonNullElse(runtimeState,"expanded"),System.currentTimeMillis(),prims.size(),prims);
 		} finally { captures.remove(rootId,capture); }
+	}
+	private record Connection(Regional region,String agent,String session) {
+		PrimPackets.Identity identity() { return new PrimPackets.Identity(agent,session); }
+	}
+	private Connection connection() {
+		safeWaitThread();
+		if (bot.getRegional()==null||bot.getSession()==null||bot.getUUID()==null) { throw new IllegalStateException("Bot is not connected"); }
+		return new Connection(bot.getRegional(),InventoryHandoff.id(bot.getUUID().toUUIDString()),InventoryHandoff.id(bot.getSession().toUUIDString()));
+	}
+	private void connected(Connection connection) {
+		if (bot.quitting()||bot.getRegional()!=connection.region()||bot.getSession()==null||bot.getUUID()==null||
+		    !connection.session().equalsIgnoreCase(bot.getSession().toUUIDString())||
+		    !connection.agent().equalsIgnoreCase(bot.getUUID().toUUIDString())) { throw new IllegalStateException("Connection changed during inventory/attachment operation"); }
+	}
+	private Inventory inventory() { return (Inventory)bot.getHandler("Inventory"); }
+	private void guardedSend(Connection connection,Message message,Runnable validation) {
+		connected(connection); validation.run();
+		beforeSend.set(validation);
+		try { send(connection.region(),message); }
+		finally { beforeSend.remove(); }
+	}
+	public void improvedInstantMessageUDPImmediate(UDPEvent event) {
+		ImprovedInstantMessage message=(ImprovedInstantMessage)event.body();
+		int dialog=message.bmessageblock.vdialog.value&255;
+		if (dialog!=4&&dialog!=9) { return; }
+		try {
+			if (event.region()!=bot.getRegional()) { throw new IllegalStateException("Offer arrived on an inactive circuit"); }
+			inventoryOffers.receive(message,bot.getUUID().toUUIDString(),bot.getSession().toUUIDString(),event.region(),System.currentTimeMillis());
+		} catch (IllegalArgumentException|IllegalStateException e) {
+			log.log(java.util.logging.Level.WARNING,"Inventory offer not retained or accepted: "+e.getMessage(),e);
+		}
+	}
+	public List<InventoryHandoff.Offer> pendingInventoryOffers() { return inventoryOffers.list(); }
+	public TaskInventory.Item inventoryObject(String item) throws IOException {
+		Connection connection=connection();
+		TaskInventory.Item result=inventory().refreshPrimItem(new LLUUID(InventoryHandoff.id(item)));
+		connected(connection); InventoryHandoff.editableObject(result,connection.agent()); return result;
+	}
+	public synchronized String acceptInventory(String offer,String item,String folder,boolean execute,boolean confirmAccept) throws IOException {
+		Connection connection=connection();
+		String itemId=InventoryHandoff.id(item);
+		String folderId=folder==null?inventory().folderForType(6).toUUIDString():InventoryHandoff.id(folder);
+		inventory().requireOwnedFolder(new LLUUID(folderId));
+		InventoryHandoff.Offer selected=inventoryOffers.selected(offer,itemId,connection.session(),connection.region(),System.currentTimeMillis());
+		if (!execute) { return "Preview: accept "+Layout.JSON.toJson(selected)+" into folder "+folderId+"; no attachment will be made"; }
+		require(confirmAccept,"confirmAccept"); connected(connection);
+		inventoryOffers.submit(offer,itemId,connection.session(),connection.region(),System.currentTimeMillis());
+		try {
+			ImprovedInstantMessage response=InventoryHandoff.accept(connection.identity(),selected,folderId);
+			response.bmessageblock.vfromagentname=PrimPackets.text(bot.getUsername());
+			guardedSend(connection,response,()->connected(connection));
+			long deadline=System.nanoTime()+handoffTimeoutMillis*1_000_000;
+			while (true) {
+				connected(connection);
+				if (System.nanoTime()>=deadline) { throw new IOException("Delivery not confirmed within handoff timeout"); }
+				try {
+					TaskInventory.Item delivered=inventory().refreshPrimItem(new LLUUID(itemId));
+					connected(connection);
+					if (!delivered.parent().equalsIgnoreCase(folderId)) {
+						if (System.nanoTime()>=deadline) { throw new IOException("Delivery folder not confirmed"); }
+					} else {
+						InventoryHandoff.editableObject(delivered,connection.agent());
+						inventoryOffers.finish(offer,"delivered","Fresh inventory response confirms owned editable object; not attached");
+						return Layout.JSON.toJson(delivered);
+					}
+				} catch (Inventory.ItemUnavailableException e) {
+					if (System.nanoTime()>=deadline) { throw e; }
+				}
+				sleep(250);
+			}
+		} catch (IOException|RuntimeException e) {
+			try { inventoryOffers.finish(offer,"delivery-unverified",e.getMessage()); }
+			catch (IllegalStateException tracking) { e.addSuppressed(tracking); }
+			throw new IOException("Acceptance submitted or attempted for offer "+offer+", item "+itemId+", folder "+folderId+
+				"; delivery/editability unverified. Do not accept again blindly; inspect inventoryItem and request a new editable copy if needed. "+e.getMessage(),e);
+		}
+	}
+	private ObjectData wearer(Connection connection) {
+		connected(connection);
+		ObjectData avatar=connection.region().getObject(new LLUUID(connection.agent()));
+		if (avatar==null) { throw new IllegalStateException("Bot avatar unavailable; wait for login/auto-attachment updates"); }
+		return avatar;
+	}
+	private List<ObjectData> attachmentRoots(Connection connection) {
+		ObjectData avatar=wearer(connection);
+		List<ObjectData> roots=new ArrayList<>();
+		for (int id: connection.region().getObjects()) {
+			ObjectData object=connection.region().getObject(id);
+			if (!object.agent&&object.fullid!=null&&object.parentid!=null&&object.parentid.value==avatar.id.value) { roots.add(object); }
+		}
+		return roots;
+	}
+	private Map<String,Integer> attachmentMap(Connection connection) {
+		Map<String,Integer> result=new LinkedHashMap<>();
+		for (ObjectData root: attachmentRoots(connection)) {
+			if (root.primState==null) { throw new IllegalStateException("Attachment geometry unknown: "+root.fullid.toUUIDString()); }
+			result.put(root.fullid.toUUIDString(),attachmentPoint(root.primState.attachmentState()));
+		}
+		return result;
+	}
+	private void preserveAttachments(Connection connection,Map<String,Integer> before,String excluded) {
+		Map<String,Integer> after=attachmentMap(connection);
+		for (var entry: before.entrySet()) {
+			if (!entry.getKey().equals(excluded)&&!Objects.equals(after.get(entry.getKey()),entry.getValue())) {
+				throw new IllegalStateException("Previously worn attachment missing/moved: "+entry.getKey()+" at point "+entry.getValue()+
+					"; current attachments="+Layout.JSON.toJson(after)+". No automatic rollback; ask the owner to reissue foreign/temporary HUDs");
+			}
+		}
+	}
+	public synchronized String attachInventory(String item,int point,boolean execute,boolean confirmAttach,boolean allowNoCopy) throws IOException {
+		Connection connection=connection();
+		TaskInventory.Item object=inventoryObject(item);
+		InventoryHandoff.attach(connection.identity(),object,point); // Validate the exact requested wire point.
+		List<ObjectData> roots=attachmentRoots(connection);
+		if (!roots.isEmpty()) { refresh(connection.region(),roots); }
+		Map<String,Integer> before=attachmentMap(connection);
+		if (before.containsValue(point)) { throw new IllegalArgumentException("Attachment point "+point+" is occupied: "+Layout.JSON.toJson(before)+
+			"; verify a working copy first, then use a separately confirmed primDetach. No replacement was sent"); }
+		if (roots.stream().anyMatch(r->object.id().equalsIgnoreCase(r.attachmentItemId))) { throw new IllegalArgumentException("Selected inventory item is already worn"); }
+		if (!execute) { return "Preview: attach owned editable item "+object.id()+" at vacant point "+point+"; preserve "+Layout.JSON.toJson(before); }
+		require(confirmAttach,"confirmAttach");
+		if ((object.ownerMask()&object.baseMask()&0x8000)==0) { require(allowNoCopy,"allowNoCopy"); }
+		connected(connection);
+		boolean submitted=false;
+		try {
+			submitted=true;
+			guardedSend(connection,InventoryHandoff.attach(connection.identity(),object,point),()->{
+				connected(connection); preserveAttachments(connection,before,null);
+				if (attachmentMap(connection).containsValue(point)||attachmentRoots(connection).stream().anyMatch(r->object.id().equalsIgnoreCase(r.attachmentItemId))) {
+					throw new IllegalStateException("Point/item became occupied before send; no attachment sent");
+				}
+			});
+			long deadline=System.nanoTime()+handoffTimeoutMillis*1_000_000;
+			while (true) {
+				connected(connection); preserveAttachments(connection,before,null);
+				List<ObjectData> matches=attachmentRoots(connection).stream().filter(r->object.id().equalsIgnoreCase(r.attachmentItemId)&&
+					r.primState!=null&&attachmentPoint(r.primState.attachmentState())==point&&!before.containsKey(r.fullid.toUUIDString())).toList();
+				if (matches.size()>1) { throw new IllegalStateException("Ambiguous attachment result for inventory item "+object.id()); }
+				if (matches.size()==1) {
+					ObjectData root=matches.get(0); String uuid=root.fullid.toUUIDString();
+					refresh(connection.region(),List.of(root)); connected(connection);
+					if (root.primState.parentId()!=wearer(connection).id.value||attachmentPoint(root.primState.attachmentState())!=point||
+					    !object.id().equalsIgnoreCase(root.attachmentItemId)||!root.fullProperties.owner().equalsIgnoreCase(connection.agent())||
+					    (root.fullProperties.ownerMask()&0x4000)==0) { throw new IllegalStateException("Attached copy identity/ownership/permissions did not verify"); }
+					preserveAttachments(connection,before,null);
+					if (attachmentRoots(connection).stream().filter(r->r.primState!=null&&attachmentPoint(r.primState.attachmentState())==point).count()!=1) {
+						throw new IllegalStateException("Requested point became occupied during attachment; no attachment was automatically removed");
+					}
+					return "Attachment verified: inventory item "+object.id()+", root "+uuid+", point "+point+
+						"; previous attachments preserved. Recovery inventory item="+object.id();
+				}
+				if (System.nanoTime()>=deadline) { throw new IllegalStateException("AttachItemID/point result unavailable; observed "+Layout.JSON.toJson(attachmentMap(connection))); }
+				sleep(50);
+			}
+		} catch (RuntimeException e) {
+			throw new IllegalStateException("Attach "+(submitted?"submitted or attempted":"not submitted")+" for item "+object.id()+" point "+point+
+				". No automatic detach/retry. Inspect hudDiscover/primRead and inventoryItem; preserved-before="+Layout.JSON.toJson(before)+". "+e.getMessage(),e);
+		}
+	}
+	public synchronized String detachAttachment(String selector,String replacement,boolean execute,boolean confirmDetach,boolean confirmForeignDetach) throws IOException {
+		Connection connection=connection();
+		TaskInventory.Item copy=inventoryObject(replacement);
+		ObjectData target=resolve(connection.region(),selector);
+		refresh(connection.region(),List.of(target));
+		if (target.primState.parentId()!=wearer(connection).id.value) { throw new IllegalArgumentException("Detach only a specifically selected root worn by the bot"); }
+		String uuid=target.fullid.toUUIDString(),originalItem=target.attachmentItemId;
+		int local=target.id.value;
+		String owner=target.fullProperties.owner();
+		int point=attachmentPoint(target.primState.attachmentState());
+		if (point<31||point>38) { throw new IllegalArgumentException("This interface detaches only specifically selected HUD roots at points 31..38"); }
+		boolean foreign=!target.fullProperties.owner().equalsIgnoreCase(connection.agent());
+		String recovery="replacement item="+copy.id()+", previous root="+uuid+", point="+point+", original inventory item="+originalItem+
+			(originalItem==null?"; original inventory identity unknown; inventory recovery is not guaranteed":"")+
+			(foreign?"; foreign/temporary attachment may disappear without a bot inventory copy; owner must reissue it":"; no automatic reattach");
+		if (!execute) { return "Preview: detach "+uuid+" ("+target.fullProperties.name()+"); "+recovery; }
+		require(confirmDetach,"confirmDetach");
+		if (foreign) { require(confirmForeignDetach,"confirmForeignDetach"); }
+		Map<String,Integer> before=attachmentMap(connection);
+		connected(connection);
+		try {
+			guardedSend(connection,InventoryHandoff.detach(connection.identity(),local),()->{
+				connected(connection);
+				if (connection.region().getObject(new LLUUID(uuid))!=target||target.id.value!=local||
+				    !target.fullid.toUUIDString().equals(uuid)||target.primState==null||
+				    target.primState.parentId()!=wearer(connection).id.value||
+				    attachmentPoint(target.primState.attachmentState())!=point||!target.fullProperties.owner().equals(owner)) {
+					throw new IllegalStateException("Selected worn attachment changed before send; no detach sent");
+				}
+				preserveAttachments(connection,before,null);
+			});
+			long deadline=System.nanoTime()+handoffTimeoutMillis*1_000_000;
+			while (true) {
+				connected(connection); preserveAttachments(connection,before,uuid);
+				ObjectData current=connection.region().getObject(new LLUUID(uuid));
+				if (current==null||current.primState!=null&&current.primState.parentId()!=wearer(connection).id.value) { break; }
+				if (System.nanoTime()>=deadline) { throw new IllegalStateException("Detach not observed; target may still be worn"); }
+				sleep(50);
+			}
+			if (!foreign&&originalItem!=null) {
+				inventory().refreshPrimItem(new LLUUID(originalItem)); connected(connection);
+			}
+			return "Detachment verified; no new item attached. "+recovery;
+		} catch (IOException|RuntimeException e) {
+			throw new IOException("Detach submitted or attempted; no attach/retry/rollback was sent. "+recovery+". "+e.getMessage(),e);
+		}
+	}
+	@CmdHelp(description="List received inventory offers; never auto-accept")
+	public String inventoryOffersCommand(CommandEvent event) { return Layout.JSON.toJson(pendingInventoryOffers()); }
+	@CmdHelp(description="Preview or explicitly accept one selected agent object offer; verify delivery, never attach")
+	public String inventoryAcceptCommand(CommandEvent event,@Param(name="offer",description="Offer transaction UUID") String offer,
+		@Param(name="item",description="Exact offered item UUID") String item,@Param(name="folder",description="Owned Objects/custom folder UUID; default Objects") String folder,
+		@Param(name="execute",description="Explicit true; default preview") String execute,
+		@Param(name="confirmAccept",description="Explicit acceptance confirmation") String confirm) throws IOException {
+		return acceptInventory(offer,item,folder,flag(execute),flag(confirm));
+	}
+	@CmdHelp(description="Refresh and inspect one owned editable inventory object")
+	public String inventoryItemCommand(CommandEvent event,@Param(name="item",description="Inventory item UUID") String item) throws IOException {
+		return Layout.JSON.toJson(inventoryObject(item));
+	}
+	@CmdHelp(description="Attach a delivered owned editable object to a vacant HUD point; never replace")
+	public String primAttachCommand(CommandEvent event,@Param(name="item",description="Inventory item UUID") String item,
+		@Param(name="point",description="Explicit HUD point 31..38") String point,@Param(name="execute",description="Explicit true; default preview") String execute,
+		@Param(name="confirmAttach",description="Explicit attachment confirmation") String confirm,
+		@Param(name="allowNoCopy",description="Explicit confirmation for a no-copy item") String noCopy) throws IOException {
+		return attachInventory(item,Integer.parseInt(point),flag(execute),flag(confirm),flag(noCopy));
+	}
+	@CmdHelp(description="Detach one selected worn root after verifying an editable inventory replacement; never attach automatically")
+	public String primDetachCommand(CommandEvent event,@Param(name="target",description="Exact UUID/local:id/name: selector of worn root") String target,
+		@Param(name="replacement",description="Owned editable inventory copy UUID, verified before detaching") String replacement,
+		@Param(name="execute",description="Explicit true; default preview") String execute,@Param(name="confirmDetach",description="Explicit detach confirmation") String confirm,
+		@Param(name="confirmForeignDetach",description="Additional confirmation: foreign/temp HUD may not return to bot inventory") String foreign) throws IOException {
+		return detachAttachment(target,replacement,flag(execute),flag(confirm),flag(foreign));
 	}
 	private static int attachmentPoint(int state) { return ((state&0xf0)>>4)|((state&15)<<4); }
 	public void chatFromSimulatorUDPImmediate(UDPEvent event) {
@@ -870,6 +1106,7 @@ public class Prims extends Handler {
 			if (operationSession.get()!=null&&!operationSession.get().equals(bot.getSession().toUUIDString())) {
 				throw new IllegalStateException("Login session changed; operation cancelled");
 			}
+			if (beforeSend.get()!=null) { beforeSend.get().run(); }
 			region.circuit().send(message,true);
 			nextSend=System.nanoTime()+spacingMillis*1_000_000;
 		}
@@ -925,6 +1162,7 @@ public class Prims extends Handler {
 		result.put("propertiesSource",properties==null?null:properties.source());
 		result.put("propertiesAt",properties==null?null:properties.receivedAt()); result.put("completePrimAt",p.completePrimAt);
 		result.put("updateOwner",p.updateOwner==null?null:p.updateOwner.toUUIDString());
+		result.put("attachmentItemId",p.attachmentItemId);
 		ObjectData avatar=event.region().getObject(bot.getUUID());
 		result.put("wearer",p.primState!=null&&avatar!=null&&p.primState.parentId()==avatar.id.value?bot.getUUID().toUUIDString():null);
 		return Layout.JSON.toJson(result);
