@@ -27,7 +27,7 @@ public class Inventory extends Handler implements Runnable {
 			// parent id -> set of descendants - items OR folders
 	private final Map<LLUUID,InventoryAtom> inventory    =new HashMap<>();
 	private final Set<LLUUID>               downloadqueue=new HashSet<>();
-	private       boolean                   inventorycomplete;
+	private volatile boolean                inventorycomplete;
 	
 	
 	public Inventory(@Nonnull final JSLBot bot,final Configuration config) {
@@ -84,7 +84,6 @@ public class Inventory extends Handler implements Runnable {
 		// "a body containing a map, with one key - "folders", whose value is an array of maps, each with one key, "folder_id", containing the caterogy you want info about
 		// sounds fun
 		
-		@Nonnull final Set<LLUUID> query=new HashSet<>();
 		if (debugqueries) {
 			System.out.println("Querying "+uuids.size()+" uuids");
 		}
@@ -97,6 +96,12 @@ public class Inventory extends Handler implements Runnable {
 		}
 		
 		@Nullable final LLSDMap result=bot.getCAPS().invokeCAPS("FetchInventoryDescendents2","",document);
+		readInventoryResponse(result);
+	}
+
+	void readInventoryResponse(final LLSDMap result) {
+		final boolean debugqueries=false;
+		@Nonnull final Set<LLUUID> query=new HashSet<>();
 		@Nonnull final LLSDArray folders=(LLSDArray)result.get("folders");
 		if (debugqueries) {
 			System.out.println("Outer array:"+folders.get().size());
@@ -157,8 +162,7 @@ public class Inventory extends Handler implements Runnable {
 				final int type=((LLSDInteger)(item.get("type"))).get();
 				final int invType=((LLSDInteger)(item.get("inv_type"))).get();
 				final String desc=item.get("desc").toString();
-				processItem(itemId,parentId,name,assetId,type,invType,desc);
-				inventoryFind(itemId).metadata=item;
+				processItem(itemId,parentId,name,assetId,type,invType,desc,item);
 			}
 			@Nonnull final LLSDArray innercategories=(LLSDArray)innermap.get("categories");
 			if (debugqueries) {
@@ -230,17 +234,21 @@ public class Inventory extends Handler implements Runnable {
 		}
 	}
 	
-	private void processItem(final LLUUID id,
+	private InventoryItem processItem(final LLUUID id,
 	                         final LLUUID parent,
 	                         final String name,
 	                         final LLUUID assetid,
 	                         final int type,
 	                         final int invtype,
-	                         final String desc) {
+	                         final String desc,
+	                         final LLSDMap metadata) {
+		InventoryItem item=new InventoryItem(id,parent,name,desc,assetid,type,invtype);
+		item.metadata=metadata;
 		synchronized(inventory) {
-			inventory.put(id,new InventoryItem(id,parent,name,desc,assetid,type,invtype));
+			inventory.put(id,item);
 		}
 		addInventoryChild(parent,id);
+		return item;
 	}
 	
 	// ----- Internal Instance -----
@@ -479,10 +487,9 @@ public class Inventory extends Handler implements Runnable {
 					throw new IOException("Agent inventory item unavailable");
 				}
 				LLSDMap data=(LLSDMap)found.get().get(0);
-				processItem(id,new LLUUID(primUUID(data,"parent_id")),data.get("name").toString(),
+				item=processItem(id,new LLUUID(primUUID(data,"parent_id")),data.get("name").toString(),
 				            new LLUUID(primUUID(data,"asset_id")),((LLSDInteger)data.get("type")).get(),
-				            ((LLSDInteger)data.get("inv_type")).get(),data.get("desc").toString());
-				item=inventoryFind(id); item.metadata=data;
+				            ((LLSDInteger)data.get("inv_type")).get(),data.get("desc").toString(),data);
 			}
 			LLSDMap data=item.metadata,p=(LLSDMap)data.get("permissions"),sale=(LLSDMap)data.get("sale_info");
 			if (p==null||sale==null) { throw new IOException("Agent inventory permission/sale metadata missing"); }

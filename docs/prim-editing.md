@@ -116,6 +116,8 @@ primHelperRemove target <root-UUID> execute true confirmRemove true
 
 Scripts copied from inventory start stopped. A no-copy item move additionally needs `allowNoCopy true`. Same-name replacement is never implicit. `primTaskReplace` aliases task-script source replacement through `primScriptUpload`; non-script replacements use separately confirmed removal and addition. Source must be preprocessed LSL; `#include`/`#define` input is rejected rather than silently compiled incorrectly. Upload defaults to stopped; add `running true` only intentionally. Reset is reported as submitted because the protocol has no reset-completion response.
 
+Wait for the normal initial inventory download to finish before task-add/helper-install operations. Inventory searches intentionally reject use during bootstrap; incoming item metadata is cached without invoking those readiness-gated searches.
+
 ## Provisional equipment-strip example
 
 Only document these proposed links/names; they are not implemented equipment commands:
