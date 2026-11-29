@@ -24,6 +24,12 @@ public class Prims extends Handler {
 	private final Object sendLock=new Object();
 	private final long spacingMillis;
 	private final long captureTimeoutMillis;
+	private final long refreshTimeoutMillis,helperTimeoutMillis,discoveryTimeoutMillis;
+	private volatile long loginStarted;
+	private final Set<String> manualSelections=ConcurrentHashMap.newKeySet();
+	private final java.util.concurrent.ThreadPoolExecutor commandWorker=new java.util.concurrent.ThreadPoolExecutor(
+		1,1,0,java.util.concurrent.TimeUnit.MILLISECONDS,new java.util.concurrent.ArrayBlockingQueue<>(8),
+		job->{ Thread thread=new Thread(job,"Prim command worker"); thread.setDaemon(true); return thread; });
 	private long nextSend;
 	private static final class TaskRequest {
 		final Regional region;
@@ -62,6 +68,53 @@ public class Prims extends Handler {
 		if (captureTimeoutMillis<1000||captureTimeoutMillis>900000) {
 			throw new IllegalArgumentException("Capture timeout must be 1000..900000 ms");
 		}
+		refreshTimeoutMillis=timeout(config,"refreshTimeoutMillis",15000,10,60000);
+		helperTimeoutMillis=timeout(config,"helperTimeoutMillis",15000,10,60000);
+		discoveryTimeoutMillis=timeout(config,"discoveryTimeoutMillis",10000,500,30000);
+	}
+	private static long timeout(Configuration config,String key,long defaultValue,long min,long max) {
+		long value=Long.parseLong(config.get(key,Long.toString(defaultValue)));
+		if (value<min||value>max) { throw new IllegalArgumentException(key+" must be "+min+".."+max+" ms"); }
+		return value;
+	}
+	@Override public void loggedIn() { loginStarted=System.nanoTime(); manualSelections.clear(); }
+	@Override public void maintenance() {
+		if (bot.quitting()) {
+			int cancelled=commandWorker.shutdownNow().size();
+			if (cancelled>0) { log.warning("Shutdown cancelled "+cancelled+" queued prim commands"); }
+		}
+	}
+	public static boolean needsWorker(String method) {
+		return !Set.of("primFindCommand","hudDiffCommand","hudCheckCommand").contains(method);
+	}
+	public String submitCommand(CommandEvent event,java.util.function.Supplier<String> action,java.util.function.Consumer<String> reply) {
+		String id=UUID.randomUUID().toString().substring(0,8);
+		LLUUID session=bot.getSession();
+		if (bot.quitting()) { throw new IllegalStateException("Bot is stopping; prim command not submitted"); }
+		try { commandWorker.execute(()->{
+			String result;
+			try {
+				if (bot.quitting()) { throw new IllegalStateException("Bot is stopping"); }
+				if (session!=null&&(!session.equals(bot.getSession())||event.region()!=bot.getRegional())) {
+					throw new IllegalStateException("Connection changed before queued prim command");
+				}
+				result=action.get();
+			} catch (RuntimeException e) {
+				log.log(java.util.logging.Level.SEVERE,"Prim command "+id+" failed",e);
+				result="Prim command failed: "+e.getMessage();
+			}
+			try { reply.accept("["+id+"] "+result); }
+			catch (RuntimeException e) { log.log(java.util.logging.Level.SEVERE,"Cannot deliver prim command "+id+" result",e); }
+		}); } catch (java.util.concurrent.RejectedExecutionException e) {
+			throw new IllegalStateException("Prim command worker stopped or queue full (8 pending); command not submitted",e);
+		}
+		return "Queued prim command "+id+"; result follows";
+	}
+	private void safeWaitThread() {
+		Thread current=Thread.currentThread();
+		if (current==bot||current instanceof Circuit||current instanceof EventQueue||current instanceof CAPS) {
+			throw new IllegalStateException("Blocking prim work must run on the prim command worker or a separate API thread");
+		}
 	}
 	public ObjectData resolve(Regional region,String selector) {
 		Objects.requireNonNull(selector,"Supply a prim selector");
@@ -79,9 +132,27 @@ public class Prims extends Handler {
 		return matches.get(0);
 	}
 	public List<Map<String,Object>> discoverHUDs() {
+		safeWaitThread();
 		Regional region=bot.getRegional();
+		if (region==null) { throw new IllegalStateException("Bot is not connected; wait for normal login and auto-attachment"); }
+		long deadline=System.nanoTime()+discoveryTimeoutMillis*1_000_000,changed=System.nanoTime();
+		List<Map<String,Object>> previous=List.of();
+		while (true) {
+			if (bot.getRegional()!=region) { throw new IllegalStateException("Region changed during HUD discovery"); }
+			List<Map<String,Object>> current=observedHUDs(region);
+			if (!current.equals(previous)) { previous=current; changed=System.nanoTime(); }
+			long now=System.nanoTime();
+			boolean startup=loginStarted!=0&&now-loginStarted<discoveryTimeoutMillis*1_000_000;
+			if (now>=deadline||!startup&&!current.isEmpty()&&now-changed>=750_000_000) {
+				if (region.getObject(bot.getUUID())==null) { throw new IllegalStateException("Bot avatar update unavailable after bounded HUD discovery"); }
+				return current;
+			}
+			sleep(50);
+		}
+	}
+	private List<Map<String,Object>> observedHUDs(Regional region) {
 		ObjectData avatar=region.getObject(bot.getUUID());
-		if (avatar==null) { throw new IllegalStateException("Bot avatar update unavailable; wait for normal login/auto-attachment"); }
+		if (avatar==null) { return List.of(); }
 		List<Map<String,Object>> result=new ArrayList<>();
 		for (int id: region.getObjects()) {
 			ObjectData p=region.getObject(id);
@@ -95,9 +166,11 @@ public class Prims extends Handler {
 				result.add(Map.copyOf(row));
 			}
 		}
+		result.sort(Comparator.comparing(row->row.get("uuid").toString()));
 		return List.copyOf(result);
 	}
 	public Layout.Snapshot captureHUD(String selector,String runtimeState) {
+		safeWaitThread();
 		Regional region=bot.getRegional();
 		String session=bot.getSession().toUUIDString();
 		if (selector==null) {
@@ -106,13 +179,19 @@ public class Prims extends Handler {
 			selector=huds.get(0).get("uuid").toString();
 		}
 		ObjectData root=resolve(region,selector);
-		if (root.primState==null) { refresh(region,List.of(root)); }
+		refresh(region,List.of(root));
 		ObjectData avatar=region.getObject(bot.getUUID());
 		boolean attached=root.primState.parentId()!=0;
 		if (attached&&(avatar==null||root.primState.parentId()!=avatar.id.value)) {
 			throw new IllegalArgumentException("Only the bot avatar's own attachment is available for HUD interrogation");
 		}
-		String rootId=root.fullid.toUUIDString(),token=UUID.randomUUID().toString();
+		if (!root.fullProperties.owner().equalsIgnoreCase(bot.getUUID().toUUIDString())) {
+			throw new IllegalStateException("Fresh prim and ObjectProperties read completed for "+root.fullid.toUUIDString()+
+				"; owner="+root.fullProperties.owner()+", wearer="+(attached?bot.getUUID().toUUIDString():"none")+
+				". Full HUD capture requires an explicitly installed helper on a bot-owned editable working copy; "+
+				"the live HUD was not changed and no task inventory/scripts were requested");
+		}
+		String rootId=Layout.uuid(root.fullid.toUUIDString()),token=UUID.randomUUID().toString();
 		Capture capture=new Capture(rootId,token);
 		if (captures.putIfAbsent(rootId,capture)!=null) { throw new IllegalStateException("Capture already in progress"); }
 		try {
@@ -120,9 +199,10 @@ public class Prims extends Handler {
 			request.bchatdata.vchannel=new S32(-782190); request.bchatdata.vtype=new U8(1);
 			request.bchatdata.vmessage=new Variable2("JSLPRIM|"+token+"|capture|"+rootId);
 			send(region,request);
+			capture.awaitMetadata(helperTimeoutMillis);
 			List<Capture.Probe> probes=capture.await(captureTimeoutMillis);
 			Capture.Meta meta=capture.metadata();
-			if (!meta.wearer().equals(bot.getUUID().toUUIDString())) {
+			if (!meta.wearer().equalsIgnoreCase(bot.getUUID().toUUIDString())) {
 				throw new IllegalStateException("Capture helper is not bound to the bot account");
 			}
 			List<ObjectData> objects=new ArrayList<>();
@@ -139,7 +219,7 @@ public class Prims extends Handler {
 			Set<String> observed=new HashSet<>(Set.of(rootId));
 			for (int id: region.getObjects()) {
 				ObjectData child=region.getObject(id);
-				if (child.fullid!=null&&child.parentid.value==root.id.value) { observed.add(child.fullid.toUUIDString()); }
+				if (child.fullid!=null&&child.parentid!=null&&child.parentid.value==root.id.value) { observed.add(Layout.uuid(child.fullid.toUUIDString())); }
 			}
 			Set<String> measured=new HashSet<>();
 			for (Capture.Probe p: probes) { measured.add(p.uuid()); }
@@ -165,13 +245,15 @@ public class Prims extends Handler {
 			}
 			return;
 		}
-		Capture capture=captures.get(data.bchatdata.vsourceid.toUUIDString());
+		Capture capture=captures.get(Layout.uuid(data.bchatdata.vsourceid.toUUIDString()));
 		if (capture!=null) { capture.accept(data.bchatdata.vsourceid.toUUIDString(),message); }
 	}
 	public List<TaskInventory.Item> taskList(String selector) {
+		safeWaitThread();
 		Regional region=bot.getRegional(); ObjectData object=resolve(region,selector);
 		refresh(region,List.of(object));
-		if ((object.owner==null||!object.owner.equals(bot.getUUID()))&&(object.primState.flags()&4)==0) {
+		requireAttachmentOwner(region,object);
+		if (!object.fullProperties.owner().equalsIgnoreCase(bot.getUUID().toUUIDString())&&(object.primState.flags()&4)==0) {
 			throw new IllegalArgumentException("Task inventory owner/Modify permission is missing or unknown");
 		}
 		String uuid=object.fullid.toUUIDString(); TaskRequest pending=new TaskRequest(region);
@@ -217,7 +299,9 @@ public class Prims extends Handler {
 		if (download!=null&&download.region==event.region()) { download.transfer.abort("Simulator rejected inventory Xfer "+packet.bxferid.vresult.value); }
 	}
 	public boolean scriptRunning(String selector,String item) {
+		safeWaitThread();
 		Layout.uuid(item); Regional region=bot.getRegional(); ObjectData object=resolve(region,selector);
+		refresh(region,List.of(object)); requireAttachmentOwner(region,object);
 		String key=object.fullid.toUUIDString()+":"+item; ScriptReply pending=new ScriptReply(region);
 		if (scriptReplies.putIfAbsent(key,pending)!=null) { throw new IllegalStateException("Script query already active"); }
 		try {
@@ -300,10 +384,12 @@ public class Prims extends Handler {
 		if (target.primState.parentId()!=0&&(avatar==null||target.primState.parentId()!=avatar.id.value)) {
 			throw new IllegalArgumentException("Capture helper must be installed in a root, not a child prim");
 		}
-		if (target.owner==null||target.owner.equals(new LLUUID())) { throw new IllegalArgumentException("Helper owner identity is unavailable"); }
+		if (!target.fullProperties.owner().equalsIgnoreCase(bot.getUUID().toUUIDString())) {
+			throw new IllegalArgumentException("Install the helper only on a bot-owned editable working copy");
+		}
 		selector=target.fullid.toUUIDString();
 		source=source.replace("key BOT = NULL_KEY;","key BOT = \""+bot.getUUID().toUUIDString()+"\";")
-		             .replace("key OWNER = NULL_KEY;","key OWNER = \""+target.owner.toUUIDString()+"\";");
+		             .replace("key OWNER = NULL_KEY;","key OWNER = \""+target.fullProperties.owner()+"\";");
 		if (taskList(selector).stream().anyMatch(i->i.name().equals("JSLPrimCapture"))) {
 			throw new IllegalArgumentException("Capture helper already exists; inspect it rather than overwrite");
 		}
@@ -332,12 +418,26 @@ public class Prims extends Handler {
 	}
 	private ObjectData editable(Regional region,String selector) {
 		ObjectData object=resolve(region,selector); refresh(region,List.of(object));
-		boolean owner=object.owner!=null&&object.owner.equals(bot.getUUID());
+		requireAttachmentOwner(region,object);
+		boolean owner=object.fullProperties.owner().equalsIgnoreCase(bot.getUUID().toUUIDString());
 		int flags=object.primState.flags();
-		if ((owner&&(object.ownerMask&0x4000)==0)||(!owner&&(flags&4)==0)) {
+		if ((owner&&(object.fullProperties.ownerMask()&0x4000)==0)||(!owner&&(flags&4)==0)) {
 			throw new IllegalArgumentException("Simulator Modify permission is missing or unknown");
 		}
 		return object;
+	}
+	private void requireAttachmentOwner(Regional region,ObjectData object) {
+		if (object.fullProperties.owner().equalsIgnoreCase(bot.getUUID().toUUIDString())) { return; }
+		ObjectData current=object;
+		for (int count=0;count<256;count++) {
+			if (current.agent) { throw new IllegalArgumentException("Foreign-owned attachment is read-only; use a bot-owned editable working copy for edits or task/script inspection"); }
+			if (current.primState==null) { throw new IllegalArgumentException("Attachment ancestry unavailable; do not edit or inspect scripts"); }
+			int parent=current.primState.parentId();
+			if (parent==0) { return; }
+			if (!region.hasObject(parent)) { throw new IllegalArgumentException("Attachment ancestry unavailable; do not edit or inspect scripts"); }
+			current=region.getObject(parent);
+		}
+		throw new IllegalArgumentException("Invalid/cyclic attachment ancestry; do not edit or inspect scripts");
 	}
 	private PrimPackets.Identity identity() { return new PrimPackets.Identity(bot.getUUID().toUUIDString(),bot.getSession().toUUIDString()); }
 	private static void require(boolean value,String name) {
@@ -347,6 +447,7 @@ public class Prims extends Handler {
 	public void selectPrim(String selector,boolean selected) {
 		Regional region=bot.getRegional(); ObjectData object=resolve(region,selector);
 		send(region,PrimPackets.select(identity(),object.id.value,selected));
+		if (selected) { manualSelections.add(object.fullid.toUUIDString()); } else { manualSelections.remove(object.fullid.toUUIDString()); }
 	}
 	public synchronized RezResult rezPrim(Layout.Edit spec,boolean execute) {
 		if (!"add".equals(spec.action())) { throw new IllegalArgumentException("Rez requires an add specification"); }
@@ -696,20 +797,71 @@ public class Prims extends Handler {
 			}
 		}
 	}
-	void refresh(Regional region,List<ObjectData> objects) {
-		long start=System.currentTimeMillis();
-		for (ObjectData object: objects) {
-			RequestMultipleObjects request=new RequestMultipleObjects(bot);
-			RequestMultipleObjects_bObjectData data=new RequestMultipleObjects_bObjectData();
-			data.vid=object.id; data.vcachemisstype=new U8(0); request.bobjectdata=List.of(data); send(region,request);
-			RequestObjectPropertiesFamily properties=new RequestObjectPropertiesFamily(bot);
-			properties.bobjectdata.vobjectid=object.fullid; properties.bobjectdata.vrequestflags=object.id;
-			send(region,properties);
+	private record RefreshTarget(ObjectData object,String uuid,int local,long prim,long properties) {
+		boolean sameIdentity() { return object.id.value==local&&object.fullid!=null&&object.fullid.toUUIDString().equals(uuid); }
+		boolean complete() { return object.primState!=null&&object.completePrimRevision>prim&&
+			object.fullProperties!=null&&object.fullPropertiesRevision>properties&&sameIdentity()&&object.primState.uuid().equals(uuid); }
+		String stale() {
+			List<String> fields=new ArrayList<>();
+			if (object.primState==null||object.completePrimRevision<=prim) { fields.add("prim (last full update="+object.completePrimAt+", decode error="+object.primError+")"); }
+			if (object.fullProperties==null||object.fullPropertiesRevision<=properties) {
+				fields.add("properties/ObjectProperties (last full reply="+(object.fullProperties==null?0:object.fullProperties.receivedAt())+")");
+			}
+			return uuid+" local:"+Integer.toUnsignedString(local)+" stale: "+String.join(", ",fields);
 		}
-		await(()->objects.stream().allMatch(p->p.primState!=null&&p.completePrimAt>=start&&p.propertiesAt>=start),
-		      15000,"Fresh full prim/property data unavailable; do not use an incomplete snapshot");
 	}
-	void send(Regional region,Message message) {
+	void refresh(Regional region,List<ObjectData> objects) {
+		safeWaitThread();
+		LLUUID session=bot.getSession();
+		List<RefreshTarget> targets=objects.stream().map(p->new RefreshTarget(p,p.fullid.toUUIDString(),p.id.value,p.completePrimRevision,p.fullPropertiesRevision)).toList();
+		List<RefreshTarget> temporary=new ArrayList<>();
+		RuntimeException failure=null;
+		try {
+			for (RefreshTarget target: targets) {
+				ObjectData object=target.object();
+				RequestMultipleObjects request=new RequestMultipleObjects(bot);
+				RequestMultipleObjects_bObjectData data=new RequestMultipleObjects_bObjectData();
+				data.vid=object.id; data.vcachemisstype=new U8(0); request.bobjectdata=List.of(data); send(region,request);
+				if (!manualSelections.contains(target.uuid())) { temporary.add(target); }
+				send(region,PrimPackets.select(identity(),object.id.value,true));
+			}
+			long deadline=System.nanoTime()+refreshTimeoutMillis*1_000_000;
+			while (!targets.stream().allMatch(RefreshTarget::complete)) {
+				if (bot.getRegional()!=region) { throw new IllegalStateException("Region changed while awaiting prim/property replies"); }
+				if (!session.equals(bot.getSession())) { throw new IllegalStateException("Login changed while awaiting prim/property replies"); }
+				for (RefreshTarget target: targets) {
+					if (!target.sameIdentity()) { throw new IllegalStateException("Prim identity changed during read: "+target.uuid()); }
+				}
+				if (System.nanoTime()>=deadline) {
+					throw new IllegalStateException("Fresh read incomplete: "+String.join("; ",targets.stream().filter(t->!t.complete()).map(RefreshTarget::stale).toList()));
+				}
+				sleep(25);
+			}
+			if (bot.getRegional()!=region||!session.equals(bot.getSession())) { throw new IllegalStateException("Connection changed during prim read"); }
+			for (RefreshTarget target: targets) {
+				if (!target.sameIdentity()||region.getObject(new LLUUID(target.uuid()))!=target.object()) {
+					throw new IllegalStateException("Prim identity changed during read: "+target.uuid());
+				}
+			}
+		} catch (RuntimeException e) { failure=e; throw e; }
+		finally {
+			for (RefreshTarget target: temporary) {
+				try {
+					if (bot.getRegional()!=region||!session.equals(bot.getSession())||!target.sameIdentity()) {
+						throw new IllegalStateException("Connection/prim identity changed; temporary selection cannot be restored");
+					}
+					send(region,PrimPackets.select(identity(),target.local(),false));
+				}
+				catch (RuntimeException e) {
+					if (failure!=null) { failure.addSuppressed(e); } else { failure=e; }
+					log.log(java.util.logging.Level.WARNING,"Could not restore temporary prim selection "+target.uuid(),e);
+				}
+			}
+			if (failure!=null&&targets.stream().allMatch(RefreshTarget::complete)) { throw failure; }
+		}
+	}
+	protected void send(Regional region,Message message) {
+		safeWaitThread();
 		if (bot.getRegional()!=region) { throw new IllegalStateException("Region changed; edit cancelled"); }
 		synchronized(sendLock) {
 			long left=nextSend-System.nanoTime();
@@ -756,20 +908,25 @@ public class Prims extends Handler {
 	public String primFindCommand(CommandEvent event,
 	                              @Param(name="target",description="UUID, local:id, name:exact") String target) {
 		ObjectData p=resolve(event.region(),target);
+		ObjectData.Properties properties=p.fullProperties!=null?p.fullProperties:p.properties;
 		Map<String,Object> result=new LinkedHashMap<>();
 		result.put("uuid",p.fullid.toUUIDString()); result.put("state",p.primState);
-		result.put("name",p.name); result.put("description",p.description); result.put("unknown",p.primError);
+		result.put("name",properties==null?p.name:properties.name()); result.put("description",properties==null?p.description:properties.description()); result.put("unknown",p.primError);
 		List<String> unknowns=new ArrayList<>();
 		if (p.primState==null) { unknowns.add("Complete geometry unavailable"+(p.primError==null?"":": "+p.primError)); }
 		if (p.name==null) { unknowns.add("Name not received"); }
 		if (p.description==null) { unknowns.add("Description not received"); }
-		if (p.propertiesAt==0) { unknowns.add("Permissions not received"); }
+		if (properties==null) { unknowns.add("Permissions not received"); }
 		result.put("unknowns",unknowns);
-		result.put("owner",p.owner==null?null:p.owner.toUUIDString());
-		result.put("group",p.group==null?null:p.group.toUUIDString());
-		result.put("ownerMask",p.propertiesAt==0?null:Integer.toUnsignedLong(p.ownerMask));
-		result.put("groupMask",p.propertiesAt==0?null:Integer.toUnsignedLong(p.groupMask));
-		result.put("everyoneMask",p.propertiesAt==0?null:Integer.toUnsignedLong(p.everyoneMask));
+		result.put("owner",properties==null?null:properties.owner()); result.put("group",properties==null?null:properties.group());
+		result.put("ownerMask",properties==null?null:Integer.toUnsignedLong(properties.ownerMask()));
+		result.put("groupMask",properties==null?null:Integer.toUnsignedLong(properties.groupMask()));
+		result.put("everyoneMask",properties==null?null:Integer.toUnsignedLong(properties.everyoneMask()));
+		result.put("propertiesSource",properties==null?null:properties.source());
+		result.put("propertiesAt",properties==null?null:properties.receivedAt()); result.put("completePrimAt",p.completePrimAt);
+		result.put("updateOwner",p.updateOwner==null?null:p.updateOwner.toUUIDString());
+		ObjectData avatar=event.region().getObject(bot.getUUID());
+		result.put("wearer",p.primState!=null&&avatar!=null&&p.primState.parentId()==avatar.id.value?bot.getUUID().toUUIDString():null);
 		return Layout.JSON.toJson(result);
 	}
 	@CmdHelp(description="Request fresh prim geometry and properties")

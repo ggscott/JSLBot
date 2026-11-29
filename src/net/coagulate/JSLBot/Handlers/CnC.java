@@ -211,7 +211,12 @@ public class CnC extends Handler {
 				response=bot.brain().auth(command);
 			}
 			if (response==null) {
-				response=command.execute();
+				final Method method=bot.brain().getCommand(keyword);
+				if (method!=null&&(method.getDeclaringClass()==Prims.class||
+				    method.getDeclaringClass()==Objects.class&&method.getName().equals("objectReturnCommand"))&&
+				    Prims.needsWorker(method.getName())) {
+					response=bot.api().prims().submitCommand(command,command::execute,result->respond(source,result));
+				} else { response=command.execute(); }
 			} else {
 				log.warning("Caller "+from+" failed auth check : "+response);
 			}
@@ -219,6 +224,9 @@ public class CnC extends Handler {
 			log.log(WARNING,"CnC Subcommand exceptioned:"+e,e);
 			response="Exception:"+e;
 		}
+		respond(source,response);
+	}
+	private void respond(@Nullable LLUUID source,@Nullable String response) {
 		if (response==null||!response.isEmpty()) {
 			if (source==null) {
 				System.out.println(">> "+response);

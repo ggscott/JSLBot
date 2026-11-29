@@ -37,12 +37,14 @@ public class Objects extends Handler {
 			od.clickaction=obj.vclickaction;
 			od.parentid=obj.vparentid;
 			od.agent=(obj.vpcode.value&255)==47;
+			od.updateOwner=obj.vownerid;
 			try {
 				od.primState=net.coagulate.JSLBot.Prims.PrimTracking.full(obj);
 				od.completePrimAt=od.primState.updatedAt();
 				od.primError=null;
 				od.scale=obj.vscale;
 				od.position((float)od.primState.position().x(),(float)od.primState.position().y(),(float)od.primState.position().z());
+				od.completePrimRevision++;
 			} catch (IllegalArgumentException|java.nio.BufferUnderflowException e) {
 				od.primState=null;
 				od.completePrimAt=0;
@@ -52,11 +54,9 @@ public class Objects extends Handler {
 			//if (od.name!=null) { System.out.println("Updating object "+od.name); } else { System.out.println("Updating who knows what"); }
 			//System.out.println(obj.vnamevalue.toString());
 			if (!od.requested) {
-				@Nonnull final RequestObjectPropertiesFamily reqobjs=new RequestObjectPropertiesFamily();
-				reqobjs.bagentdata.vagentid=bot.getUUID();
-				reqobjs.bagentdata.vsessionid=bot.getSession();
-				reqobjs.bobjectdata.vobjectid=obj.vfullid;
-				reqobjs.bobjectdata.vrequestflags=obj.vid;  // believe we can use this as its passed back
+				@Nonnull final RequestObjectPropertiesFamily reqobjs=net.coagulate.JSLBot.Prims.PrimPackets.propertiesFamily(
+					new net.coagulate.JSLBot.Prims.PrimPackets.Identity(bot.getUUID().toUUIDString(),bot.getSession().toUUIDString()),
+					obj.vfullid.toUUIDString());
 				od.requested=true;
 				event.region().circuit().send(reqobjs,true);
 			}
@@ -77,10 +77,6 @@ public class Objects extends Handler {
 	
 	public void objectPropertiesFamilyUDPImmediate(@Nonnull final UDPEvent event) {
 		@Nonnull final ObjectPropertiesFamily object=(ObjectPropertiesFamily)event.body();
-		final int objectid=object.bobjectdata.vrequestflags.value;
-		if (objectid==0) {
-			log.warning("ObjectProperties request flags are zero, which should be the object id");
-		}
 		final ObjectData ourobj=event.region().getObject(object.bobjectdata.vobjectid);
 		if (ourobj==null) {
 			log.warning("Object properties for unknown UUID "+object.bobjectdata.vobjectid);
@@ -91,15 +87,11 @@ public class Objects extends Handler {
 				log.finer("New object named "+object.bobjectdata.vname+" in region "+event.region().getName());
 			}
 		}
-		ourobj.name=net.coagulate.JSLBot.Prims.PrimTracking.string(object.bobjectdata.vname.value);
-		ourobj.description=net.coagulate.JSLBot.Prims.PrimTracking.string(object.bobjectdata.vdescription.value);
-		ourobj.owner=object.bobjectdata.vownerid;
-		ourobj.group=object.bobjectdata.vgroupid;
-		ourobj.lastowner=object.bobjectdata.vlastownerid;
-		ourobj.ownerMask=object.bobjectdata.vownermask.value;
-		ourobj.groupMask=object.bobjectdata.vgroupmask.value;
-		ourobj.everyoneMask=object.bobjectdata.veveryonemask.value;
-		ourobj.propertiesAt=System.currentTimeMillis();
+		var d=object.bobjectdata;
+		storeProperties(ourobj,new ObjectData.Properties(net.coagulate.JSLBot.Prims.PrimTracking.string(d.vname.value),
+			net.coagulate.JSLBot.Prims.PrimTracking.string(d.vdescription.value),d.vownerid.toUUIDString(),d.vgroupid.toUUIDString(),
+			null,d.vlastownerid.toUUIDString(),d.vownermask.value,d.vgroupmask.value,d.veveryonemask.value,
+			"ObjectPropertiesFamily",System.currentTimeMillis()),false);
 		
 	}
 	
@@ -236,10 +228,12 @@ public class Objects extends Handler {
 				object.crc=header.getInt(22);
 				object.clickaction=new U8(data.vdata.value[27]);
 				header.position(68); object.owner=new LLUUID(header);
+				object.updateOwner=object.owner;
 				object.agent=state.pcode()==47;
 				object.scale=new LLVector3((float)state.scale().x(),(float)state.scale().y(),(float)state.scale().z());
 				object.position((float)state.position().x(),(float)state.position().y(),(float)state.position().z());
 				object.floattext=state.text().value();
+				object.completePrimRevision++;
 			} catch (IllegalArgumentException|java.nio.BufferUnderflowException e) {
 				if (data.vdata.value.length>=20) {
 					ByteBuffer header=ByteBuffer.wrap(data.vdata.value).order(java.nio.ByteOrder.LITTLE_ENDIAN);
@@ -258,11 +252,19 @@ public class Objects extends Handler {
 		for (ObjectProperties_bObjectData data: ((ObjectProperties)event.body()).bobjectdata) {
 			ObjectData object=event.region().getObject(data.vobjectid);
 			if (object==null) { continue; }
-			object.name=net.coagulate.JSLBot.Prims.PrimTracking.string(data.vname.value);
-			object.description=net.coagulate.JSLBot.Prims.PrimTracking.string(data.vdescription.value);
-			object.owner=data.vownerid; object.group=data.vgroupid;
-			object.ownerMask=data.vownermask.value; object.groupMask=data.vgroupmask.value;
-			object.everyoneMask=data.veveryonemask.value; object.propertiesAt=System.currentTimeMillis();
+			storeProperties(object,new ObjectData.Properties(net.coagulate.JSLBot.Prims.PrimTracking.string(data.vname.value),
+				net.coagulate.JSLBot.Prims.PrimTracking.string(data.vdescription.value),data.vownerid.toUUIDString(),
+				data.vgroupid.toUUIDString(),data.vcreatorid.toUUIDString(),data.vlastownerid.toUUIDString(),
+				data.vownermask.value,data.vgroupmask.value,data.veveryonemask.value,"ObjectProperties",System.currentTimeMillis()),true);
+		}
+	}
+	private static void storeProperties(ObjectData object,ObjectData.Properties data,boolean full) {
+		synchronized(object) {
+			object.name=data.name(); object.description=data.description();
+			object.owner=new LLUUID(data.owner()); object.group=new LLUUID(data.group()); object.lastowner=new LLUUID(data.lastOwner());
+			object.ownerMask=data.ownerMask(); object.groupMask=data.groupMask(); object.everyoneMask=data.everyoneMask();
+			object.propertiesAt=data.receivedAt(); object.properties=data;
+			if (full) { object.fullProperties=data; object.fullPropertiesRevision++; }
 		}
 	}
 	

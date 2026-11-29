@@ -17,6 +17,13 @@ import javax.annotation.Nullable;
  */
 
 public class ObjectData {
+	public record Properties(String name,String description,String owner,String group,String creator,String lastOwner,
+	                         int ownerMask,int groupMask,int everyoneMask,String source,long receivedAt) {}
+	public volatile Properties properties;
+	public volatile Properties fullProperties;
+	public volatile long completePrimRevision;
+	public volatile long fullPropertiesRevision;
+	public volatile LLUUID updateOwner;
 	public volatile net.coagulate.JSLBot.Prims.PrimTracking.State primState;
 	public volatile long propertiesAt;
 	public volatile long completePrimAt;

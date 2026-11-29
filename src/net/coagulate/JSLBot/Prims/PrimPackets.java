@@ -63,6 +63,12 @@ public final class PrimPackets {
 		ObjectDeselect p=agent(new ObjectDeselect(),identity); ObjectDeselect_bObjectData d=new ObjectDeselect_bObjectData();
 		d.vobjectlocalid=new U32(id); p.bobjectdata=List.of(d); return p;
 	}
+	public static RequestObjectPropertiesFamily propertiesFamily(Identity identity,String uuid) {
+		RequestObjectPropertiesFamily packet=agent(new RequestObjectPropertiesFamily(),identity);
+		packet.bobjectdata.vobjectid=new LLUUID(Layout.uuid(uuid));
+		packet.bobjectdata.vrequestflags=new U32(0);
+		return packet;
+	}
 	public static ObjectAdd rez(Identity identity,Layout.Vec position,Layout.Rotation rotation,Layout.Vec scale,
 	                            Map<String,Integer> parameters) {
 		ObjectAdd packet=agent(new ObjectAdd(),identity);

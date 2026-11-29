@@ -5,8 +5,12 @@ import java.util.*;
 /** Bounded assembly of read-only helper replies; never used as a command channel. */
 public final class Capture {
 	public record Probe(int link,String uuid,String name,String description,Layout.Vec position,
-	                    Layout.Rotation rotation,Layout.Vec scale,int faceCount,List<Layout.Face> faces,Layout.Text text) {}
-	public record Meta(String root,String wearer,int attachmentPoint,int count) {}
+	                    Layout.Rotation rotation,Layout.Vec scale,int faceCount,List<Layout.Face> faces,Layout.Text text) {
+		public Probe { uuid=Layout.uuid(uuid); }
+	}
+	public record Meta(String root,String wearer,int attachmentPoint,int count) {
+		public Meta { root=Layout.uuid(root); wearer=Layout.uuid(wearer); }
+	}
 	private final String root,token;
 	private final Map<Integer,Map<Integer,String>> chunks=new HashMap<>();
 	private final Map<Integer,Integer> sizes=new HashMap<>();
@@ -64,6 +68,20 @@ public final class Capture {
 			result.add(p);
 		}
 		return List.copyOf(result);
+	}
+	public synchronized Meta awaitMetadata(long timeoutMillis) {
+		long deadline=System.nanoTime()+timeoutMillis*1_000_000;
+		while (meta==null&&error==null) {
+			long left=deadline-System.nanoTime();
+			if (left<=0) {
+				throw new IllegalStateException("Capture helper metadata unavailable for "+root+
+					"; fresh prim/properties read completed, but authoritative links/faces/text require the explicitly installed helper on a bot-owned editable working copy; nothing was installed");
+			}
+			try { wait(Math.max(1,left/1_000_000)); }
+			catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IllegalStateException("Capture interrupted",e); }
+		}
+		if (error!=null) { throw new IllegalStateException(error); }
+		return meta;
 	}
 	private boolean complete() {
 		if (meta==null||chunks.size()!=meta.count) { return false; }
