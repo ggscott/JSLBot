@@ -368,7 +368,11 @@ On failure, keep the journal, inspect known created UUIDs and obtain a fresh aut
 
 Rez verification requires both fresh receive revisions **and requested values**, not merely a fresh reply that may contain pre-label defaults. The same two bounded readback retries and shared `Prims.refreshTimeoutMillis` budget apply; only mismatched/stale geometry is re-requested, and only mismatched/stale full properties retrigger selection. Full `ObjectProperties` labels are authoritative even if a later family reply changes legacy cache fields. ObjectAdd, name and description writes are sent once, never replayed by verification. Errors identify the UUID/local ID, each mismatched field with expected/observed values, and retry count. Position/scale/quaternion tolerances are unchanged; the requested/default box shape and unparented, nonattachment state are also verified. Appearance is deliberately configured **after linking**, so a failure at the initial rez-parameters stage is not a texture/colour failure.
 
+**RayEnd is not a guaranteed prim center.** The [viewer sends ray placement fields](https://github.com/secondlife/viewer/blob/cf5868712b8a6cad93f7bdca550206a318f6c7fa/indra/newview/lltoolplacer.cpp#L399-L419); [OpenSim's fallback adds `scale.Z / 2`](https://github.com/opensim/opensim/blob/129310bdbd8e7ce1389caf4d6ab0e757ba1659cd/OpenSim/Region/Framework/Scenes/Scene.cs#L2521-L2529), with [one caller using the default 0.5 m scale](https://github.com/opensim/opensim/blob/129310bdbd8e7ce1389caf4d6ab0e757ba1659cd/OpenSim/Region/Framework/Scenes/Scene.cs#L2545-L2553). These explain placement offsets but do not establish Linden's closed simulator formula for every rotation/surface. After a unique new selected/unparented/nonattachment candidate receives fresh bot-owned Modify readbacks, its UUID is journalled and, only if its center differs, **one position-only `MultipleObjectUpdate`** requests the exact planned world center before labelling/verification. It does not alter rotation/scale, move an existing HUD, or retry a mutation. Lost/ignored correction still fails strict verification with the created UUID recoverable. Candidate discovery allows `max(0.25 m, half the requested scale diagonal) + 0.1 m` distance for default/rotated placement offsets; this is a discovery bound, **not** relaxed final geometry tolerance or proof of creation.
+
 **Existing unlinked leftovers are not adopted.** Reindex execute checks cached candidates before stopping scripts and again before each new rez: an unparented prim with a planned label/description or within 0.1 m per axis of the planned world-space position is refreshed and blocks creation. Protected baseline UUIDs and parented prims are excluded. No candidate is automatically edited, linked or deleted; a same-name unrelated object is a review blocker, not permission to remove it. Cache coverage is not a global absence guarantee: always review prior journals' `created` identities before another run, including leftovers whose labels were never set.
+
+Empty names/descriptions are not globally identifying collision labels. They remain exact required values in rez readback; nonempty descriptions and the position guard still detect an old differently named background leftover. Dots and spaces in command names are preserved without normalization.
 
 If a recorded created UUID is still present and has been freshly verified as the bot-owned, Modify, unparented/nonattachment **single-prim, script-free leftover**, explicitly preview and confirm its removal using the existing command. Never remove an original/protected HUD UUID, a worn item, an unrelated candidate, a now-linked object, or a prim with unknown identity/contents. If these conditions cannot be verified, stop for review instead of adopting/delinking it.
 
@@ -386,6 +390,7 @@ Take/trash/return a rezzed unparented root with `primDerez target ... destinatio
 ## Task inventory and scripts
 
 ```text
+inventoryFolders
 primTaskList target <prim-UUID>
 primTaskAdd target <prim-UUID> item <agent-inventory-item-UUID> execute true
 primScriptRunning target <prim-UUID> item <task-script-UUID>
@@ -395,6 +400,8 @@ primScriptReset target <prim-UUID> item <task-script-UUID> execute true confirmR
 primTaskRemove target <prim-UUID> item <task-item-UUID> execute true confirmRemove true
 primHelperRemove target <root-UUID> execute true confirmRemove true
 ```
+
+`inventoryFolders` is read-only and performs no grid requests: it returns JSON with a download `complete` flag and cached agent-owned `folders`, each containing `uuid`, `name`, `type_default`, and `parent`. Items and foreign categories are excluded; `type_default: -1` denotes a custom folder. Use an appropriate owned folder's `uuid` for `hudScriptMigrate backupParent`. This cached listing is not a fresh ownership/readiness guarantee; migration keeps its existing initialization and fresh folder checks.
 
 Legacy task-inventory header reads allow **two read-only retries** of `RequestTaskInventory`, only while the exact target reply is still missing. The existing `Prims.refreshTimeoutMillis` now also governs this header wait (default 15000 ms), divided across three rounds rather than multiplied. The header request/wait allowance is `refreshTimeoutMillis + 4 * spacingMillis` milliseconds; the initial geometry/properties refresh and unchanged 30000 ms xfer timeout are separate. Pacing is retained, and a header arriving during a pacing wait prevents the next resend. Terminal header timeouts include the target UUID, unsigned local ID and retries actually sent.
 
@@ -465,25 +472,25 @@ Wait for the normal initial inventory download to finish before task-add and inv
 
 ## Provisional equipment-strip example
 
-Only document these proposed links/names; they are not implemented equipment commands:
+These approved names are prim metadata; JSLBot does not implement equipment server commands:
 
 | Logical plan ID | Intended final touch name | Prim |
 | --- | --- | --- |
-| 79 | `!!equip_bg` | Panel background |
+| 79 | `""` (empty) | Panel background |
 | 80 | `Equipment.menu Weapon` | Weapon plate |
 | 81 | `Equipment.menu Armor` | Armor plate |
 | 82 | `Equipment.menu Accessory` | Accessory plate |
 
-Four `add` edits with those logical IDs, `uuid: null`, and **measured** root-relative transforms express a design; default stable mode blocks adding them to the existing 78-prim HUD. Only the separately approved reindex mode can execute them, with runtime scripts left stopped for migration. Do not execute an old geometry-only preflight or interpret consecutive link numbers as an insertion mechanism. Current artifacts retain `!!equip_weapon`, `!!equip_armor`, `!!equip_accessory` as temporary labels, **not inactive names**; changing them or enabling runtime routing requires separate approval and verified readback. For example, the Weapon edit has this deliberately unbound planning form:
+Four `add` edits with those logical IDs, `uuid: null`, and **measured** root-relative transforms express a design; default stable mode blocks adding them to the existing 78-prim HUD. Only the separately approved reindex mode can execute them, with runtime scripts left stopped for migration. Do not execute an old geometry-only preflight or interpret consecutive link numbers as an insertion mechanism. The approved names-only layout replaces the old `!!equip_*` labels; the operator confirms that the menu names route to the deployed server when running and touches are inert in standby. Those runtime claims are not established by this Java module or authorization to restart scripts. Empty background and menu names must be read back before any separately approved startup. For example, the Weapon edit has this deliberately unbound planning form:
 
 ```json
-{"action":"add","link":80,"uuid":null,"name":"!!equip_weapon",
+{"action":"add","link":80,"uuid":null,"name":"Equipment.menu Weapon",
  "position":null,"rotation":null,"scale":null,"shape":null,"faces":[],"text":null}
 ```
 
 It intentionally fails validation until measurements replace all required null transforms/scale. Analogous background/Armor/Accessory design entries use logical IDs 79/81/82. Category labels, hex outlines and honeycomb detailing can be baked into manually uploaded texture art. The example neither uploads textures nor applies geometry automatically.
 
-Preserve the identities/state of all 78 old prims, including popup prims formerly at 62..78. In reindex mode their link numbers may change and must be migrated. `Equipment.menu` and equipment item/texture state are proposed GPHUD-side contracts, not implemented server APIs. Runtime layout, minimization/fading and popup anchoring still require separate HUD work.
+Preserve the identities/state of all 78 old prims, including popup prims formerly at 62..78. In reindex mode their link numbers may change and must be migrated. `Equipment.menu` and equipment item/texture state remain GPHUD-side contracts, not APIs supplied by JSLBot. Runtime layout, minimization/fading and popup anchoring still require separate HUD work.
 
 A separately authorized disposable linkset control could observe the current grid's viewer ObjectLink behavior; it is not authorization to test on the HUD or a universal append guarantee. Reindex mode is a separately approved script-reference migration, never an automatic fallback or a claim of protected append. Rebuilding/delinking old children or using a separate equipment object remain different approaches requiring review.
 

@@ -166,6 +166,31 @@ class ReindexTest {
 			new Prims.Options(false,false,false,false,true,null)));
 		assertEquals(0,sim.captures);
 	}
+	@Test void emptyAndDottedEquipmentNamesValidatePreviewAndSurviveInsertionWithOtherUnnamedPrims() throws Exception {
+		Sim sim=new Sim(); var old=sim.scene.get(10);
+		sim.scene.set(10,prim(old.link(),old.uuid(),old.position(),"",old.description(),old.scale(),old.faces()));
+		var before=sim.snapshot();
+		var names=List.of("","Equipment.menu Weapon","Equipment.menu Armor","Equipment.menu Accessory");
+		var edits=new ArrayList<Layout.Edit>();
+		for (int i=0;i<4;i++) {
+			var e=additions().edits().get(i);
+			edits.add(new Layout.Edit(e.action(),e.link(),e.uuid(),names.get(i),e.description(),e.position(),
+				e.rotation(),e.scale(),e.shape(),e.faces(),e.text()));
+		}
+		var layout=Layout.parse(Layout.JSON.toJson(new Layout.Document(1,before.root(),edits)),Layout.Document.class);
+		assertEquals(4,Reindex.plan(before,layout).size());
+		var preview=sim.apply(before,layout,new Prims.Options(false,false,false,false,true,null));
+		assertTrue(preview.executionBlockers().isEmpty()); assertEquals(0,sim.captures);
+		var result=sim.apply(before,layout,execute(directory.resolve("approved-names.jsonl")));
+		Reindex.verify(before,result.snapshot(),result.migration().created().values());
+		for (int i=0;i<4;i++) {
+			int plan=79+i;
+			var binding=result.migration().bindings().stream().filter(b->Objects.equals(b.planLink(),plan)).findFirst().orElseThrow();
+			assertEquals(names.get(i),binding.name());
+		}
+		assertTrue(sim.scriptRunning(id(1),id(5001)));
+		assertTrue(sim.running.entrySet().stream().filter(e->!e.getKey().equals(Sim.key(id(1),id(5001)))).noneMatch(Map.Entry::getValue));
+	}
 	@Test void identifiedButUnlinkedRezFailureIsJournalledWithoutRetryOrResume() throws Exception {
 		Sim sim=new Sim(); sim.failRezAfterId=true; Path file=directory.resolve("rez-failed.jsonl");
 		assertThrows(IllegalStateException.class,()->sim.apply(sim.snapshot(),additions(),execute(file)));

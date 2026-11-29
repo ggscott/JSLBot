@@ -90,7 +90,7 @@ class PacketInventoryTest {
 		assertEquals("café",PrimTracking.string(PrimPackets.text("café").value));
 		assertThrows(IllegalArgumentException.class,()->PrimPackets.text("x".repeat(255)));
 	}
-	@Test void rezCoordinatesAreDirectCentersNotSurfaceIntersections() {
+	@Test void rezPacketPreservesRequestedRayCoordinatesWithoutClaimingObservedCenter() {
 		ObjectAdd packet=PrimPackets.rez(identity(),new Layout.Vec(130,139,902),new Layout.Rotation(0,0,0,1),
 			new Layout.Vec(.25,.25,.25),null);
 		ByteBuffer bytes=ByteBuffer.allocate(packet.size()); packet.writeBytes(bytes); bytes.flip();
@@ -99,6 +99,18 @@ class PacketInventoryTest {
 		assertEquals(0,decoded.bobjectdata.vrayendisintersection.value);
 		assertEquals(130,decoded.bobjectdata.vrayend.x); assertEquals(139,decoded.bobjectdata.vrayend.y);
 		assertEquals(902,decoded.bobjectdata.vrayend.z); assertEquals(.25,decoded.bobjectdata.vscale.z);
+	}
+	@Test void emptyAndEquipmentCommandNamesRoundTripAsExplicitObjectNameWrites() {
+		for (String name:List.of("","Equipment.menu Weapon","Equipment.menu Armor","Equipment.menu Accessory")) {
+			var edit=new Layout.Edit("update",1,LayoutTest.ROOT,name,null,null,null,null,null,null,null);
+			var packets=PrimPackets.edit(identity(),42,edit,null,6);
+			assertEquals(1,packets.size()); var packet=assertInstanceOf(ObjectName.class,packets.get(0));
+			ByteBuffer wire=ByteBuffer.allocate(packet.size()); packet.writeBytes(wire); wire.flip();
+			var decoded=new ObjectName(); decoded.readBytes(wire);
+			assertEquals(42,decoded.bobjectdata.get(0).vlocalid.value);
+			assertEquals(name,PrimTracking.string(decoded.bobjectdata.get(0).vname.value));
+			assertEquals(0,decoded.bobjectdata.get(0).vname.value[name.length()]);
+		}
 	}
 	@Test void negativeChannelRequestsPreserveUtf8WithinVariableOneLimit() {
 		String text="é".repeat(127);

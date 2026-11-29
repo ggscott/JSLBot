@@ -1457,19 +1457,27 @@ public class Prims extends Handler {
 		Connection connection=connection(); Regional region=connection.region();
 		Set<Integer> before=region.getObjects();
 		send(region,PrimPackets.rez(identity(),spec.position(),spec.rotation(),spec.scale(),spec.shape()));
-		await(()->{ connected(connection); return !newPrims(region,before,spec.position()).isEmpty(); },15000,
+		await(()->{ connected(connection); return !newPrims(region,before,spec).isEmpty(); },15000,
 		      "Rez not observed; do not retry blindly because a prim may have been created");
 		sleep(750); connected(connection);
-		List<ObjectData> candidates=newPrims(region,before,spec.position());
+		List<ObjectData> candidates=newPrims(region,before,spec);
 		if (candidates.size()!=1) { throw new IllegalStateException("Ambiguous rez result; inspect prims before continuing: "+
 			candidates.stream().map(p->p.fullid.toUUIDString()).toList()); }
 		ObjectData object=candidates.get(0); String uuid=object.fullid.toUUIDString();
 		editable(region,uuid); connected(connection);
-		if (identified!=null) {
-			if (!object.fullProperties.owner().equalsIgnoreCase(bot.getUUID().toUUIDString())) {
-				throw new IllegalStateException("Reindex rez candidate is not bot-owned: "+uuid+"; candidate was not labelled or linked");
+		if (!object.fullProperties.owner().equalsIgnoreCase(bot.getUUID().toUUIDString())) {
+			throw new IllegalStateException("Rez candidate is not bot-owned: "+uuid+"; candidate was not moved, labelled or linked");
+		}
+		if (identified!=null) { identified.accept(uuid); }
+		if (object.primState.pcode()!=9||object.primState.parentId()!=0||object.primState.attachmentState()!=0) {
+			throw new IllegalStateException("Rez candidate is no longer a standalone prim: "+uuid+"; no parameter writes sent");
+		}
+		if (!near(spec.position(),object.primState.position(),.001)) {
+			// ObjectAdd RayEnd is placement input, not a guaranteed center. Correct this new identity once.
+			Layout.Edit position=new Layout.Edit("update",1,uuid,null,null,spec.position(),null,null,null,null,null);
+			for (Message packet:PrimPackets.edit(identity(),object.id.value,position,object.primState,6)) {
+				connected(connection); sendChecked(region,packet,object,uuid);
 			}
-			identified.accept(uuid);
 		}
 		Layout.Edit label=new Layout.Edit("update",1,uuid,spec.name(),spec.description(),null,null,null,null,null,null);
 		for (Message packet: PrimPackets.edit(identity(),object.id.value,label,object.primState,6)) {
@@ -1478,7 +1486,7 @@ public class Prims extends Handler {
 		connected(connection);
 		refresh(region,List.of(object),spec);
 		connected(connection);
-		return new RezResult(false,uuid,"Prim rezzed and identity/name read back");
+		return new RezResult(false,uuid,"Prim rezzed and identity/parameters read back");
 	}
 	private static List<String> rezPropertyMismatches(Layout.Edit expected,ObjectData.Properties actual) {
 		List<String> result=new ArrayList<>();
@@ -1510,11 +1518,16 @@ public class Prims extends Handler {
 	private static void mismatch(List<String> result,String field,Object expected,Object observed) {
 		result.add(field+" expected="+Layout.JSON.toJson(expected)+" observed="+Layout.JSON.toJson(observed));
 	}
-	private List<ObjectData> newPrims(Regional region,Set<Integer> before,Layout.Vec position) {
+	private List<ObjectData> newPrims(Regional region,Set<Integer> before,Layout.Edit spec) {
 		List<ObjectData> result=new ArrayList<>();
+		Layout.Vec scale=spec.scale();
+		// Includes a rotated box's half-diagonal and OpenSim's default 0.5m-prim placement offset.
+		double radius=Math.max(.25,.5*Math.sqrt(scale.x()*scale.x()+scale.y()*scale.y()+scale.z()*scale.z()))+.1;
 		for (int id: region.getObjects()) {
 			ObjectData p=region.getObject(id); PrimTracking.State s=p.primState;
-			if (!before.contains(id)&&s!=null&&s.pcode()==9&&s.parentId()==0&&(s.flags()&2)!=0&&near(s.position(),position,.1)) {
+			if (!before.contains(id)&&s!=null&&s.pcode()==9&&s.parentId()==0&&s.attachmentState()==0&&(s.flags()&2)!=0&&
+			    Math.pow(s.position().x()-spec.position().x(),2)+Math.pow(s.position().y()-spec.position().y(),2)+
+			    Math.pow(s.position().z()-spec.position().z(),2)<=radius*radius) {
 				result.add(p);
 			}
 		}
@@ -1700,9 +1713,9 @@ public class Prims extends Handler {
 	private static boolean unlinkedRezCollision(ObjectData object,List<Layout.Edit> worlds) {
 		PrimTracking.State state=object.primState;
 		if (state!=null&&(state.pcode()!=9||state.parentId()!=0)) { return false; }
-		return worlds.stream().anyMatch(e->e.name()!=null&&(e.name().equals(object.name)||
+		return worlds.stream().anyMatch(e->e.name()!=null&&!e.name().isEmpty()&&(e.name().equals(object.name)||
 			object.fullProperties!=null&&e.name().equals(object.fullProperties.name()))||
-			e.description()!=null&&(e.description().equals(object.description)||
+			e.description()!=null&&!e.description().isEmpty()&&(e.description().equals(object.description)||
 			object.fullProperties!=null&&e.description().equals(object.fullProperties.description()))||
 			state!=null&&near(e.position(),state.position(),.1));
 	}

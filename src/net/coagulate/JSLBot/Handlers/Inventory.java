@@ -13,6 +13,7 @@ import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 import java.io.IOException;
 import java.util.*;
+import com.google.gson.GsonBuilder;
 
 import static java.util.logging.Level.SEVERE;
 
@@ -291,6 +292,21 @@ public class Inventory extends Handler implements Runnable {
 			System.out.println(map);
 			return "Dumped to console.";
 		}
+	}
+
+	private record CachedFolder(String uuid,String name,int type_default,String parent) {}
+	@Nonnull
+	@CmdHelp(description="List cached agent-owned folders with UUID, name, type_default and parent; no fetch or writes")
+	public String inventoryFoldersCommand(final CommandEvent event) {
+		List<CachedFolder> folders;
+		boolean complete;
+		synchronized(inventory) {
+			folders=inventory.values().stream().filter(a->a instanceof InventoryCategory).map(a->(InventoryCategory)a)
+				.filter(c->bot.getUUID().equals(c.agentid)).sorted(Comparator.comparing(c->c.id.toUUIDString()))
+				.map(c->new CachedFolder(c.id.toUUIDString(),c.name,c.type,c.parentid==null?null:c.parentid.toUUIDString())).toList();
+			complete=inventorycomplete;
+		}
+		return new GsonBuilder().serializeNulls().create().toJson(Map.of("complete",complete,"folders",folders));
 	}
 	
 	@Nonnull

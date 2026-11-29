@@ -9,6 +9,38 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.*;
 
 class InventoryUUIDTest {
+	@Test void folderCommandListsOnlyCachedAgentCategoriesWithCompleteMetadataAndNoRequests() throws Exception {
+		LLCATruster.doNotUse();
+		String owner="11111111-1111-1111-1111-111111111111",parent="22222222-2222-2222-2222-222222222222";
+		String folder="33333333-3333-3333-3333-333333333333",other="44444444-4444-4444-4444-444444444444";
+		Configuration config=new TransientConfiguration(); config.put("firstname","Offline"); config.put("lastname","Folders");
+		config.put("handlers","CnC,Inventory"); config.put("CnC.authoriser","DenyAll");
+		JSLBot bot=new JSLBot(config) {
+			@Override public LLUUID getUUID() { return new LLUUID(owner); }
+			@Override public Regional getRegional() { throw new AssertionError("Cached listing must not access a grid"); }
+		};
+		var prepare=Brain.class.getDeclaredMethod("prepare"); prepare.setAccessible(true); prepare.invoke(bot.brain());
+		assertTrue(bot.brain().getCommands().contains("inventoryfolderscommand"));
+		Inventory inventory=new Inventory(bot,config) {
+			@Override protected LLSDMap requestPrimFolder(LLUUID id) { throw new AssertionError("No folder fetch"); }
+			@Override protected LLSDMap requestPrimItem(LLUUID id) { throw new AssertionError("No item fetch"); }
+		};
+		var empty=com.google.gson.JsonParser.parseString(inventory.inventoryFoldersCommand(null)).getAsJsonObject();
+		assertFalse(empty.get("complete").getAsBoolean()); assertEquals(0,empty.getAsJsonArray("folders").size());
+		var objects=category(parent,owner,owner,"Objects"); objects.put("type_default",new LLSDInteger(6));
+		inventory.readInventoryResponse(folderReply(parent,List.of(objectMetadata(owner,owner)),
+			List.of(objects,category(folder,parent,owner,"Backups \"safe\""),category(other,parent,other,"Foreign"))));
+		String first=inventory.inventoryFoldersCommand(null);
+		var result=com.google.gson.JsonParser.parseString(first).getAsJsonObject().getAsJsonArray("folders");
+		assertEquals(2,result.size(),"No items or foreign categories");
+		var item=result.get(0).getAsJsonObject();
+		assertEquals(java.util.Set.of("uuid","name","type_default","parent"),item.keySet());
+		assertEquals(parent,item.get("uuid").getAsString()); assertEquals(6,item.get("type_default").getAsInt());
+		var backup=result.get(1).getAsJsonObject();
+		assertEquals(folder,backup.get("uuid").getAsString()); assertEquals(parent,backup.get("parent").getAsString());
+		assertEquals(-1,backup.get("type_default").getAsInt()); assertEquals("Backups \"safe\"",backup.get("name").getAsString());
+		assertEquals(first,inventory.inventoryFoldersCommand(null),"Listing does not change the cache");
+	}
 	static LLSDMap folderReply(String id,List<LLSDMap> items,List<LLSDMap> categories) {
 		LLSDMap response=new LLSDMap(),folder=new LLSDMap(); LLSDArray folders=new LLSDArray(),data=new LLSDArray(),children=new LLSDArray();
 		items.forEach(data::add); categories.forEach(children::add);
