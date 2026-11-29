@@ -57,6 +57,11 @@ class InventoryUUIDTest {
 		assertEquals("delivered",inventory.refreshPrimItem(new LLUUID(id)).name());
 		assertTrue(inventory.inventoryDetailCommand(null,id).contains("delivered"));
 		inventory.refreshPrimItem(new LLUUID(id)); assertEquals(4,inventory.calls);
+		inventory.item.put("asset_id",new LLSDUUID(new LLUUID()));
+		var hidden=inventory.refreshPrimItem(new LLUUID(id));
+		assertEquals(new LLUUID().toUUIDString(),hidden.asset());
+		assertEquals(new LLUUID(id).toUUIDString(),hidden.id());
+		assertDoesNotThrow(()->net.coagulate.JSLBot.Prims.InventoryHandoff.editableObject(hidden,id));
 		inventory.item=null;
 		assertThrows(Inventory.ItemUnavailableException.class,()->inventory.refreshPrimItem(new LLUUID(id)));
 		inventory.item=objectMetadata(id,id); inventory.changeSession=true;

@@ -17,7 +17,8 @@ public final class InventoryHandoff {
 		    (item.inventoryType()!=6&&item.inventoryType()!=17)||(item.ownerMask()&item.baseMask()&0x4000)==0) {
 			throw new IllegalArgumentException("A bot-owned, modifiable inventory object is required");
 		}
-		id(item.id()); id(item.asset());
+		// Delivery and RezSingleAttachmentFromInv use item identity; asset IDs may be hidden.
+		id(item.id());
 	}
 	public static String attachmentItem(String values) {
 		String result=null;

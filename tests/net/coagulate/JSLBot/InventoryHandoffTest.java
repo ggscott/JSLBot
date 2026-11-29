@@ -16,8 +16,12 @@ class InventoryHandoffTest {
 	static final String OFFER="BBBBBBBB-1111-2222-3333-444444444444";
 	static final String FOLDER="CCCCCCCC-1111-2222-3333-444444444444";
 	static final String COPY="DDDDDDDD-1111-2222-3333-444444444444";
+	static final String HIDDEN_ASSET="00000000-0000-0000-0000-000000000000";
 	static TaskInventory.Item item(String owner,int mask) {
-		return new TaskInventory.Item(ITEM,FOLDER,ITEM,owner,owner,ITEM,mask,mask,0,0,mask,false,
+		return item(owner,mask,ITEM);
+	}
+	static TaskInventory.Item item(String owner,int mask,String asset) {
+		return new TaskInventory.Item(ITEM,FOLDER,asset,owner,owner,ITEM,mask,mask,0,0,mask,false,
 			6,6,0,0,0,"HUD copy","Editable working copy",1);
 	}
 	static ImprovedInstantMessage offer(int dialog) {
@@ -137,6 +141,26 @@ class InventoryHandoffTest {
 		assertThrows(IllegalStateException.class,()->offers.selected(OFFER,ITEM,COPY,region,1));
 		assertThrows(IllegalStateException.class,()->offers.selected(OFFER,ITEM,HudReadTest.ROOT,region,16*60*1000));
 	}
+	@Test void hiddenAssetDoesNotInvalidateConfirmedDeliveryOrIndependentItemRefresh() throws Exception {
+		Fixture f=fixture(); f.bot.inventory.object=item(HudReadTest.WEARER,0xe000,HIDDEN_ASSET);
+		f.service.improvedInstantMessageUDPImmediate(new UDPEvent(f.bot,f.bot.region,offer(4),"ImprovedInstantMessage"));
+		assertTrue(f.service.acceptInventory(OFFER,ITEM,FOLDER,true,true).contains("HUD copy"));
+		assertEquals("delivered",f.service.pendingInventoryOffers().get(0).status());
+		TaskInventory.Item refreshed=f.service.inventoryObject(ITEM);
+		assertEquals(ITEM,refreshed.id()); assertEquals(HIDDEN_ASSET,refreshed.asset());
+		assertEquals(2,f.bot.inventory.queries);
+		assertEquals(1,f.service.sent.size()); assertInstanceOf(ImprovedInstantMessage.class,f.service.sent.get(0));
+		assertThrows(IllegalStateException.class,()->f.service.acceptInventory(OFFER,ITEM,FOLDER,true,true));
+	}
+	@Test void hiddenAssetAttachUsesItemIdentityAndPreservesExistingHud() throws Exception {
+		Fixture f=fixture(); f.bot.inventory.object=item(HudReadTest.WEARER,0xe000,HIDDEN_ASSET);
+		assertTrue(f.service.attachInventory(ITEM,37,true,true,false).contains("Attachment verified"));
+		var packet=(RezSingleAttachmentFromInv)f.service.sent.stream().filter(m->m instanceof RezSingleAttachmentFromInv).findFirst().orElseThrow();
+		assertEquals(ITEM,packet.bobjectdata.vitemid.toUUIDString());
+		assertEquals(37|0x80,packet.bobjectdata.vattachmentpt.value&255);
+		assertTrue(f.bot.region.hasObject(42)); assertTrue(f.bot.region.hasObject(88));
+		assertFalse(f.service.sent.stream().anyMatch(m->m instanceof ObjectDetach));
+	}
 	@Test void attachRejectsOccupiedUnsafeMissingForeignAndUnconfirmedCopiesWithoutDetach() throws Exception {
 		Fixture f=fixture();
 		assertThrows(IllegalArgumentException.class,()->f.service.attachInventory(ITEM,38,true,true,false));
@@ -144,7 +168,9 @@ class InventoryHandoffTest {
 		assertThrows(IllegalArgumentException.class,()->f.service.attachInventory(ITEM,37,true,false,false));
 		f.bot.inventory.unavailable=true;
 		assertThrows(IOException.class,()->f.service.attachInventory(ITEM,37,true,true,false));
-		f.bot.inventory.unavailable=false; f.bot.inventory.object=item(HudReadTest.OWNER,0xe000);
+		f.bot.inventory.unavailable=false; f.bot.inventory.object=item(HudReadTest.OWNER,0xe000,HIDDEN_ASSET);
+		assertThrows(IllegalArgumentException.class,()->f.service.attachInventory(ITEM,37,true,true,false));
+		f.bot.inventory.object=item(HudReadTest.WEARER,0x8000,HIDDEN_ASSET);
 		assertThrows(IllegalArgumentException.class,()->f.service.attachInventory(ITEM,37,true,true,false));
 		assertFalse(f.service.sent.stream().anyMatch(m->m instanceof RezSingleAttachmentFromInv||m instanceof ObjectDetach));
 	}
