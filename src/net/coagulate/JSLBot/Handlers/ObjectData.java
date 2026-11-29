@@ -17,6 +17,13 @@ import javax.annotation.Nullable;
  */
 
 public class ObjectData {
+	public volatile net.coagulate.JSLBot.Prims.PrimTracking.State primState;
+	public volatile long propertiesAt;
+	public volatile long completePrimAt;
+	public volatile int ownerMask;
+	public volatile int groupMask;
+	public volatile int everyoneMask;
+	public volatile String primError;
 	public final     JSLBot    bot;
 	@Nonnull public  U32       id;
 	@Nullable public LLUUID    fullid;

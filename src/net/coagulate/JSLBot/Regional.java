@@ -113,7 +113,9 @@ public class Regional {
 	 */
 	@Nonnull
 	public Set<Integer> getObjects() {
-		return objects.keySet();
+		synchronized(objects) {
+			return Set.copyOf(objects.keySet());
+		}
 	}
 	
 	public void setCoarseAgentLocations(final Map<LLUUID,LLVector3> locmap) {

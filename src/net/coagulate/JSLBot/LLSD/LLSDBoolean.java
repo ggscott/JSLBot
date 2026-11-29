@@ -21,7 +21,7 @@ public class LLSDBoolean extends Atomic {
 		// hmm
 		final String v=item.getTextContent();
 		if ("0".equals(v)) {
-			value=true;
+			value=false;
 			return;
 		}
 		if ("true".equalsIgnoreCase(v)) {
@@ -29,7 +29,7 @@ public class LLSDBoolean extends Atomic {
 			return;
 		}
 		if ("1".equals(v)) {
-			value=false;
+			value=true;
 			return;
 		}
 		if ("false".equalsIgnoreCase(v)) {

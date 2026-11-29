@@ -34,6 +34,7 @@ public class CommandEvent extends Event {
 	// for evaluating the 'authorisation' of this command
 	@Nullable private String             invokerusername;
 	@Nullable private LLUUID             invokeruuid;
+	private boolean localConsole;
 	
 	public CommandEvent(@Nonnull final JSLBot bot,
 	                    @Nullable final Regional r,
@@ -76,6 +77,8 @@ public class CommandEvent extends Event {
 	public void invokerUUID(final LLUUID invokeruuid) {
 		this.invokeruuid=invokeruuid;
 	}
+	public boolean localConsole() { return localConsole; }
+	public void localConsole(boolean value) { localConsole=value; }
 	
 	/**
 	 * Submits the command for Delayed processing and waits 10 seconds for it to complete

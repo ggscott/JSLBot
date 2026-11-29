@@ -13,6 +13,8 @@ import java.net.MalformedURLException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Scanner;
+import java.net.URI;
+import java.util.Objects;
 import java.util.logging.Logger;
 
 import static java.util.logging.Level.SEVERE;
@@ -122,6 +124,7 @@ public final class CAPS extends Thread {
 			connection.setRequestMethod("POST");
 			connection.setDoOutput(true);
 		}
+		connection.setConnectTimeout(15000);
 		connection.setReadTimeout(15000);
 		connection.setRequestProperty("Content-Type","application/llsd+xml");
 		connection.setRequestProperty("charset","utf-8");
@@ -219,6 +222,52 @@ public final class CAPS extends Thread {
 		}
 		final String cap=rawcap.toString();
 		return invokeXML(cap+appendtocap,content);
+	}
+
+	/** Upload script source only to a one-shot uploader negotiated by this region's capability. */
+	public LLSDMap uploadScript(final String capname,final LLSDMap request,final byte[] source) throws IOException {
+		if (!"UpdateScriptTask".equals(capname)&&!"NewFileAgentInventory".equals(capname)) {
+			throw new IllegalArgumentException("Only script capabilities are supported here");
+		}
+		if (source.length==0||source.length>1_000_000) { throw new IllegalArgumentException("Invalid script source size"); }
+		Atomic raw=capabilities().get(capname);
+		if (raw==null) { throw new IOException("Unknown CAPS "+capname); }
+		LLSDMap response=invokeCAPS(capname,"",new LLSD(request));
+		if (response==null) { throw new IOException("Empty script CAPS response"); }
+		return finishScriptUpload(capname,URI.create(raw.toString()),response,source);
+	}
+	static LLSDMap finishScriptUpload(String capname,URI endpoint,LLSDMap response,byte[] source) throws IOException {
+		if (!"upload".equals(response.get("state")==null?null:response.get("state").toString())||
+		    response.get("uploader")==null) { throw new IOException("Script upload negotiation failed"); }
+		if (response.get("upload_price")!=null&&
+		    (!(response.get("upload_price") instanceof LLSDInteger price)||price.get()!=0)) {
+			throw new IOException("Paid script uploads are not authorized");
+		}
+		URI uploader=URI.create(response.get("uploader").toString());
+		if (!Objects.equals(endpoint.getScheme(),uploader.getScheme())||
+		    !Objects.equals(endpoint.getHost(),uploader.getHost())||endpoint.getPort()!=uploader.getPort()||
+		    uploader.getUserInfo()!=null||!("http".equals(uploader.getScheme())||"https".equals(uploader.getScheme()))) {
+			throw new IOException("Uploader must have the negotiated HTTP(S) CAPS origin");
+		}
+		HttpURLConnection connection=(HttpURLConnection)uploader.toURL().openConnection();
+		connection.setInstanceFollowRedirects(false); connection.setConnectTimeout(15000); connection.setReadTimeout(30000);
+		connection.setRequestMethod("POST"); connection.setDoOutput(true); connection.setUseCaches(false);
+		connection.setRequestProperty("Content-Type","application/octet-stream"); connection.setFixedLengthStreamingMode(source.length);
+		try {
+			try (var out=connection.getOutputStream()) { out.write(source); }
+			if (connection.getResponseCode()!=200) { throw new IOException("Script uploader HTTP "+connection.getResponseCode()); }
+			byte[] bytes;
+			try (var in=connection.getInputStream()) { bytes=in.readNBytes(1_000_001); }
+			if (bytes.length>1_000_000) { throw new IOException("Oversized script upload response"); }
+			LLSDMap result=(LLSDMap)new LLSD(new String(bytes,StandardCharsets.UTF_8)).getFirst();
+			if (!"complete".equals(result.get("state")==null?null:result.get("state").toString())) {
+				throw new IOException("Script upload failed: "+result.toXML());
+			}
+			if ("UpdateScriptTask".equals(capname)&&(!(result.get("compiled") instanceof LLSDBoolean compiled)||!compiled.get())) {
+				throw new IOException("Script compilation failed: "+result.toXML());
+			}
+			return result;
+		} finally { connection.disconnect(); }
 	}
 	
 	@Nonnull

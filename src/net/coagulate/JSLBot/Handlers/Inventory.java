@@ -117,6 +117,7 @@ public class Inventory extends Handler implements Runnable {
 				final int invType=((LLSDInteger)(item.get("inv_type"))).get();
 				final String desc=item.get("desc").toString();
 				processItem(itemId,parentId,name,assetId,type,invType,desc);
+				inventoryFind(itemId).metadata=item;
 			}
 			@Nonnull final LLSDArray innercategories=(LLSDArray)innermap.get("categories");
 			if (debugqueries) {
@@ -361,6 +362,7 @@ public class Inventory extends Handler implements Runnable {
 	}
 	
 	public static class InventoryItem extends InventoryAtom {
+		public volatile LLSDMap metadata;
 		final LLUUID id;
 		final LLUUID parent;
 		final String name;
@@ -385,7 +387,49 @@ public class Inventory extends Handler implements Runnable {
 			this.invtype=invtype;
 		}
 	}
+
+		public net.coagulate.JSLBot.Prims.TaskInventory.Item primItem(LLUUID id) throws IOException {
+			InventoryItem item=inventoryFind(id);
+			if (item==null||item.metadata==null) {
+				LLSDMap request=new LLSDMap(),entry=new LLSDMap();
+				entry.put("item_id",new LLSDUUID(id)); entry.put("owner_id",new LLSDUUID(bot.getUUID()));
+				LLSDArray items=new LLSDArray(); items.add(entry); request.put("items",items);
+				LLSDMap reply=bot.getCAPS().invokeCAPS("FetchInventory2","",new LLSD(request));
+				if (reply==null||!(reply.get("items") instanceof LLSDArray found)||found.get().size()!=1) {
+					throw new IOException("Agent inventory item unavailable");
+				}
+				LLSDMap data=(LLSDMap)found.get().get(0);
+				processItem(id,((LLSDUUID)data.get("parent_id")).toLLUUID(),data.get("name").toString(),
+				            ((LLSDUUID)data.get("asset_id")).toLLUUID(),((LLSDInteger)data.get("type")).get(),
+				            ((LLSDInteger)data.get("inv_type")).get(),data.get("desc").toString());
+				item=inventoryFind(id); item.metadata=data;
+			}
+			LLSDMap data=item.metadata,p=(LLSDMap)data.get("permissions"),sale=(LLSDMap)data.get("sale_info");
+			if (p==null||sale==null) { throw new IOException("Agent inventory permission/sale metadata missing"); }
+			return new net.coagulate.JSLBot.Prims.TaskInventory.Item(id.toUUIDString(),item.parent.toUUIDString(),
+			       item.assetid.toUUIDString(),primUUID(p,"creator_id"),primUUID(p,"owner_id"),
+			       primUUID(p,"group_id"),integer(p,"base_mask"),integer(p,"owner_mask"),integer(p,"group_mask"),
+			       integer(p,"everyone_mask"),integer(p,"next_owner_mask"),
+			       p.get("is_owner_group") instanceof LLSDBoolean b&&b.get(),item.type,item.invtype,integer(data,"flags"),
+			       integer(sale,"sale_type"),integer(sale,"sale_price"),item.name,item.desc,integer(data,"created_at"));
+		}
+		private static int integer(LLSDMap map,String key) throws IOException {
+			if (!(map.get(key) instanceof LLSDInteger value)) { throw new IOException("Inventory metadata missing "+key); }
+			return value.get();
+		}
+	private static String primUUID(LLSDMap map,String key) throws IOException {
+		if (!(map.get(key) instanceof LLSDUUID value)) { throw new IOException("Inventory metadata missing UUID "+key); }
+		return value.toLLUUID().toUUIDString();
+	}
 	
+	public LLUUID folderForType(int type) {
+		if (!inventorycomplete) { throw new IllegalStateException("Inventory download incomplete"); }
+		synchronized(inventory) {
+			return inventory.values().stream().filter(a->a instanceof InventoryCategory)
+			                .map(a->(InventoryCategory)a).filter(c->c.type==type).map(c->c.id).findFirst()
+			                .orElseThrow(()->new IllegalArgumentException("Inventory folder type "+type+" unavailable"));
+		}
+	}
 	public static class InventoryCategory extends InventoryAtom {
 		public final int    type;
 		public final LLUUID agentid;

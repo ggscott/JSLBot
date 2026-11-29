@@ -1,0 +1,76 @@
+package net.coagulate.JSLBot.Prims;
+
+import java.util.*;
+
+/** Bounded assembly of read-only helper replies; never used as a command channel. */
+public final class Capture {
+	public record Probe(int link,String uuid,String name,String description,Layout.Vec position,
+	                    Layout.Rotation rotation,Layout.Vec scale,int faceCount,List<Layout.Face> faces,Layout.Text text) {}
+	public record Meta(String root,String wearer,int attachmentPoint,int count) {}
+	private final String root,token;
+	private final Map<Integer,Map<Integer,String>> chunks=new HashMap<>();
+	private final Map<Integer,Integer> sizes=new HashMap<>();
+	private Meta meta;
+	private String error;
+	private int bytes;
+	public Capture(String root,String token) { this.root=Layout.uuid(root); this.token=token; }
+	public synchronized boolean accept(String source,String message) {
+		if (!root.equalsIgnoreCase(source)||!message.startsWith("JSLPRIM|"+token+"|")) { return false; }
+		try {
+			String[] parts=message.split("\\|",7);
+			if ("meta".equals(parts[2])) {
+				Meta received=Layout.parse(message.substring(("JSLPRIM|"+token+"|meta|").length()),Meta.class);
+				if (!root.equals(received.root)||received.count<1||received.count>256) {
+					throw new IllegalArgumentException("Invalid helper root/count");
+				}
+				if (meta!=null&&!meta.equals(received)) { throw new IllegalArgumentException("Changed helper metadata"); }
+				meta=received;
+			} else if ("data".equals(parts[2])) {
+				int link=Integer.parseInt(parts[3]),part=Integer.parseInt(parts[4]),total=Integer.parseInt(parts[5]);
+				if (link<1||link>256||total<1||total>64||part<0||part>=total||parts.length!=7) {
+					throw new IllegalArgumentException("Invalid capture chunk");
+				}
+				Integer existing=sizes.putIfAbsent(link,total);
+				if (existing!=null&&existing!=total) { throw new IllegalArgumentException("Changed chunk count"); }
+				String old=chunks.computeIfAbsent(link,k->new HashMap<>()).putIfAbsent(part,parts[6]);
+				if (old!=null&&!old.equals(parts[6])) { throw new IllegalArgumentException("Conflicting duplicate chunk"); }
+				if (old==null) { bytes+=parts[6].length(); }
+				if (bytes>2_000_000) { throw new IllegalArgumentException("Capture exceeds size limit"); }
+			} else { throw new IllegalArgumentException("Unknown capture reply"); }
+		} catch (RuntimeException e) { error=e.getMessage(); }
+		notifyAll(); return true;
+	}
+	public synchronized List<Probe> await(long timeoutMillis) {
+		long deadline=System.nanoTime()+timeoutMillis*1_000_000;
+		while (!complete()&&error==null) {
+			long left=deadline-System.nanoTime();
+			if (left<=0) {
+				throw new IllegalStateException("Incomplete HUD capture: received "+chunks.size()+" prims; "+
+				                               "explicitly install the read-only helper, expand the HUD and retry");
+			}
+			try { wait(Math.max(1,left/1_000_000)); }
+			catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IllegalStateException("Capture interrupted",e); }
+		}
+		if (error!=null) { throw new IllegalStateException(error); }
+		List<Probe> result=new ArrayList<>(); Set<String> uuids=new HashSet<>();
+		for (int link=1;link<=meta.count;link++) {
+			StringBuilder json=new StringBuilder();
+			for (int part=0;part<sizes.get(link);part++) { json.append(chunks.get(link).get(part)); }
+			Probe p=Layout.parse(json.toString(),Probe.class);
+			Layout.uuid(p.uuid);
+			if (p.link!=link||!uuids.add(p.uuid)||link==1&&!p.uuid.equals(root)) {
+				throw new IllegalStateException("Invalid UUID/link map");
+			}
+			result.add(p);
+		}
+		return List.copyOf(result);
+	}
+	private boolean complete() {
+		if (meta==null||chunks.size()!=meta.count) { return false; }
+		for (int link=1;link<=meta.count;link++) {
+			if (!chunks.containsKey(link)||chunks.get(link).size()!=sizes.get(link)) { return false; }
+		}
+		return true;
+	}
+	public synchronized Meta metadata() { return meta; }
+}

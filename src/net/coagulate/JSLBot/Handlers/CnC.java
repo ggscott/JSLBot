@@ -179,6 +179,13 @@ public class CnC extends Handler {
 	                        @Nonnull String message,
 	                        @Nullable final String prefix,
 	                        final boolean bypassAuth) {
+		runCommandsInternal(from,source,message,prefix,bypassAuth,false);
+	}
+	public void runLocalCommands(final String message) {
+		runCommandsInternal("Local Console Input",null,message,null,true,true);
+	}
+	private void runCommandsInternal(final String from,@Nullable final LLUUID source,@Nonnull String message,
+	                                 @Nullable final String prefix,final boolean bypassAuth,final boolean localConsole) {
 		boolean prefixok=prefix==null||prefix.isEmpty();
 		if (!prefixok) {
 			if (message.startsWith(prefix)) {
@@ -197,6 +204,7 @@ public class CnC extends Handler {
 			@Nullable final CommandEvent command=new CommandEvent(bot,bot.getRegional(),keyword,params,source);
 			command.invokerUsername(from);
 			command.invokerUUID(source);
+			command.localConsole(localConsole);
 			if (bypassAuth) {
 				response=null;
 			} else {

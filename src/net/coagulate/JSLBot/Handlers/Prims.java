@@ -1,0 +1,946 @@
+package net.coagulate.JSLBot.Handlers;
+
+import net.coagulate.JSLBot.*;
+import net.coagulate.JSLBot.JSLBot.CmdHelp;
+import net.coagulate.JSLBot.JSLBot.Param;
+import net.coagulate.JSLBot.Packets.Message;
+import net.coagulate.JSLBot.Packets.Messages.*;
+import net.coagulate.JSLBot.Packets.Types.*;
+import net.coagulate.JSLBot.Prims.*;
+
+import java.nio.file.*;
+import java.io.IOException;
+import java.util.*;
+import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
+import java.util.concurrent.ThreadLocalRandom;
+import java.nio.charset.StandardCharsets;
+import net.coagulate.JSLBot.LLSD.*;
+
+/** Local Java API and command adapter for measured, explicitly authorized prim work. */
+public class Prims extends Handler {
+	private final Map<String,Capture> captures=new ConcurrentHashMap<>();
+	private final Object sendLock=new Object();
+	private final long spacingMillis;
+	private final long captureTimeoutMillis;
+	private long nextSend;
+	private static final class TaskRequest {
+		final Regional region;
+		volatile boolean received;
+		volatile String filename;
+		TaskRequest(Regional region) { this.region=region; }
+	}
+	private record Download(Regional region,TaskInventory.Transfer transfer) {}
+	private static final class ScriptReply {
+		final Regional region;
+		volatile Boolean running;
+		ScriptReply(Regional region) { this.region=region; }
+	}
+	private final Map<String,TaskRequest> taskRequests=new ConcurrentHashMap<>();
+	private final Map<Long,Download> downloads=new ConcurrentHashMap<>();
+	private final Map<String,ScriptReply> scriptReplies=new ConcurrentHashMap<>();
+	private static final class TextReply {
+		final String root;
+		final Regional region;
+		volatile String result;
+		TextReply(String root,Regional region) { this.root=root; this.region=region; }
+	}
+	private final Map<String,TextReply> textReplies=new ConcurrentHashMap<>();
+	private final ThreadLocal<String> operationSession=new ThreadLocal<>();
+	public record Options(boolean execute,boolean confirmTopology,boolean confirmDelete,boolean pauseScripts) {
+		public static Options preview() { return new Options(false,false,false,false); }
+	}
+	public record ApplyResult(boolean preview,List<Layout.Change> changes,Layout.Snapshot snapshot,List<String> requiredConfirmations) {}
+	public record RezResult(boolean preview,String uuid,String result) {}
+	private record Paused(String prim,String item) {}
+	public Prims(JSLBot bot,Configuration config) {
+		super(bot,config);
+		spacingMillis=Long.parseLong(config.get("spacingMillis","200"));
+		if (spacingMillis<100||spacingMillis>10000) { throw new IllegalArgumentException("Prim pacing must be 100..10000 ms"); }
+		captureTimeoutMillis=Long.parseLong(config.get("captureTimeoutMillis","180000"));
+		if (captureTimeoutMillis<1000||captureTimeoutMillis>900000) {
+			throw new IllegalArgumentException("Capture timeout must be 1000..900000 ms");
+		}
+	}
+	public ObjectData resolve(Regional region,String selector) {
+		Objects.requireNonNull(selector,"Supply a prim selector");
+		List<ObjectData> matches=new ArrayList<>();
+		for (int id: region.getObjects()) {
+			ObjectData p=region.getObject(id);
+			if (p.fullid==null||p.agent) { continue; }
+			if (selector.equalsIgnoreCase(p.fullid.toUUIDString())||
+			    selector.equals("local:"+Integer.toUnsignedString(id))||
+			    selector.equals("name:"+p.name)) { matches.add(p); }
+		}
+		if (matches.size()!=1) {
+			throw new IllegalArgumentException("Selector matched "+matches.size()+" prims; use exact name:, local:, or UUID");
+		}
+		return matches.get(0);
+	}
+	public List<Map<String,Object>> discoverHUDs() {
+		Regional region=bot.getRegional();
+		ObjectData avatar=region.getObject(bot.getUUID());
+		if (avatar==null) { throw new IllegalStateException("Bot avatar update unavailable; wait for normal login/auto-attachment"); }
+		List<Map<String,Object>> result=new ArrayList<>();
+		for (int id: region.getObjects()) {
+			ObjectData p=region.getObject(id);
+			PrimTracking.State s=p.primState;
+			if (s==null||s.parentId()!=avatar.id.value) { continue; }
+			int point=attachmentPoint(s.attachmentState());
+			if (point>=31&&point<=38) {
+				Map<String,Object> row=new LinkedHashMap<>();
+				row.put("uuid",s.uuid()); row.put("localId",Integer.toUnsignedLong(id));
+				row.put("name",p.name==null?"<unknown; refresh properties>":p.name); row.put("attachmentPoint",point);
+				result.add(Map.copyOf(row));
+			}
+		}
+		return List.copyOf(result);
+	}
+	public Layout.Snapshot captureHUD(String selector,String runtimeState) {
+		Regional region=bot.getRegional();
+		String session=bot.getSession().toUUIDString();
+		if (selector==null) {
+			List<Map<String,Object>> huds=discoverHUDs();
+			if (huds.size()!=1) { throw new IllegalArgumentException("Found "+huds.size()+" worn HUDs; choose a UUID from hudDiscover"); }
+			selector=huds.get(0).get("uuid").toString();
+		}
+		ObjectData root=resolve(region,selector);
+		if (root.primState==null) { refresh(region,List.of(root)); }
+		ObjectData avatar=region.getObject(bot.getUUID());
+		boolean attached=root.primState.parentId()!=0;
+		if (attached&&(avatar==null||root.primState.parentId()!=avatar.id.value)) {
+			throw new IllegalArgumentException("Only the bot avatar's own attachment is available for HUD interrogation");
+		}
+		String rootId=root.fullid.toUUIDString(),token=UUID.randomUUID().toString();
+		Capture capture=new Capture(rootId,token);
+		if (captures.putIfAbsent(rootId,capture)!=null) { throw new IllegalStateException("Capture already in progress"); }
+		try {
+			ChatFromViewer request=new ChatFromViewer(bot);
+			request.bchatdata.vchannel=new S32(-782190); request.bchatdata.vtype=new U8(1);
+			request.bchatdata.vmessage=new Variable2("JSLPRIM|"+token+"|capture|"+rootId);
+			send(region,request);
+			List<Capture.Probe> probes=capture.await(captureTimeoutMillis);
+			Capture.Meta meta=capture.metadata();
+			if (!meta.wearer().equals(bot.getUUID().toUUIDString())) {
+				throw new IllegalStateException("Capture helper is not bound to the bot account");
+			}
+			List<ObjectData> objects=new ArrayList<>();
+			for (Capture.Probe p: probes) { objects.add(resolve(region,p.uuid())); }
+			refresh(region,objects);
+			List<Layout.Prim> prims=new ArrayList<>();
+			for (int i=0;i<probes.size();i++) {
+				Capture.Probe p=probes.get(i); ObjectData object=objects.get(i); PrimTracking.State s=object.primState;
+				if (s==null) { throw new IllegalStateException("Unknown complete state for "+p.uuid()+": "+object.primError); }
+				if (i>0&&s.parentId()!=root.id.value) { throw new IllegalStateException("Linkset changed during capture"); }
+				prims.add(new Layout.Prim(p.link(),p.uuid(),Integer.toUnsignedLong(object.id.value),p.name(),p.description(),
+				          p.position(),p.rotation(),p.scale(),s.shape(),p.faceCount(),p.faces(),p.text(),s.textureEntry(),s.mediaUrl()));
+			}
+			Set<String> observed=new HashSet<>(Set.of(rootId));
+			for (int id: region.getObjects()) {
+				ObjectData child=region.getObject(id);
+				if (child.fullid!=null&&child.parentid.value==root.id.value) { observed.add(child.fullid.toUUIDString()); }
+			}
+			Set<String> measured=new HashSet<>();
+			for (Capture.Probe p: probes) { measured.add(p.uuid()); }
+			if (!observed.equals(measured)||root.primState.parentId()!=(attached?avatar.id.value:0)||
+			    meta.attachmentPoint()!=(attached?attachmentPoint(root.primState.attachmentState()):0)) {
+				throw new IllegalStateException("Linkset membership/attachment state changed or is incomplete; recapture after updates settle");
+			}
+			if (bot.getRegional()!=region||!session.equals(bot.getSession().toUUIDString())||
+			    resolve(region,rootId)!=root) { throw new IllegalStateException("Connection/identity changed during capture"); }
+			return new Layout.Snapshot(1,rootId,attached?meta.wearer():null,meta.attachmentPoint(),region.handle(),
+			                           Objects.requireNonNullElse(runtimeState,"expanded"),System.currentTimeMillis(),prims.size(),prims);
+		} finally { captures.remove(rootId,capture); }
+	}
+	private static int attachmentPoint(int state) { return ((state&0xf0)>>4)|((state&15)<<4); }
+	public void chatFromSimulatorUDPImmediate(UDPEvent event) {
+		ChatFromSimulator data=(ChatFromSimulator)event.body();
+		String message=PrimTracking.string(data.bchatdata.vmessage.value);
+		if (message.startsWith("JSLPRIMWRITE|")) {
+			String[] fields=message.split("\\|",3);
+			TextReply pending=fields.length==3?textReplies.get(fields[1]):null;
+			if (pending!=null&&pending.region==event.region()&&pending.root.equals(data.bchatdata.vsourceid.toUUIDString())) {
+				pending.result=fields[2];
+			}
+			return;
+		}
+		Capture capture=captures.get(data.bchatdata.vsourceid.toUUIDString());
+		if (capture!=null) { capture.accept(data.bchatdata.vsourceid.toUUIDString(),message); }
+	}
+	public List<TaskInventory.Item> taskList(String selector) {
+		Regional region=bot.getRegional(); ObjectData object=resolve(region,selector);
+		refresh(region,List.of(object));
+		if ((object.owner==null||!object.owner.equals(bot.getUUID()))&&(object.primState.flags()&4)==0) {
+			throw new IllegalArgumentException("Task inventory owner/Modify permission is missing or unknown");
+		}
+		String uuid=object.fullid.toUUIDString(); TaskRequest pending=new TaskRequest(region);
+		if (taskRequests.size()>=32||taskRequests.putIfAbsent(uuid,pending)!=null) {
+			throw new IllegalStateException("Task inventory request already active or limit reached");
+		}
+		try {
+			RequestTaskInventory request=new RequestTaskInventory(bot); request.binventorydata.vlocalid=object.id;
+			send(region,request); await(()->pending.received,15000,"Task inventory reply timed out");
+			if (pending.filename.isEmpty()) { return List.of(); }
+			long id=ThreadLocalRandom.current().nextLong();
+			TaskInventory.Transfer transfer=new TaskInventory.Transfer(); Download download=new Download(region,transfer);
+			if (downloads.putIfAbsent(id,download)!=null) { throw new IllegalStateException("Xfer ID collision; retry the read"); }
+			try {
+				RequestXfer xfer=new RequestXfer(); xfer.bxferid.vid.value=id;
+				xfer.bxferid.vfilename=PrimPackets.text(pending.filename); xfer.bxferid.vfilepath=new U8(4);
+				xfer.bxferid.vdeleteoncompletion=PrimPackets.bool(true); xfer.bxferid.vusebigpackets=PrimPackets.bool(false);
+				xfer.bxferid.vvfiletype.value=-1;
+				send(region,xfer);
+				byte[] data=transfer.await(30000);
+				if (bot.getRegional()!=region) { throw new IllegalStateException("Region changed during inventory download"); }
+				return TaskInventory.parse(PrimTracking.string(data));
+			} finally { downloads.remove(id,download); }
+		} finally { taskRequests.remove(uuid,pending); }
+	}
+	public void replyTaskInventoryUDPImmediate(UDPEvent event) {
+		ReplyTaskInventory_bInventoryData data=((ReplyTaskInventory)event.body()).binventorydata;
+		TaskRequest request=taskRequests.get(data.vtaskid.toUUIDString());
+		if (request!=null&&request.region==event.region()) {
+			request.filename=PrimTracking.string(data.vfilename.value); request.received=true;
+		}
+	}
+	public void sendXferPacketUDPImmediate(UDPEvent event) {
+		SendXferPacket packet=(SendXferPacket)event.body(); Download download=downloads.get(packet.bxferid.vid.value);
+		if (download==null||download.region!=event.region()) { return; }
+		download.transfer.accept(packet.bxferid.vpacket.value,packet.bdatapacket.vdata.value);
+		ConfirmXferPacket confirm=new ConfirmXferPacket(); confirm.bxferid.vid=packet.bxferid.vid;
+		confirm.bxferid.vpacket=new U32(packet.bxferid.vpacket.value&0x7fffffff);
+		event.region().circuit().send(confirm,true);
+	}
+	public void abortXferUDPImmediate(UDPEvent event) {
+		AbortXfer packet=(AbortXfer)event.body(); Download download=downloads.get(packet.bxferid.vid.value);
+		if (download!=null&&download.region==event.region()) { download.transfer.abort("Simulator rejected inventory Xfer "+packet.bxferid.vresult.value); }
+	}
+	public boolean scriptRunning(String selector,String item) {
+		Layout.uuid(item); Regional region=bot.getRegional(); ObjectData object=resolve(region,selector);
+		String key=object.fullid.toUUIDString()+":"+item; ScriptReply pending=new ScriptReply(region);
+		if (scriptReplies.putIfAbsent(key,pending)!=null) { throw new IllegalStateException("Script query already active"); }
+		try {
+			GetScriptRunning request=new GetScriptRunning(); request.bscript.vobjectid=object.fullid; request.bscript.vitemid=new LLUUID(item);
+			send(region,request); await(()->pending.running!=null,15000,"Script state unavailable");
+			return pending.running;
+		} finally { scriptReplies.remove(key,pending); }
+	}
+	public void scriptRunningReplyUDPImmediate(UDPEvent event) {
+		ScriptRunningReply_bScript data=((ScriptRunningReply)event.body()).bscript;
+		ScriptReply pending=scriptReplies.get(data.vobjectid.toUUIDString()+":"+data.vitemid.toUUIDString());
+		if (pending!=null&&pending.region==event.region()) { pending.running=data.vrunning.value!=0; }
+	}
+	public synchronized String setScriptRunning(String selector,String item,boolean running,boolean execute) {
+		Layout.uuid(item);
+		if (!execute) { return "Preview: set script "+item+" running="+running; }
+		Regional region=bot.getRegional(); ObjectData object=editable(region,selector);
+		requireScript(taskList(selector),item);
+		SetScriptRunning request=new SetScriptRunning(bot); request.bscript.vobjectid=object.fullid;
+		request.bscript.vitemid=new LLUUID(item); request.bscript.vrunning=PrimPackets.bool(running);
+		send(region,request);
+		if (scriptRunning(selector,item)!=running) { throw new IllegalStateException("Simulator did not change script state"); }
+		return "Script running state verified";
+	}
+	public synchronized String resetScript(String selector,String item,boolean execute,boolean confirmReset) {
+		if (!execute) { return "Preview: reset script "+item; }
+		require(confirmReset,"confirmReset"); Regional region=bot.getRegional(); ObjectData object=editable(region,selector);
+		requireScript(taskList(selector),item);
+		ScriptReset request=new ScriptReset(bot); request.bscript.vobjectid=object.fullid; request.bscript.vitemid=new LLUUID(item);
+		send(region,request); return "Script reset submitted; the protocol provides no reset completion reply";
+	}
+	public synchronized String taskAdd(String selector,String agentItem,boolean execute,boolean allowNoCopy) throws IOException {
+		TaskInventory.Item item=((Inventory)bot.getHandler("Inventory")).primItem(new LLUUID(Layout.uuid(agentItem)));
+		if (!execute) { return "Preview: add agent inventory item "+item.name()+" to "+selector; }
+		if ((item.ownerMask()&0x8000)==0) { require(allowNoCopy,"allowNoCopy"); }
+		Regional region=bot.getRegional(); ObjectData object=editable(region,selector);
+		List<TaskInventory.Item> before=taskList(selector);
+		if (before.stream().anyMatch(i->i.name().equals(item.name()))) {
+			throw new IllegalArgumentException("Same-named item exists; explicit script replacement/removal required");
+		}
+		send(region,PrimPackets.taskAdd(identity(),object.id.value,item,false));
+		List<TaskInventory.Item> after=taskList(selector);
+		if (after.stream().noneMatch(i->i.name().equals(item.name())&&i.type()==item.type())) {
+			throw new IllegalStateException("Task inventory add not verified; do not retry a no-copy transfer blindly");
+		}
+		return "Task inventory item added and read back; scripts start stopped";
+	}
+	public synchronized String taskRemove(String selector,String item,boolean execute,boolean confirmRemove) {
+		Layout.uuid(item);
+		if (!execute) { return "Preview: remove task item "+item; }
+		require(confirmRemove,"confirmRemove"); Regional region=bot.getRegional(); ObjectData object=editable(region,selector);
+		if (taskList(selector).stream().noneMatch(i->i.id().equals(item))) { throw new IllegalArgumentException("No such task item"); }
+		RemoveTaskInventory packet=new RemoveTaskInventory(bot); packet.binventorydata.vlocalid=object.id;
+		packet.binventorydata.vitemid=new LLUUID(item); send(region,packet);
+		if (taskList(selector).stream().anyMatch(i->i.id().equals(item))) { throw new IllegalStateException("Task removal not verified"); }
+		return "Task inventory removal verified";
+	}
+	public synchronized String uploadScript(String selector,String item,String source,boolean running,
+	                                        boolean execute,boolean confirmReplace) throws IOException {
+		source(source);
+		if (!execute) { return "Preview: compile/replace task script "+item; }
+		require(confirmReplace,"confirmReplace"); Regional region=bot.getRegional(); editable(region,selector);
+		requireScript(taskList(selector),item);
+		LLSDMap request=new LLSDMap(); request.put("task_id",new LLSDUUID(new LLUUID(resolve(region,selector).fullid.toUUIDString())));
+		request.put("item_id",new LLSDUUID(new LLUUID(item))); request.put("target",new LLSDString("mono"));
+		request.put("is_script_running",new LLSDBoolean(running));
+		region.circuit().getCAPS().uploadScript("UpdateScriptTask",request,source.getBytes(StandardCharsets.UTF_8));
+		if (scriptRunning(selector,item)!=running) { throw new IllegalStateException("Compiled script running state mismatch"); }
+		return "Script compiled and running state verified";
+	}
+	public synchronized String installHelper(String selector,boolean execute,boolean confirmInstall) throws IOException {
+		String source;
+		try (var in=Prims.class.getResourceAsStream("/JSLPrimCapture.lsl")) {
+			if (in==null) { throw new IOException("Capture helper resource missing"); }
+			source=new String(in.readAllBytes(),StandardCharsets.UTF_8);
+		}
+		if (!execute) { return "Preview: create and install JSLPrimCapture script, then enable it"; }
+		require(confirmInstall,"confirmInstall"); Regional region=bot.getRegional(); ObjectData target=editable(region,selector);
+		ObjectData avatar=region.getObject(bot.getUUID());
+		if (target.primState.parentId()!=0&&(avatar==null||target.primState.parentId()!=avatar.id.value)) {
+			throw new IllegalArgumentException("Capture helper must be installed in a root, not a child prim");
+		}
+		if (target.owner==null||target.owner.equals(new LLUUID())) { throw new IllegalArgumentException("Helper owner identity is unavailable"); }
+		selector=target.fullid.toUUIDString();
+		source=source.replace("key BOT = NULL_KEY;","key BOT = \""+bot.getUUID().toUUIDString()+"\";")
+		             .replace("key OWNER = NULL_KEY;","key OWNER = \""+target.owner.toUUIDString()+"\";");
+		if (taskList(selector).stream().anyMatch(i->i.name().equals("JSLPrimCapture"))) {
+			throw new IllegalArgumentException("Capture helper already exists; inspect it rather than overwrite");
+		}
+		LLSDMap request=new LLSDMap(); request.put("folder_id",new LLSDUUID(bot.getInventoryRoot()));
+		request.put("asset_type",new LLSDString("lsltext")); request.put("inventory_type",new LLSDString("lsl"));
+		request.put("name",new LLSDString("JSLPrimCapture")); request.put("description",new LLSDString("Explicit read-only HUD capture helper"));
+		request.put("everyone_mask",new LLSDInteger(0)); request.put("group_mask",new LLSDInteger(0));
+		request.put("next_owner_mask",new LLSDInteger(0)); request.put("expected_upload_cost",new LLSDInteger(0));
+		LLSDMap result=region.circuit().getCAPS().uploadScript("NewFileAgentInventory",request,source.getBytes(StandardCharsets.UTF_8));
+		if (!(result.get("new_inventory_item") instanceof LLSDUUID created)) { throw new IOException("Created script inventory UUID missing"); }
+		String id=created.toLLUUID().toUUIDString();
+		taskAdd(selector,id,true,false);
+		TaskInventory.Item item=taskList(selector).stream().filter(i->i.name().equals("JSLPrimCapture")).findFirst()
+		                            .orElseThrow(()->new IllegalStateException("Installed helper not found"));
+		uploadScript(selector,item.id(),source,true,true,true);
+		return "Read-only helper installed and compiled explicitly; source inventory item retained: "+id;
+	}
+	private static void source(String source) {
+		if (source.isBlank()||source.getBytes(StandardCharsets.UTF_8).length>1_000_000||
+		    java.util.regex.Pattern.compile("(?m)^\\s*#\\s*(include|define)\\b").matcher(source).find()) {
+			throw new IllegalArgumentException("Supply bounded, preprocessed LSL without #include/#define");
+		}
+	}
+	private static TaskInventory.Item requireScript(List<TaskInventory.Item> items,String id) {
+		return items.stream().filter(i->i.id().equals(id)&&i.script()).findFirst()
+		            .orElseThrow(()->new IllegalArgumentException("Task script UUID unavailable"));
+	}
+	private ObjectData editable(Regional region,String selector) {
+		ObjectData object=resolve(region,selector); refresh(region,List.of(object));
+		boolean owner=object.owner!=null&&object.owner.equals(bot.getUUID());
+		int flags=object.primState.flags();
+		if ((owner&&(object.ownerMask&0x4000)==0)||(!owner&&(flags&4)==0)) {
+			throw new IllegalArgumentException("Simulator Modify permission is missing or unknown");
+		}
+		return object;
+	}
+	private PrimPackets.Identity identity() { return new PrimPackets.Identity(bot.getUUID().toUUIDString(),bot.getSession().toUUIDString()); }
+	private static void require(boolean value,String name) {
+		if (!value) { throw new IllegalArgumentException("Explicit "+name+" true is required"); }
+	}
+
+	public void selectPrim(String selector,boolean selected) {
+		Regional region=bot.getRegional(); ObjectData object=resolve(region,selector);
+		send(region,PrimPackets.select(identity(),object.id.value,selected));
+	}
+	public synchronized RezResult rezPrim(Layout.Edit spec,boolean execute) {
+		if (!"add".equals(spec.action())) { throw new IllegalArgumentException("Rez requires an add specification"); }
+		if (spec.text()!=null||spec.faces()!=null&&!spec.faces().isEmpty()) {
+			throw new IllegalArgumentException("Rez geometry/labels first, then capture/link and apply measured appearance");
+		}
+		if (!execute) { return new RezResult(true,null,"Preview: rez new prim with explicit world-space parameters"); }
+		Regional region=bot.getRegional();
+		Set<Integer> before=region.getObjects();
+		send(region,PrimPackets.rez(identity(),spec.position(),spec.rotation(),spec.scale(),spec.shape()));
+		await(()->!newPrims(region,before,spec.position()).isEmpty(),15000,
+		      "Rez not observed; do not retry blindly because a prim may have been created");
+		sleep(750);
+		List<ObjectData> candidates=newPrims(region,before,spec.position());
+		if (candidates.size()!=1) { throw new IllegalStateException("Ambiguous rez result; inspect prims before continuing"); }
+		ObjectData object=candidates.get(0); String uuid=object.fullid.toUUIDString();
+		editable(region,uuid);
+		Layout.Edit label=new Layout.Edit("update",1,uuid,spec.name(),spec.description(),null,null,null,null,null,null);
+		for (Message packet: PrimPackets.edit(identity(),object.id.value,label,object.primState,6)) { sendChecked(region,packet,object,uuid); }
+		refresh(region,List.of(object));
+		if (!Objects.equals(spec.name(),object.name)||spec.description()!=null&&!spec.description().equals(object.description)||
+		    !near(spec.position(),object.primState.position(),.001)||!near(spec.scale(),object.primState.scale(),.001)||
+		    !near(spec.rotation(),object.primState.rotation(),.001)||
+		    spec.shape()!=null&&!object.primState.shape().entrySet().containsAll(spec.shape().entrySet())) {
+			throw new IllegalStateException("Rezzed prim parameters not verified: "+uuid);
+		}
+		return new RezResult(false,uuid,"Prim rezzed and identity/name read back");
+	}
+	private List<ObjectData> newPrims(Regional region,Set<Integer> before,Layout.Vec position) {
+		List<ObjectData> result=new ArrayList<>();
+		for (int id: region.getObjects()) {
+			ObjectData p=region.getObject(id); PrimTracking.State s=p.primState;
+			if (!before.contains(id)&&s!=null&&s.pcode()==9&&s.parentId()==0&&(s.flags()&2)!=0&&near(s.position(),position,.1)) {
+				result.add(p);
+			}
+		}
+		return result;
+	}
+	public synchronized String derezPrim(String selector,String destination,String folder,boolean execute,boolean confirmDelete) {
+		int code=switch (destination) { case "take"->4; case "trash"->6; case "return"->9;
+			default->throw new IllegalArgumentException("Destination must be take, trash or return"); };
+		if (code!=9) { Layout.uuid(folder); }
+		if (!execute) { return "Preview: "+destination+" prim "+selector; }
+		require(confirmDelete,"confirmDelete"); Regional region=bot.getRegional(); ObjectData p=editable(region,selector);
+		if (p.primState.parentId()!=0) { throw new IllegalArgumentException("Derez requires an unparented rezzed root; delink explicitly first"); }
+		String uuid=p.fullid.toUUIDString();
+		sendChecked(region,PrimPackets.derez(identity(),p.id.value,code,folder),p,uuid);
+		await(()->region.getObject(new LLUUID(uuid))==null,15000,"Derez not verified; inspect before retrying");
+		return "Derez disappearance verified";
+	}
+	public synchronized ApplyResult apply(Layout.Snapshot baseline,Layout.Document layout,Options options) {
+		if (!options.execute()) { return applyInternal(baseline,layout,options); }
+		return withSession(()->applyInternal(baseline,layout,options));
+	}
+	private <T> T withSession(java.util.function.Supplier<T> operation) {
+		String old=operationSession.get(),current=bot.getSession().toUUIDString();
+		if (old!=null&&!old.equals(current)) { throw new IllegalStateException("Login session changed; operation cancelled"); }
+		operationSession.set(current);
+		try { return operation.get(); }
+		finally { if (old==null) { operationSession.remove(); } else { operationSession.set(old); } }
+	}
+	private ApplyResult applyInternal(Layout.Snapshot baseline,Layout.Document layout,Options options) {
+		List<Layout.Change> changes=Layout.diff(baseline,layout);
+		boolean topology=changes.stream().anyMatch(c->!c.action().equals("update"));
+		List<String> confirmations=new ArrayList<>();
+		if (!changes.isEmpty()) { confirmations.add("execute true"); }
+		if (topology) { confirmations.add("confirmTopology true"); confirmations.add("pauseScripts true"); }
+		if (changes.stream().anyMatch(c->c.action().equals("remove"))) { confirmations.add("confirmDelete true"); }
+		if (!options.execute()) { return new ApplyResult(true,changes,baseline,List.copyOf(confirmations)); }
+		if (changes.isEmpty()) { return new ApplyResult(false,changes,baseline,List.of()); }
+		if (topology) { require(options.confirmTopology(),"confirmTopology"); require(options.pauseScripts(),"pauseScripts"); }
+		for (Layout.Change c: changes) {
+			if (c.action().equals("remove")) {
+				require(options.confirmDelete(),"confirmDelete");
+				if (c.link()<=Math.min(78,baseline.primCount())) { throw new IllegalArgumentException("Existing protected HUD link cannot be removed"); }
+			}
+		}
+		List<Layout.Change> plannedRemovals=changes.stream().filter(c->c.action().equals("remove"))
+		                                         .sorted(Comparator.comparingInt(Layout.Change::link).reversed()).toList();
+		int plannedCount=baseline.primCount();
+		for (Layout.Change c: plannedRemovals) {
+			if (c.link()!=plannedCount--) { throw new IllegalArgumentException("Only trailing unprotected links may be removed"); }
+		}
+		for (Layout.Change c: changes.stream().filter(v->v.action().equals("add")).sorted(Comparator.comparingInt(Layout.Change::link)).toList()) {
+			if (c.link()!=++plannedCount) { throw new IllegalArgumentException("New links must be consecutive"); }
+		}
+		String trashFolder=plannedRemovals.isEmpty()?null:((Inventory)bot.getHandler("Inventory")).folderForType(14).toUUIDString();
+		Layout.Snapshot current=captureHUD(baseline.root(),baseline.runtimeState());
+		checkBaseline(baseline,current);
+		Regional region=bot.getRegional();
+		if (topology&&current.attachmentPoint()!=0) { throw new IllegalArgumentException("Structural apply requires a rezzed editable copy"); }
+		for (Layout.Change change: changes) {
+			if (change.action().equals("update")) {
+				ObjectData p=editable(region,change.uuid());
+				if (change.edit().shape()!=null&&change.edit().faces()!=null&&!change.edit().faces().isEmpty()) {
+					throw new IllegalArgumentException("Change shape first and recapture face count before editing appearance");
+				}
+				PrimPackets.edit(identity(),p.id.value,change.edit(),p.primState,current.byLink(change.link()).faceCount());
+				if (change.edit().text()!=null) { textMessage(current.root(),change.edit(),"00000000-0000-0000-0000-000000000000"); }
+			} else if (change.action().equals("add")) {
+				PrimPackets.rez(identity(),change.edit().position(),change.edit().rotation(),change.edit().scale(),change.edit().shape());
+			}
+		}
+		List<Paused> paused=new ArrayList<>();
+		Map<Integer,String> created=new TreeMap<>();
+		Set<String> removed=new HashSet<>();
+		try {
+			if (options.pauseScripts()) { pause(current,paused); }
+			// Removals run from the tail; existing source-addressed links are always protected.
+			List<Layout.Change> removals=changes.stream().filter(c->c.action().equals("remove"))
+			                                   .sorted(Comparator.comparingInt(Layout.Change::link).reversed()).toList();
+			for (Layout.Change c: removals) {
+				if (c.link()!=current.primCount()) { throw new IllegalArgumentException("Only trailing unprotected links may be removed"); }
+				ObjectData p=editable(region,c.uuid());
+				sendChecked(region,PrimPackets.topology(identity(),List.of(p.id.value),false),p,c.uuid());
+				await(()->p.primState!=null&&p.primState.parentId()==0,15000,"Delink not verified");
+				current=captureHUD(baseline.root(),baseline.runtimeState());
+				removed.add(c.uuid()); verifyRemaining(baseline,current,removed);
+				derezPrim(c.uuid(),"trash",trashFolder,true,true);
+			}
+			List<Layout.Change> adds=changes.stream().filter(c->c.action().equals("add"))
+			                              .sorted(Comparator.comparingInt(Layout.Change::link)).toList();
+			for (Layout.Change c: adds) {
+				if (c.link()!=current.primCount()+1) { throw new IllegalArgumentException("Added links must be consecutive measured postconditions"); }
+				PrimTracking.State root=resolve(region,baseline.root()).primState;
+				Layout.Edit e=c.edit();
+				Layout.Edit world=new Layout.Edit("add",e.link(),null,e.name(),e.description(),
+				                       worldPosition(root,e.position()),worldRotation(root.rotation(),e.rotation()),e.scale(),e.shape(),null,null);
+				String uuid=rezPrim(world,true).uuid(); created.put(c.link(),uuid);
+				ObjectData newPrim=editable(region,uuid),rootPrim=editable(region,baseline.root());
+				sendChecked(region,PrimPackets.topology(identity(),List.of(rootPrim.id.value,newPrim.id.value),true),rootPrim,baseline.root());
+				await(()->newPrim.primState!=null&&newPrim.primState.parentId()==rootPrim.id.value,15000,"Link not verified");
+				current=captureHUD(baseline.root(),baseline.runtimeState());
+				verifyRemaining(baseline,current,removed);
+				if (!current.byLink(c.link()).uuid().equals(uuid)) { throw new IllegalStateException("New prim did not receive requested link "+c.link()); }
+			}
+			for (Layout.Change c: changes) {
+				if (c.action().equals("remove")) { continue; }
+				String uuid=c.action().equals("add")?created.get(c.link()):c.uuid();
+				Layout.Edit e=c.edit();
+				Layout.Edit update=new Layout.Edit("update",c.link(),uuid,e.name(),e.description(),e.position(),
+				                         e.rotation(),e.scale(),e.shape(),e.faces(),e.text());
+				ObjectData p=editable(region,uuid);
+				for (Message packet: PrimPackets.edit(identity(),p.id.value,update,p.primState,current.byLink(c.link()).faceCount())) {
+					sendChecked(region,packet,p,uuid);
+				}
+				if (update.text()!=null) { writeText(region,current.root(),update); }
+			}
+			Layout.Snapshot after=captureHUD(baseline.root(),baseline.runtimeState());
+			current=after;
+			verifyRemaining(baseline,after,removed);
+			for (Layout.Change c: changes) {
+				if (!c.action().equals("remove")) { verifyEdit(after.byLink(c.link()),c.edit()); }
+			}
+			for (Iterator<Paused> iterator=paused.iterator();iterator.hasNext();) {
+				Paused p=iterator.next();
+				if (!removed.contains(p.prim)) { setScriptRunning(p.prim,p.item,true,true); }
+				iterator.remove();
+			}
+			return new ApplyResult(false,changes,after,List.of());
+		} catch (RuntimeException e) {
+			throw new IllegalStateException("Apply stopped; partial changes/new prims may exist. Runtime scripts left paused: "+
+			                                Layout.JSON.toJson(paused)+"; created UUID/link expectations: "+Layout.JSON.toJson(created)+
+			                                "; last observed UUID/link map: "+Layout.JSON.toJson(linkMap(current))+"; "+e.getMessage(),e);
+		}
+	}
+	private static Map<Integer,String> linkMap(Layout.Snapshot snapshot) {
+		Map<Integer,String> result=new TreeMap<>(); for (Layout.Prim p: snapshot.prims()) { result.put(p.link(),p.uuid()); } return result;
+	}
+	private static void verifyRemaining(Layout.Snapshot before,Layout.Snapshot after,Set<String> removed) {
+		if (!before.root().equals(after.root())) { throw new IllegalStateException("Root UUID changed"); }
+		for (Layout.Prim p: before.prims()) {
+			if (!removed.contains(p.uuid())&&!after.byLink(p.link()).uuid().equals(p.uuid())) {
+				throw new IllegalStateException("Renumbered protected link "+p.link()+" "+p.name());
+			}
+		}
+	}
+	private void pause(Layout.Snapshot snapshot,List<Paused> paused) {
+		for (Layout.Prim p: snapshot.prims()) {
+			for (TaskInventory.Item item: taskList(p.uuid())) {
+				if (item.script()&&!item.name().equals("JSLPrimCapture")&&scriptRunning(p.uuid(),item.id())) {
+					// Record intent before sending: a timeout can still mean the simulator stopped the script.
+					paused.add(new Paused(p.uuid(),item.id()));
+					setScriptRunning(p.uuid(),item.id(),false,true);
+				}
+			}
+		}
+	}
+	private void sendChecked(Regional region,Message message,ObjectData expected,String uuid) {
+		ObjectData live=resolve(region,uuid);
+		if (live!=expected||live.id.value!=expected.id.value) { throw new IllegalStateException("Prim local identity changed"); }
+		send(region,message);
+	}
+	private void writeText(Regional region,String root,Layout.Edit edit) {
+		String token=UUID.randomUUID().toString(); TextReply pending=new TextReply(root,region);
+		textReplies.put(token,pending);
+		try {
+			ChatFromViewer packet=new ChatFromViewer(bot); packet.bchatdata.vchannel=new S32(-782190); packet.bchatdata.vtype=new U8(1);
+			byte[] utf8=textMessage(root,edit,token).getBytes(StandardCharsets.UTF_8);
+			packet.bchatdata.vmessage=new Variable2(Arrays.copyOf(utf8,utf8.length+1)); send(region,packet);
+			await(()->pending.result!=null,15000,"Explicit floating-text helper reply unavailable");
+			if (!pending.result.isEmpty()) { throw new IllegalStateException("Floating-text helper rejected edit: "+pending.result); }
+		} finally { textReplies.remove(token,pending); }
+	}
+	private static String textMessage(String root,Layout.Edit edit,String token) {
+		String json=new com.google.gson.Gson().toJson(Map.of("link",edit.link(),"uuid",edit.uuid(),"text",edit.text()));
+		String message="JSLPRIM|"+token+"|text|"+root+"|"+json;
+		if (message.getBytes(StandardCharsets.UTF_8).length>1022) { throw new IllegalArgumentException("Floating-text request exceeds chat protocol limit"); }
+		return message;
+	}
+	private static void checkBaseline(Layout.Snapshot before,Layout.Snapshot after) {
+		Layout.verifyProtected(before,after);
+		if (before.primCount()!=after.primCount()) { throw new IllegalStateException("HUD count drifted; recapture before applying"); }
+		for (Layout.Prim p: before.prims()) {
+			Layout.Prim live=after.byLink(p.link());
+			if (!p.name().equals(live.name())||!p.description().equals(live.description())||
+			    !near(p.position(),live.position(),.0001)||!near(p.scale(),live.scale(),.0001)||
+			    !near(p.rotation(),live.rotation(),.0001)||!p.shape().equals(live.shape())||!p.faces().equals(live.faces())||
+			    !Objects.equals(p.text(),live.text())) { throw new IllegalStateException("Baseline drift at link "+p.link()+"; recapture first"); }
+		}
+	}
+	private static void verifyEdit(Layout.Prim actual,Layout.Edit edit) {
+		if (edit.name()!=null&&!edit.name().equals(actual.name())||edit.description()!=null&&!edit.description().equals(actual.description())||
+		    edit.position()!=null&&!near(edit.position(),actual.position(),.001)||
+		    edit.rotation()!=null&&!near(edit.rotation(),actual.rotation(),.001)||
+		    edit.scale()!=null&&!near(edit.scale(),actual.scale(),.001)||
+		    edit.text()!=null&&(!edit.text().value().equals(actual.text().value())||
+		    !near(edit.text().colour(),actual.text().colour(),.01)||Math.abs(edit.text().alpha()-actual.text().alpha())>.01)||
+		    edit.shape()!=null&&!actual.shape().entrySet().containsAll(edit.shape().entrySet())) {
+			throw new IllegalStateException("Simulator did not retain requested properties for link "+actual.link());
+		}
+		if (edit.faces()!=null) {
+			for (Layout.Face face: edit.faces()) {
+				Layout.Face got=actual.faces().stream().filter(f->f.face()==face.face()).findFirst().orElseThrow();
+				if (face.texture()!=null&&!face.texture().equals(got.texture())||
+				    face.colour()!=null&&!near(face.colour(),got.colour(),.01)||
+				    face.fullbright()!=null&&!face.fullbright().equals(got.fullbright())||
+				    !nearNullable(face.alpha(),got.alpha(),.01)||!nearNullable(face.glow(),got.glow(),.01)||
+				    !nearNullable(face.repeatU(),got.repeatU(),.001)||!nearNullable(face.repeatV(),got.repeatV(),.001)||
+				    !nearNullable(face.offsetU(),got.offsetU(),.001)||!nearNullable(face.offsetV(),got.offsetV(),.001)||
+				    face.rotation()!=null&&Math.abs(Math.IEEEremainder(face.rotation()-got.rotation(),Math.PI*2))>.001) {
+					throw new IllegalStateException("Face edit not verified at link "+actual.link()+" face "+face.face());
+				}
+			}
+		}
+	}
+	private static boolean nearNullable(Double a,Double b,double epsilon) { return a==null||b!=null&&Math.abs(a-b)<epsilon; }
+	private static boolean near(Layout.Vec a,Layout.Vec b,double e) {
+		return Math.abs(a.x()-b.x())<e&&Math.abs(a.y()-b.y())<e&&Math.abs(a.z()-b.z())<e;
+	}
+	private static boolean near(Layout.Rotation a,Layout.Rotation b,double e) {
+		double dot=Math.abs(a.x()*b.x()+a.y()*b.y()+a.z()*b.z()+a.w()*b.w()); return 1-dot<e;
+	}
+	private static Layout.Vec worldPosition(PrimTracking.State root,Layout.Vec local) {
+		Layout.Rotation q=root.rotation();
+		double tx=2*(q.y()*local.z()-q.z()*local.y()),ty=2*(q.z()*local.x()-q.x()*local.z()),tz=2*(q.x()*local.y()-q.y()*local.x());
+		return new Layout.Vec(root.position().x()+local.x()+q.w()*tx+q.y()*tz-q.z()*ty,
+		                      root.position().y()+local.y()+q.w()*ty+q.z()*tx-q.x()*tz,
+		                      root.position().z()+local.z()+q.w()*tz+q.x()*ty-q.y()*tx);
+	}
+	private static Layout.Rotation worldRotation(Layout.Rotation a,Layout.Rotation b) {
+		return new Layout.Rotation(a.w()*b.x()+a.x()*b.w()+a.y()*b.z()-a.z()*b.y(),
+		                           a.w()*b.y()-a.x()*b.z()+a.y()*b.w()+a.z()*b.x(),
+		                           a.w()*b.z()+a.x()*b.y()-a.y()*b.x()+a.z()*b.w(),
+		                           a.w()*b.w()-a.x()*b.x()-a.y()*b.y()-a.z()*b.z());
+	}
+	public synchronized String setPrim(String selector,Layout.Edit edit,boolean execute) {
+		if (!"update".equals(edit.action())) { throw new IllegalArgumentException("primSet accepts update patches only"); }
+		if (edit.text()!=null||edit.faces()!=null&&!edit.faces().isEmpty()) {
+			throw new IllegalArgumentException("Face/text edits require a measured baseline via hudApply or primSet baseline");
+		}
+		if (!execute) { return "Preview: "+Layout.JSON.toJson(edit); }
+		Regional region=bot.getRegional(); ObjectData p=editable(region,selector);
+		String uuid=p.fullid.toUUIDString();
+		if (edit.uuid()!=null&&!uuid.equals(edit.uuid())) { throw new IllegalArgumentException("Patch target UUID mismatch"); }
+		for (Message packet: PrimPackets.edit(identity(),p.id.value,edit,p.primState,0)) { sendChecked(region,packet,p,uuid); }
+		refresh(region,List.of(p)); PrimTracking.State state=p.primState;
+		if (edit.name()!=null&&!edit.name().equals(p.name)||edit.description()!=null&&!edit.description().equals(p.description)||
+		    edit.position()!=null&&!near(edit.position(),state.position(),.001)||
+		    edit.rotation()!=null&&!near(edit.rotation(),state.rotation(),.001)||
+		    edit.scale()!=null&&!near(edit.scale(),state.scale(),.001)||
+		    edit.shape()!=null&&!state.shape().entrySet().containsAll(edit.shape().entrySet())) {
+			throw new IllegalStateException("Prim edit not verified; simulator may have rejected or runtime scripts overwritten it");
+		}
+		return "Prim properties read back and verified";
+	}
+	public synchronized String linkExisting(Layout.Snapshot baseline,String child,Options options) {
+		if (!options.execute()) { return "Preview: link standalone prim "+child+" to root "+baseline.root()+" and verify append ordering"; }
+		return withSession(()->linkExistingInternal(baseline,child,options));
+	}
+	private String linkExistingInternal(Layout.Snapshot baseline,String child,Options options) {
+		require(options.confirmTopology(),"confirmTopology"); require(options.pauseScripts(),"pauseScripts");
+		Layout.Snapshot before=captureHUD(baseline.root(),baseline.runtimeState()); checkBaseline(baseline,before);
+		if (before.attachmentPoint()!=0) { throw new IllegalArgumentException("Linking requires a rezzed copy"); }
+		Regional region=bot.getRegional(); ObjectData root=editable(region,baseline.root()),p=editable(region,child);
+		if (p==root||p.primState.parentId()!=0||region.getObjects().stream().anyMatch(id->{
+			PrimTracking.State s=region.getObject(id).primState; return s!=null&&s.parentId()==p.id.value;
+		})) { throw new IllegalArgumentException("Child must be a distinct standalone prim"); }
+		List<Paused> paused=new ArrayList<>();
+		Layout.Snapshot observed=before;
+		try {
+			pause(before,paused); pausePrim(p.fullid.toUUIDString(),paused);
+			sendChecked(region,PrimPackets.topology(identity(),List.of(root.id.value,p.id.value),true),root,baseline.root());
+			await(()->p.primState!=null&&p.primState.parentId()==root.id.value,15000,"Link not observed");
+			Layout.Snapshot after=captureHUD(baseline.root(),baseline.runtimeState()); observed=after;
+			Layout.verifyProtected(before,after);
+			if (after.primCount()!=before.primCount()+1||!after.byLink(after.primCount()).uuid().equals(p.fullid.toUUIDString())) {
+				throw new IllegalStateException("New child did not append at expected link");
+			}
+			for (Iterator<Paused> iterator=paused.iterator();iterator.hasNext();) {
+				Paused script=iterator.next(); setScriptRunning(script.prim,script.item,true,true); iterator.remove();
+			}
+			return Layout.JSON.toJson(after);
+		} catch (RuntimeException e) {
+			throw new IllegalStateException("Link stopped; scripts remain paused "+Layout.JSON.toJson(paused)+
+			                                "; before UUID/link map "+Layout.JSON.toJson(linkMap(before))+
+			                                "; observed UUID/link map "+Layout.JSON.toJson(linkMap(observed))+"; "+e.getMessage(),e);
+		}
+	}
+	public synchronized String delinkExisting(Layout.Snapshot baseline,int link,Options options) {
+		if (!options.execute()) { return "Preview: delink "+link+"; runtime scripts will remain paused for explicit recovery"; }
+		return withSession(()->delinkExistingInternal(baseline,link,options));
+	}
+	private String delinkExistingInternal(Layout.Snapshot baseline,int link,Options options) {
+		require(options.confirmTopology(),"confirmTopology"); require(options.pauseScripts(),"pauseScripts");
+		if (link==1||link!=baseline.primCount()) { throw new IllegalArgumentException("Safe delink is restricted to the final child, never the root"); }
+		Layout.Snapshot before=captureHUD(baseline.root(),baseline.runtimeState()); checkBaseline(baseline,before);
+		if (before.attachmentPoint()!=0) { throw new IllegalArgumentException("Delinking requires a rezzed copy"); }
+		Regional region=bot.getRegional(); ObjectData p=editable(region,before.byLink(link).uuid());
+		List<Paused> paused=new ArrayList<>();
+		try {
+			pause(before,paused);
+			sendChecked(region,PrimPackets.topology(identity(),List.of(p.id.value),false),p,p.fullid.toUUIDString());
+			await(()->p.primState!=null&&p.primState.parentId()==0,15000,"Delink not observed");
+			Layout.Snapshot after=captureHUD(baseline.root(),baseline.runtimeState());
+			verifyRemaining(before,after,Set.of(p.fullid.toUUIDString()));
+			return "Delink verified; runtime scripts intentionally remain paused until missing-link references are reviewed: "+
+			       Layout.JSON.toJson(paused)+"; after snapshot: "+Layout.JSON.toJson(after);
+		} catch (RuntimeException e) {
+			throw new IllegalStateException("Delink stopped; scripts remain paused "+Layout.JSON.toJson(paused)+"; "+e.getMessage(),e);
+		}
+	}
+	private void pausePrim(String prim,List<Paused> paused) {
+		for (TaskInventory.Item item: taskList(prim)) {
+			if (item.script()&&!item.name().equals("JSLPrimCapture")&&scriptRunning(prim,item.id())) {
+				paused.add(new Paused(prim,item.id())); setScriptRunning(prim,item.id(),false,true);
+			}
+		}
+	}
+	void refresh(Regional region,List<ObjectData> objects) {
+		long start=System.currentTimeMillis();
+		for (ObjectData object: objects) {
+			RequestMultipleObjects request=new RequestMultipleObjects(bot);
+			RequestMultipleObjects_bObjectData data=new RequestMultipleObjects_bObjectData();
+			data.vid=object.id; data.vcachemisstype=new U8(0); request.bobjectdata=List.of(data); send(region,request);
+			RequestObjectPropertiesFamily properties=new RequestObjectPropertiesFamily(bot);
+			properties.bobjectdata.vobjectid=object.fullid; properties.bobjectdata.vrequestflags=object.id;
+			send(region,properties);
+		}
+		await(()->objects.stream().allMatch(p->p.primState!=null&&p.completePrimAt>=start&&p.propertiesAt>=start),
+		      15000,"Fresh full prim/property data unavailable; do not use an incomplete snapshot");
+	}
+	void send(Regional region,Message message) {
+		if (bot.getRegional()!=region) { throw new IllegalStateException("Region changed; edit cancelled"); }
+		synchronized(sendLock) {
+			long left=nextSend-System.nanoTime();
+			if (left>0) { sleep(Math.max(1,left/1_000_000)); }
+			if (bot.getRegional()!=region) { throw new IllegalStateException("Region changed; edit cancelled"); }
+			if (operationSession.get()!=null&&!operationSession.get().equals(bot.getSession().toUUIDString())) {
+				throw new IllegalStateException("Login session changed; operation cancelled");
+			}
+			region.circuit().send(message,true);
+			nextSend=System.nanoTime()+spacingMillis*1_000_000;
+		}
+	}
+	static void await(BooleanSupplier condition,long timeout,String failure) {
+		long deadline=System.nanoTime()+timeout*1_000_000;
+		while (!condition.getAsBoolean()) {
+			if (System.nanoTime()>=deadline) { throw new IllegalStateException(failure); }
+			sleep(25);
+		}
+	}
+	private static void sleep(long millis) {
+		try { Thread.sleep(millis); } catch (InterruptedException e) {
+			Thread.currentThread().interrupt(); throw new IllegalStateException("Prim operation interrupted",e);
+		}
+	}
+	private static void localFile(CommandEvent event) {
+		if (!event.localConsole()) {
+			throw new IllegalArgumentException("File commands are restricted to the local console/API");
+		}
+	}
+	@CmdHelp(description="Discover HUD attachments on the bot's own logged-in avatar")
+	public String hudDiscoverCommand(CommandEvent event) { return Layout.JSON.toJson(discoverHUDs()); }
+	@CmdHelp(description="Interrogate the existing HUD and write a complete measured JSON snapshot; no writes/uploads")
+	public String hudCaptureCommand(CommandEvent event,
+	                                @Param(name="target",description="HUD UUID, local:id, name:exact; omitted for sole worn HUD") String target,
+	                                @Param(name="file",description="Local output JSON file; omitted returns JSON") String file,
+	                                @Param(name="state",description="Measured runtime state label, e.g. expanded") String state) throws IOException {
+		if (file!=null) { localFile(event); }
+		String json=Layout.JSON.toJson(captureHUD(target,state));
+		if (file==null) { return json; }
+		Files.writeString(Path.of(file),json,StandardOpenOption.CREATE_NEW);
+		return "Complete measured HUD snapshot written";
+	}
+	@CmdHelp(description="Read cached prim state with explicit unknowns; refresh using primRead")
+	public String primFindCommand(CommandEvent event,
+	                              @Param(name="target",description="UUID, local:id, name:exact") String target) {
+		ObjectData p=resolve(event.region(),target);
+		Map<String,Object> result=new LinkedHashMap<>();
+		result.put("uuid",p.fullid.toUUIDString()); result.put("state",p.primState);
+		result.put("name",p.name); result.put("description",p.description); result.put("unknown",p.primError);
+		List<String> unknowns=new ArrayList<>();
+		if (p.primState==null) { unknowns.add("Complete geometry unavailable"+(p.primError==null?"":": "+p.primError)); }
+		if (p.name==null) { unknowns.add("Name not received"); }
+		if (p.description==null) { unknowns.add("Description not received"); }
+		if (p.propertiesAt==0) { unknowns.add("Permissions not received"); }
+		result.put("unknowns",unknowns);
+		result.put("owner",p.owner==null?null:p.owner.toUUIDString());
+		result.put("group",p.group==null?null:p.group.toUUIDString());
+		result.put("ownerMask",p.propertiesAt==0?null:Integer.toUnsignedLong(p.ownerMask));
+		result.put("groupMask",p.propertiesAt==0?null:Integer.toUnsignedLong(p.groupMask));
+		result.put("everyoneMask",p.propertiesAt==0?null:Integer.toUnsignedLong(p.everyoneMask));
+		return Layout.JSON.toJson(result);
+	}
+	@CmdHelp(description="Request fresh prim geometry and properties")
+	public String primReadCommand(CommandEvent event,@Param(name="target",description="Prim selector") String target) {
+		refresh(event.region(),List.of(resolve(event.region(),target))); return primFindCommand(event,target);
+	}
+	@CmdHelp(description="Preview a declarative layout against a measured snapshot; no grid connection needed")
+	public String hudDiffCommand(CommandEvent event,@Param(name="baseline",description="Measured snapshot file") String baseline,
+	                             @Param(name="layout",description="Layout patch file") String layout) throws IOException {
+		localFile(event);
+		return Layout.JSON.toJson(Layout.diff(Layout.parse(Files.readString(Path.of(baseline)),Layout.Snapshot.class),
+		                                     Layout.parse(Files.readString(Path.of(layout)),Layout.Document.class)));
+	}
+	@CmdHelp(description="Check source HUD constants against actual measured link coverage")
+	public String hudCheckCommand(CommandEvent event,@Param(name="file",description="Measured snapshot file") String file,
+	                              @Param(name="constants",description="Read-only LSHUDConstants.lsl path") String constants) throws IOException {
+		localFile(event); Layout.checkConstants(Layout.parse(Files.readString(Path.of(file)),Layout.Snapshot.class),
+		                                       Files.readString(Path.of(constants)));
+		return "Measured links cover numeric HUD constants; symbolic names are not inferred prim names";
+	}
+	private static boolean flag(String value) {
+		if (value==null) { return false; }
+		if (value.equalsIgnoreCase("true")) { return true; }
+		if (value.equalsIgnoreCase("false")) { return false; }
+		throw new IllegalArgumentException("Boolean parameters must be true or false");
+	}
+	private static Options options(String execute,String topology,String delete,String pause) {
+		return new Options(flag(execute),flag(topology),flag(delete),flag(pause));
+	}
+	private static Layout.Snapshot baseline(CommandEvent event,String file) throws IOException {
+		localFile(event); return Layout.parse(Files.readString(Path.of(file)),Layout.Snapshot.class);
+	}
+	@CmdHelp(description="Preview/apply a measured HUD layout; default is preview; topology requires explicit confirmation and pausing")
+	public String hudApplyCommand(CommandEvent event,@Param(name="baseline",description="Measured snapshot file") String baseline,
+	                              @Param(name="layout",description="Declarative layout file") String layout,
+	                              @Param(name="execute",description="true to execute, omitted/false previews") String execute,
+	                              @Param(name="confirmTopology",description="Explicit true for link/delink/rez layout operations") String topology,
+	                              @Param(name="confirmDelete",description="Explicit true for layout deletions") String delete,
+	                              @Param(name="pauseScripts",description="Explicit true to pause/restore runtime scripts; required for topology") String pause) throws IOException {
+		Layout.Snapshot before=baseline(event,baseline);
+		Layout.Document patch=Layout.parse(Files.readString(Path.of(layout)),Layout.Document.class);
+		return Layout.JSON.toJson(apply(before,patch,options(execute,topology,delete,pause)));
+	}
+	@CmdHelp(description="Preview/set prim properties from an update patch; face/text changes require baseline")
+	public String primSetCommand(CommandEvent event,@Param(name="target",description="Prim selector") String target,
+	                             @Param(name="file",description="Local update patch JSON file") String file,
+	                             @Param(name="patch",description="Compact update JSON; use file for names containing spaces") String patch,
+	                             @Param(name="baseline",description="Measured snapshot file for HUD faces/text/link validation") String baseline,
+	                             @Param(name="execute",description="Explicit true to write; default preview") String execute,
+	                             @Param(name="pauseScripts",description="Explicit true to pause runtime scripts") String pause) throws IOException {
+		if (file!=null) { localFile(event); patch=Files.readString(Path.of(file)); }
+		Layout.Edit edit=Layout.parse(Objects.requireNonNull(patch,"Supply file or patch"),Layout.Edit.class);
+		if (baseline!=null) {
+			Layout.Snapshot snapshot=baseline(event,baseline);
+			if (!"update".equals(edit.action())) { throw new IllegalArgumentException("primSet accepts update only"); }
+			if (target!=null&&!target.equals(edit.uuid())) { throw new IllegalArgumentException("With baseline, target must equal patch UUID"); }
+			return Layout.JSON.toJson(apply(snapshot,new Layout.Document(1,snapshot.root(),List.of(edit)),
+			                               new Options(flag(execute),false,false,flag(pause))));
+		}
+		return setPrim(target,edit,flag(execute));
+	}
+	@CmdHelp(description="Select/deselect a prim for viewer property requests")
+	public String primSelectCommand(CommandEvent event,@Param(name="target",description="Prim selector") String target,
+	                                @Param(name="selected",description="true selects; false deselects") String selected) {
+		selectPrim(target,selected==null||flag(selected)); return "Selection request submitted";
+	}
+	@CmdHelp(description="Deselect a prim")
+	public String primDeselectCommand(CommandEvent event,@Param(name="target",description="Prim selector") String target) {
+		selectPrim(target,false); return "Deselection request submitted";
+	}
+	@CmdHelp(description="Preview/rez a prim from an add specification with world-space coordinates")
+	public String primRezCommand(CommandEvent event,@Param(name="file",description="Local add specification file") String file,
+	                             @Param(name="execute",description="Explicit true to rez, default preview") String execute) throws IOException {
+		localFile(event); return Layout.JSON.toJson(rezPrim(Layout.parse(Files.readString(Path.of(file)),Layout.Edit.class),flag(execute)));
+	}
+	@CmdHelp(description="Link one existing standalone prim to a measured root and verify link ordering")
+	public String primLinkCommand(CommandEvent event,@Param(name="baseline",description="Measured root snapshot file") String file,
+	                              @Param(name="child",description="Standalone child UUID/selector") String child,
+	                              @Param(name="execute",description="Explicit true to link") String execute,
+	                              @Param(name="confirmTopology",description="Explicit true topology confirmation") String confirm,
+	                              @Param(name="pauseScripts",description="Explicit true to pause runtime scripts") String pause) throws IOException {
+		return linkExisting(baseline(event,file),child,options(execute,confirm,null,pause));
+	}
+	@CmdHelp(description="Delink the final child of a measured root; leaves runtime scripts paused for explicit recovery")
+	public String primDelinkCommand(CommandEvent event,@Param(name="baseline",description="Measured root snapshot file") String file,
+	                                @Param(name="link",description="Final child link number") String link,
+	                                @Param(name="execute",description="Explicit true to delink") String execute,
+	                                @Param(name="confirmTopology",description="Explicit true topology confirmation") String confirm,
+	                                @Param(name="pauseScripts",description="Explicit true to pause scripts") String pause) throws IOException {
+		return delinkExisting(baseline(event,file),Integer.parseInt(link),options(execute,confirm,null,pause));
+	}
+	@CmdHelp(description="Preview/take, trash or return a rezzed root; never silently detaches a worn HUD")
+	public String primDerezCommand(CommandEvent event,@Param(name="target",description="Rezzed root selector") String target,
+	                               @Param(name="destination",description="take, trash, or return") String destination,
+	                               @Param(name="folder",description="Explicit inventory folder UUID for take/trash") String folder,
+	                               @Param(name="execute",description="Explicit true to derez") String execute,
+	                               @Param(name="confirmDelete",description="Explicit true destructive-operation confirmation") String confirm) {
+		return derezPrim(target,destination,folder,flag(execute),flag(confirm));
+	}
+	@CmdHelp(description="Move a rezzed root to the explicit trash folder; requires both confirmations")
+	public String primDeleteCommand(CommandEvent event,@Param(name="target",description="Rezzed root selector") String target,
+	                                @Param(name="folder",description="Trash folder UUID") String folder,
+	                                @Param(name="execute",description="Explicit true to delete") String execute,
+	                                @Param(name="confirmDelete",description="Explicit true deletion confirmation") String confirm) {
+		return derezPrim(target,"trash",folder,flag(execute),flag(confirm));
+	}
+	@CmdHelp(description="Retrieve complete task inventory using reliable bounded Xfer")
+	public String primTaskListCommand(CommandEvent event,@Param(name="target",description="Prim selector") String target) {
+		return Layout.JSON.toJson(taskList(target));
+	}
+	@CmdHelp(description="Copy an agent inventory item to a prim; scripts start stopped; no-copy moves require explicit intent")
+	public String primTaskAddCommand(CommandEvent event,@Param(name="target",description="Prim selector") String target,
+	                                 @Param(name="item",description="Agent inventory item UUID") String item,
+	                                 @Param(name="execute",description="Explicit true to add, default preview") String execute,
+	                                 @Param(name="allowNoCopy",description="Explicit true to allow moving a no-copy item") String noCopy) throws IOException {
+		return taskAdd(target,item,flag(execute),flag(noCopy));
+	}
+	@CmdHelp(description="Explicitly remove a task inventory item")
+	public String primTaskRemoveCommand(CommandEvent event,@Param(name="target",description="Prim selector") String target,
+	                                    @Param(name="item",description="Task item UUID") String item,
+	                                    @Param(name="execute",description="Explicit true to remove") String execute,
+	                                    @Param(name="confirmRemove",description="Explicit true removal confirmation") String confirm) {
+		return taskRemove(target,item,flag(execute),flag(confirm));
+	}
+	@CmdHelp(description="Read or explicitly change the running state of a task script")
+	public String primScriptRunningCommand(CommandEvent event,@Param(name="target",description="Prim selector") String target,
+	                                       @Param(name="item",description="Task script UUID") String item,
+	                                       @Param(name="running",description="Omitted reads; true/false requests new state") String running,
+	                                       @Param(name="execute",description="Explicit true to write") String execute) {
+		return running==null?Boolean.toString(scriptRunning(target,item)):setScriptRunning(target,item,flag(running),flag(execute));
+	}
+	@CmdHelp(description="Submit an explicitly confirmed script reset")
+	public String primScriptResetCommand(CommandEvent event,@Param(name="target",description="Prim selector") String target,
+	                                     @Param(name="item",description="Task script UUID") String item,
+	                                     @Param(name="execute",description="Explicit true to reset") String execute,
+	                                     @Param(name="confirmReset",description="Explicit true reset confirmation") String confirm) {
+		return resetScript(target,item,flag(execute),flag(confirm));
+	}
+	@CmdHelp(description="Compile/replace an existing task script using UpdateScriptTask; source must be preprocessed")
+	public String primScriptUploadCommand(CommandEvent event,@Param(name="target",description="Prim selector") String target,
+	                                      @Param(name="item",description="Existing task script UUID") String item,
+	                                      @Param(name="file",description="Local preprocessed LSL source file") String file,
+	                                      @Param(name="running",description="Explicit true to run compiled script; default stopped") String running,
+	                                      @Param(name="execute",description="Explicit true to upload") String execute,
+	                                      @Param(name="confirmReplace",description="Explicit true script replacement confirmation") String confirm) throws IOException {
+		localFile(event); return uploadScript(target,item,Files.readString(Path.of(file)),flag(running),flag(execute),flag(confirm));
+	}
+	@CmdHelp(description="Replace an existing task script's source; alias for primScriptUpload")
+	public String primTaskReplaceCommand(CommandEvent event,@Param(name="target",description="Prim selector") String target,
+	                                     @Param(name="item",description="Existing task script UUID") String item,
+	                                     @Param(name="file",description="Local preprocessed LSL source file") String file,
+	                                     @Param(name="running",description="Explicit true to run; default stopped") String running,
+	                                     @Param(name="execute",description="Explicit true to upload") String execute,
+	                                     @Param(name="confirmReplace",description="Explicit true replacement confirmation") String confirm) throws IOException {
+		return primScriptUploadCommand(event,target,item,file,running,execute,confirm);
+	}
+	@CmdHelp(description="Explicitly create/install/compile the interrogation helper; never performed by hudCapture")
+	public String primHelperInstallCommand(CommandEvent event,@Param(name="target",description="HUD root selector") String target,
+	                                       @Param(name="execute",description="Explicit true to install; default preview") String execute,
+	                                       @Param(name="confirmInstall",description="Explicit true helper installation confirmation") String confirm) throws IOException {
+		return installHelper(target,flag(execute),flag(confirm));
+	}
+	@CmdHelp(description="Explicitly remove the interrogation helper, leaving its agent inventory source item intact")
+	public String primHelperRemoveCommand(CommandEvent event,@Param(name="target",description="HUD root selector") String target,
+	                                      @Param(name="execute",description="Explicit true to remove") String execute,
+	                                      @Param(name="confirmRemove",description="Explicit true helper removal confirmation") String confirm) {
+		if (!flag(execute)) { return "Preview: remove JSLPrimCapture helper"; }
+		require(flag(confirm),"confirmRemove");
+		TaskInventory.Item helper=taskList(target).stream().filter(i->i.name().equals("JSLPrimCapture")).findFirst()
+		                             .orElseThrow(()->new IllegalArgumentException("Capture helper not found"));
+		return taskRemove(target,helper.id(),true,true);
+	}
+}

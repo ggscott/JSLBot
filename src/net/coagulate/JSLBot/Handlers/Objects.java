@@ -36,6 +36,19 @@ public class Objects extends Handler {
 			od.fullid=obj.vfullid;
 			od.clickaction=obj.vclickaction;
 			od.parentid=obj.vparentid;
+			od.agent=(obj.vpcode.value&255)==47;
+			try {
+				od.primState=net.coagulate.JSLBot.Prims.PrimTracking.full(obj);
+				od.completePrimAt=od.primState.updatedAt();
+				od.primError=null;
+				od.scale=obj.vscale;
+				od.position((float)od.primState.position().x(),(float)od.primState.position().y(),(float)od.primState.position().z());
+			} catch (IllegalArgumentException|java.nio.BufferUnderflowException e) {
+				od.primState=null;
+				od.completePrimAt=0;
+				od.primError=e.getMessage();
+				log.log(java.util.logging.Level.WARNING,"Cannot decode complete prim "+obj.vid.value,e);
+			}
 			//if (od.name!=null) { System.out.println("Updating object "+od.name); } else { System.out.println("Updating who knows what"); }
 			//System.out.println(obj.vnamevalue.toString());
 			if (!od.requested) {
@@ -68,17 +81,25 @@ public class Objects extends Handler {
 		if (objectid==0) {
 			log.warning("ObjectProperties request flags are zero, which should be the object id");
 		}
-		final ObjectData ourobj=event.region().getObject(objectid);
+		final ObjectData ourobj=event.region().getObject(object.bobjectdata.vobjectid);
+		if (ourobj==null) {
+			log.warning("Object properties for unknown UUID "+object.bobjectdata.vobjectid);
+			return;
+		}
 		if (Debug.TRACKNEWOBJECTS) {
 			if (ourobj.name==null||(!ourobj.name.equals(object.bobjectdata.vname.toString()))) {
 				log.finer("New object named "+object.bobjectdata.vname+" in region "+event.region().getName());
 			}
 		}
-		ourobj.name=object.bobjectdata.vname.toString();
-		ourobj.description=object.bobjectdata.vdescription.toString();
+		ourobj.name=net.coagulate.JSLBot.Prims.PrimTracking.string(object.bobjectdata.vname.value);
+		ourobj.description=net.coagulate.JSLBot.Prims.PrimTracking.string(object.bobjectdata.vdescription.value);
 		ourobj.owner=object.bobjectdata.vownerid;
 		ourobj.group=object.bobjectdata.vgroupid;
 		ourobj.lastowner=object.bobjectdata.vlastownerid;
+		ourobj.ownerMask=object.bobjectdata.vownermask.value;
+		ourobj.groupMask=object.bobjectdata.vgroupmask.value;
+		ourobj.everyoneMask=object.bobjectdata.veveryonemask.value;
+		ourobj.propertiesAt=System.currentTimeMillis();
 		
 	}
 	
@@ -115,6 +136,13 @@ public class Objects extends Handler {
 			// none of which we care about :P
 			object.agent=avatar;
 			object.position(x.value,y.value,z.value);
+			try {
+				object.primState=net.coagulate.JSLBot.Prims.PrimTracking.terse(object.primState,obj.vdata.value,obj.vtextureentry.value);
+			} catch (IllegalArgumentException|java.nio.BufferUnderflowException e) {
+				object.primError=e.getMessage();
+				object.primState=null;
+				log.log(java.util.logging.Level.WARNING,"Cannot decode terse prim "+id.value,e);
+			}
 			//System.out.println(object.toString());
 		}
 	}
@@ -194,65 +222,47 @@ public class Objects extends Handler {
 		@Nonnull final ObjectUpdateCompressed ouc=(ObjectUpdateCompressed)event.body();
 		@Nonnull final Regional region=event.region();
 		for (@Nonnull final ObjectUpdateCompressed_bObjectData data: ouc.bobjectdata) {
-			@Nonnull final ByteBuffer buffer=ByteBuffer.wrap(data.vdata.value);
-			@Nonnull final LLUUID uuid=new LLUUID(buffer);
-			final int localid=new U32(buffer).value;
-			final byte pcode=buffer.get();
-			final boolean isnew=!(region.hasObject(localid));
-			final ObjectData object=region.getObject(localid);
-			object.fullid=uuid;
-			
-			final byte state=buffer.get();
-			object.crc=new U32(buffer).value;
-			final byte materia=buffer.get();
-			object.clickaction=new U8(buffer);
-			object.scale=new LLVector3(buffer);
-			@Nonnull final LLVector3 position=new LLVector3(buffer);
-			object.position(position.x,position.y,position.z);
-			@Nonnull final LLQuaternion rotation=new LLQuaternion(buffer);
-			final int compressedflags=new U32(buffer).value;
-			object.owner=new LLUUID(buffer);
-			if ((compressedflags&ANGULARVEL.getValue())==ANGULARVEL.getValue()) {
-				@Nonnull final LLQuaternion angularvel=new LLQuaternion(buffer);
-			}
-			if ((compressedflags&PARENT.getValue())==PARENT.getValue()) {
-				object.parentid=new U32(buffer);
-			}
-			if ((compressedflags&TREE.getValue())==TREE.getValue()) {
-				final byte treespecies=buffer.get();
-			} else {
-				if ((compressedflags&SCRACHPAD.getValue())==SCRACHPAD.getValue()) {
-					@Nonnull final String scratchpad=BotUtils.readZeroTerminatedString(buffer);
+			try {
+				final net.coagulate.JSLBot.Prims.PrimTracking.State state=
+						net.coagulate.JSLBot.Prims.PrimTracking.compressed(data);
+				final ObjectData object=region.getObject(state.localId());
+				object.primState=state;
+				object.completePrimAt=state.updatedAt();
+				object.primError=null;
+				object.fullid=new LLUUID(state.uuid());
+				object.parentid=new U32(state.parentId());
+				// Retain compressed header properties used by existing object consumers.
+				ByteBuffer header=ByteBuffer.wrap(data.vdata.value).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+				object.crc=header.getInt(22);
+				object.clickaction=new U8(data.vdata.value[27]);
+				header.position(68); object.owner=new LLUUID(header);
+				object.agent=state.pcode()==47;
+				object.scale=new LLVector3((float)state.scale().x(),(float)state.scale().y(),(float)state.scale().z());
+				object.position((float)state.position().x(),(float)state.position().y(),(float)state.position().z());
+				object.floattext=state.text().value();
+			} catch (IllegalArgumentException|java.nio.BufferUnderflowException e) {
+				if (data.vdata.value.length>=20) {
+					ByteBuffer header=ByteBuffer.wrap(data.vdata.value).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+					int id=header.getInt(16);
+					if (region.hasObject(id)) {
+						ObjectData object=region.getObject(id);
+						object.primState=null; object.completePrimAt=0; object.primError=e.getMessage();
+					}
 				}
+				log.log(java.util.logging.Level.WARNING,"Cannot decode compressed prim",e);
 			}
-			if ((compressedflags&TEXT.getValue())==TEXT.getValue()) {
-				object.floattext=BotUtils.readZeroTerminatedString(buffer);
-			}
-			if ((compressedflags&MEDIAURL.getValue())==MEDIAURL.getValue()) {
-				@Nonnull final String mediaurl=BotUtils.readZeroTerminatedString(buffer);
-			}
-			if ((compressedflags&PARTICLES.getValue())==PARTICLES.getValue()) {
-				@Nonnull final byte[] particles=new byte[86];
-				buffer.get(particles);
-			}
-			// extra parameters
-            /*
-            U8 extraparamcount=new U8(buffer);
-            for (int i=0;i<extraparamcount.integer();i++) {
-                U16 paramtype=new U16(buffer);
-                U32 paramlength=new U32(buffer);
-                byte[] param=new byte[paramlength.value];
-                buffer.get(param);
-            }
-            //
-            if ((compressedflags & SOUND.getValue())==SOUND.getValue()) { byte sound[]=new byte[16+4+4]; buffer.get(sound); }
-            if ((compressedflags & NAMEVALUE.getValue())==NAMEVALUE.getValue()) { String namevalues=BotUtils.readZeroTerminatedString(buffer);
-                System.out.println("Compressed name values : "+namevalues);
-            }
-            */
-			
-			
-			//System.out.println("Compressed update for "+localid);
+		}
+	}
+
+	public void objectPropertiesUDPImmediate(@Nonnull final UDPEvent event) {
+		for (ObjectProperties_bObjectData data: ((ObjectProperties)event.body()).bobjectdata) {
+			ObjectData object=event.region().getObject(data.vobjectid);
+			if (object==null) { continue; }
+			object.name=net.coagulate.JSLBot.Prims.PrimTracking.string(data.vname.value);
+			object.description=net.coagulate.JSLBot.Prims.PrimTracking.string(data.vdescription.value);
+			object.owner=data.vownerid; object.group=data.vgroupid;
+			object.ownerMask=data.vownermask.value; object.groupMask=data.vgroupmask.value;
+			object.everyoneMask=data.veveryonemask.value; object.propertiesAt=System.currentTimeMillis();
 		}
 	}
 	
@@ -292,46 +302,17 @@ public class Objects extends Handler {
 	}
 	
 	@Nonnull
-	@CmdHelp(description="Return a prim by UUID or localid")
+	@CmdHelp(description="Preview/explicitly return a rezzed prim by UUID or localid through the safe Prims module")
 	public String objectReturnCommand(@Nonnull final CommandEvent command,
 	                                  @Nullable @Param(name="primuuid", description="UUID of prim to return")
 	                                  final String primuuid,
 	                                  @Nullable @Param(name="localid", description="LocalID of prim to return")
-	                                  final String localid) {
-		@Nonnull final Regional region=command.region();
-		// One way or another we need the local ID
-		final int id;
-		if (localid==null) {
-			if (primuuid==null) {
-				return "9 - You must supply Prim UUID or Local simulator ID";
-			}
-			// extract by primuuid
-			@Nullable final LLUUID uuid=new LLUUID(primuuid);
-			@Nullable final ObjectData od=region.getObject(uuid);
-			if (od==null) {
-				return "1 - Could not find object by UUID "+primuuid;
-			}
-			id=od.id.value;
-		} else {
-			id=Integer.parseInt(localid);
-		}
-		@Nonnull final DeRezObject dro=new DeRezObject();
-		// conn into
-		dro.bagentdata.vagentid=bot.getUUID();
-		dro.bagentdata.vsessionid=bot.getSession();
-		// object to return
-		@Nonnull final DeRezObject_bObjectData drood=new DeRezObject_bObjectData();
-		drood.vobjectlocalid=new U32(id);
-		dro.bobjectdata=new ArrayList<>();
-		dro.bobjectdata.add(drood);
-		// derez config - type 9 is return to owner, 10 to return to 'last owner'.  9 seems to work :P
-		dro.bagentblock.vdestination=new U8(9);
-		//dro.bagentblock.vtransactionid=LLUUID.random();
-		dro.bagentblock.vpacketcount=new U8(1);
-		dro.bagentblock.vpacketnumber=new U8(1);
-		bot.send(dro,true);
-		log.info("Returned prim "+primuuid+"/"+localid+" from region "+region);
-		return "0 - Returned object";
+	                                  final String localid,
+	                                  @Param(name="execute",description="Explicit true to return, otherwise preview") final String execute,
+	                                  @Param(name="confirmDelete",description="Explicit true destructive-operation confirmation") final String confirm) {
+		if (primuuid==null&&localid==null) { throw new IllegalArgumentException("Supply primuuid or localid"); }
+		String selector=primuuid!=null?primuuid:"local:"+Integer.toUnsignedString(Integer.parseUnsignedInt(localid));
+		return ((Prims)bot.getHandler("Prims")).primDerezCommand(command,selector,"return",null,execute,confirm);
 	}
 	
 	public enum CompressedFlags {

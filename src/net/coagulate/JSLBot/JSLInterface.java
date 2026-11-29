@@ -22,6 +22,9 @@ public class JSLInterface {
 	}
 	
 	// ---------- INSTANCE ----------
+	public net.coagulate.JSLBot.Handlers.Prims prims() {
+		return (net.coagulate.JSLBot.Handlers.Prims)bot.getHandler("Prims");
+	}
 	
 	/**
 	 * Send and wait for an instant message to be sent.
