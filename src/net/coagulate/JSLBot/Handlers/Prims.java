@@ -1657,13 +1657,18 @@ public class Prims extends Handler {
 		await(()->region.getObject(new LLUUID(uuid))==null,15000,"Derez not verified; inspect before retrying");
 		return "Derez disappearance verified";
 	}
+	private static boolean conflictingUpdateOwner(ObjectData object,String agent) {
+		// ObjectUpdate's sound/particle OwnerID can be unspecified; full ObjectProperties proves ownership.
+		LLUUID owner=object.updateOwner;
+		return owner!=null&&!owner.equals(new LLUUID())&&!owner.toUUIDString().equalsIgnoreCase(agent);
+	}
 	private void ownedStandalone(Connection connection,ObjectData root,int permission) {
 		connected(connection);
 		if (root.fullid==null||connection.region().getObject(root.fullid)!=root||root.primState==null||
 		    root.primState.pcode()!=9||root.primState.parentId()!=0||root.primState.attachmentState()!=0||
 		    root.fullProperties==null||root.fullProperties.baseMask()==null||
 		    !root.fullProperties.owner().equalsIgnoreCase(connection.agent())||
-		    root.updateOwner==null||!root.updateOwner.toUUIDString().equalsIgnoreCase(connection.agent())||
+		    conflictingUpdateOwner(root,connection.agent())||
 		    (root.fullProperties.ownerMask()&root.fullProperties.baseMask()&permission)!=permission) {
 			throw new IllegalStateException("Requires an exact bot-owned, unattached rezzed root with observed Base/Owner permissions");
 		}
@@ -1732,8 +1737,7 @@ public class Prims extends Handler {
 			    object.primState==null||object.primState.attachmentState()!=0||
 			    object.primState.parentId()!=(object==root?0:root.id.value)||object.fullProperties==null||
 			    object.fullProperties.baseMask()==null||object.fullProperties.nextOwnerMask()==null||
-			    !object.fullProperties.owner().equalsIgnoreCase(connection.agent())||object.updateOwner==null||
-			    !object.updateOwner.toUUIDString().equalsIgnoreCase(connection.agent())||
+			    !object.fullProperties.owner().equalsIgnoreCase(connection.agent())||conflictingUpdateOwner(object,connection.agent())||
 			    (object.fullProperties.ownerMask()&object.fullProperties.baseMask()&0x4000)==0) {
 				throw new IllegalStateException("Permission target identity/owner/Modify/observed masks unavailable: "+object.fullid.toUUIDString());
 			}

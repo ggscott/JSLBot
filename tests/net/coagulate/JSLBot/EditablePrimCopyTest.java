@@ -39,6 +39,7 @@ class EditablePrimCopyTest {
 	}
 	static class Service extends Prims {
 		final Bot client; final List<Message> sent=new ArrayList<>(); final Map<Integer,Integer> next=new HashMap<>();
+		final Map<Integer,LLUUID> observedUpdateOwners=new HashMap<>();
 		int count,ownerMask=0xe000,cap=0xe000,groupMask=7,lateConflict;
 		boolean attached,foreign,incomplete,unknown,reply=true,removeOriginal,changeSession,loseAfterPermissions;
 		boolean loseReadback,driftGroup,driftLocal;
@@ -49,10 +50,12 @@ class EditablePrimCopyTest {
 		void update(int id) {
 			var data=new ObjectUpdate_bObjectData(); data.vid=new U32(id); data.vfullid=new LLUUID(uuid(id)); data.vpcode=new U8(9);
 			data.vparentid=new U32(id==101?(attached?7:0):101); data.vstate=new U8(attached&&id==101?0x62:0);
-			data.vownerid=new LLUUID(foreign?HudReadTest.OWNER:HudReadTest.WEARER); data.vupdateflags=new U32(2);
+			data.vownerid=observedUpdateOwners.containsKey(id)?java.util.Objects.requireNonNullElse(observedUpdateOwners.get(id),new LLUUID()):
+				new LLUUID(foreign?HudReadTest.OWNER:HudReadTest.WEARER); data.vupdateflags=new U32(2);
 			data.vscale=new LLVector3(1,1,1); data.vobjectdata.value=new byte[60]; data.vpathcurve=new U8(16); data.vprofilecurve=new U8(1);
 			data.vtextureentry=new Variable2(new byte[47]); client.region.getObject(id).requested=true;
 			var packet=new ObjectUpdate(); packet.bobjectdata=List.of(data); objects().objectUpdateUDPImmediate(new UDPEvent(client,client.region,packet,"ObjectUpdate"));
+			if(observedUpdateOwners.containsKey(id)&&observedUpdateOwners.get(id)==null) { client.region.getObject(id).updateOwner=null; }
 		}
 		void properties(int id) {
 			var data=new ObjectProperties_bObjectData(); data.vobjectid=new LLUUID(uuid(id));
@@ -204,5 +207,43 @@ class EditablePrimCopyTest {
 			String error=assertThrows(IOException.class,()->f.service.takeCopy(ROOT,FOLDER,true)).getMessage();
 			assertTrue(error.contains("outcome unknown")); assertEquals(1,mutations(f.service).size());
 		}
+	}
+	@Test void missingOrZeroUpdateOwnerAllowsFullPropertyOwnedPermissionPreviewAndExecutionForRootAndChildren() throws Exception {
+		for(int id:new int[]{101,102}) {
+			for(LLUUID observation:new LLUUID[]{null,new LLUUID()}) {
+				var f=fixture(2); f.service.observedUpdateOwners.put(id,observation);
+				var preview=com.google.gson.JsonParser.parseString(f.service.addNextOwner(ROOT,0xe000,false,false)).getAsJsonObject();
+				assertTrue(preview.get("preview").getAsBoolean()); assertTrue(mutations(f.service).isEmpty());
+				var result=com.google.gson.JsonParser.parseString(f.service.addNextOwner(ROOT,0xe000,true,true)).getAsJsonObject();
+				assertEquals("verified",result.get("status").getAsString());
+				assertEquals(1,mutations(f.service).size()); assertInstanceOf(ObjectPermissions.class,mutations(f.service).get(0));
+				ObjectData target=f.bot.region.getObject(id);
+				assertEquals(observation,target.updateOwner);
+				assertTrue(target.fullProperties.owner().equalsIgnoreCase(HudReadTest.WEARER));
+				assertEquals("ObjectProperties",target.fullProperties.source());
+			}
+		}
+	}
+	@Test void missingOrZeroUpdateOwnerAllowsTakeCopyAndOriginalReadbackWithAffirmativeFullProperties() throws Exception {
+		for(LLUUID observation:new LLUUID[]{null,new LLUUID()}) {
+			var f=fixture(1); f.service.observedUpdateOwners.put(101,observation);
+			var result=com.google.gson.JsonParser.parseString(f.service.takeCopy(ROOT,FOLDER,true)).getAsJsonObject();
+			assertEquals("copy-item-observed-original-preserved",result.get("status").getAsString());
+			assertEquals(1,mutations(f.service).size()); assertInstanceOf(DeRezObject.class,mutations(f.service).get(0));
+			assertEquals(observation,f.bot.region.getObject(101).updateOwner);
+			assertTrue(f.bot.region.getObject(101).fullProperties.owner().equalsIgnoreCase(HudReadTest.WEARER));
+		}
+	}
+	@Test void explicitConflictingUpdateOwnerStillRejectsPermissionRootChildAndTakeCopyBeforeMutation() throws Exception {
+		for(int id:new int[]{101,102}) {
+			var f=fixture(2); f.service.observedUpdateOwners.put(id,new LLUUID(HudReadTest.OWNER));
+			assertThrows(IllegalStateException.class,()->f.service.addNextOwner(ROOT,0xe000,false,false));
+			assertTrue(mutations(f.service).isEmpty());
+			assertTrue(f.bot.region.getObject(id).fullProperties.owner().equalsIgnoreCase(HudReadTest.WEARER));
+		}
+		var f=fixture(1); f.service.observedUpdateOwners.put(101,new LLUUID(HudReadTest.OWNER));
+		assertThrows(IllegalStateException.class,()->f.service.takeCopy(ROOT,FOLDER,true));
+		assertTrue(mutations(f.service).isEmpty());
+		assertTrue(f.bot.region.getObject(101).fullProperties.owner().equalsIgnoreCase(HudReadTest.WEARER));
 	}
 }

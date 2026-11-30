@@ -50,6 +50,10 @@ running capture helper to prove **complete linkset membership**, then requires
 fresh full properties and bot ownership/Modify on every member of an unattached,
 unparented root. It does not install or start a helper. Missing capture evidence,
 unknown masks, membership/identity drift or insufficient rights fail closed.
+Fresh full `ObjectProperties` proves ownership. The separate `ObjectUpdate`
+sound/particle `OwnerID` observation may be missing/zero on ordinary prims and
+is not contrary evidence; an explicit nonzero conflicting update owner still
+rejects both permission additions and take-copy.
 Only comma-separated `modify`, `copy`, `transfer` additions are supported:
 `ObjectPermissions` uses field `PERM_NEXT_OWNER` (`0x10`), `Set=1`,
 `Override=false`, with at most 32 members per packet. No bits are cleared and
