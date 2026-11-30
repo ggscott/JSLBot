@@ -18,10 +18,15 @@ import javax.annotation.Nullable;
 
 public class ObjectData {
 	public record Properties(String name,String description,String owner,String group,String creator,String lastOwner,
-	                         int ownerMask,int groupMask,int everyoneMask,String source,long receivedAt,Short inventorySerial) {
+	                         int ownerMask,int groupMask,int everyoneMask,String source,long receivedAt,Short inventorySerial,
+	                         Integer baseMask,Integer nextOwnerMask) {
+		public Properties(String name,String description,String owner,String group,String creator,String lastOwner,
+		                  int ownerMask,int groupMask,int everyoneMask,String source,long receivedAt,Short inventorySerial) {
+			this(name,description,owner,group,creator,lastOwner,ownerMask,groupMask,everyoneMask,source,receivedAt,inventorySerial,null,null);
+		}
 		public Properties(String name,String description,String owner,String group,String creator,String lastOwner,
 		                  int ownerMask,int groupMask,int everyoneMask,String source,long receivedAt) {
-			this(name,description,owner,group,creator,lastOwner,ownerMask,groupMask,everyoneMask,source,receivedAt,null);
+			this(name,description,owner,group,creator,lastOwner,ownerMask,groupMask,everyoneMask,source,receivedAt,null,null,null);
 		}
 	}
 	public volatile Properties properties;

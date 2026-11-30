@@ -264,7 +264,8 @@ public class Objects extends Handler {
 				net.coagulate.JSLBot.Prims.PrimTracking.string(data.vdescription.value),data.vownerid.toUUIDString(),
 				data.vgroupid.toUUIDString(),data.vcreatorid.toUUIDString(),data.vlastownerid.toUUIDString(),
 				data.vownermask.value,data.vgroupmask.value,data.veveryonemask.value,"ObjectProperties",System.currentTimeMillis(),
-				data.vinventoryserial==null?null:data.vinventoryserial.value),true);
+				data.vinventoryserial==null?null:data.vinventoryserial.value,
+				data.vbasemask==null?null:data.vbasemask.value,data.vnextownermask==null?null:data.vnextownermask.value),true);
 		}
 	}
 	private static void storeProperties(ObjectData object,ObjectData.Properties data,boolean full) {

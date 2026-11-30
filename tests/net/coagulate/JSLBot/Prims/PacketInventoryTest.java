@@ -10,6 +10,19 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class PacketInventoryTest {
 	static PrimPackets.Identity identity() { return new PrimPackets.Identity(LayoutTest.ROOT,LayoutTest.CHILD); }
+	@Test void nextOwnerAndTakeCopyWirePacketsOnlyUseRequestedFieldsAndPreserveTheTransaction() {
+		var packet=PrimPackets.nextOwner(identity(),List.of(42,43),0xe000);
+		var wire=ByteBuffer.allocate(packet.size()); packet.writeBytes(wire); wire.flip();
+		var decoded=new ObjectPermissions(); decoded.readBytes(wire);
+		assertEquals(0,decoded.bheaderdata.voverride.value); assertEquals(2,decoded.bobjectdata.size());
+		for(var data:decoded.bobjectdata) { assertEquals(0x10,data.vfield.value); assertEquals(1,data.vset.value); assertEquals(0xe000,data.vmask.value); }
+		assertThrows(IllegalArgumentException.class,()->PrimPackets.nextOwner(identity(),List.of(42),0x80000));
+		var copy=PrimPackets.derez(identity(),42,1,LayoutTest.CHILD);
+		wire=ByteBuffer.allocate(copy.size()); copy.writeBytes(wire); wire.flip();
+		var observed=new DeRezObject(); observed.readBytes(wire);
+		assertEquals(1,observed.bagentblock.vdestination.value); assertEquals(copy.bagentblock.vtransactionid,observed.bagentblock.vtransactionid);
+		assertEquals(new LLUUID(LayoutTest.CHILD),observed.bagentblock.vdestinationid);
+	}
 	@Test void stoppedCompiledItemRenameUsesExactInventoryIdentityWithoutAssetTransactionOrStartField() {
 		var item=new TaskInventory.Item(LayoutTest.CHILD,LayoutTest.ROOT,LayoutTest.ROOT,LayoutTest.ROOT,
 			LayoutTest.ROOT,LayoutTest.CHILD,0xe000,0xe000,0,0,0x80000,false,10,10,0,0,0,"HUD","saved state",123);

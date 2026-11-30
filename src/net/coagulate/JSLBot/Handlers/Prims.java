@@ -1642,6 +1642,10 @@ public class Prims extends Handler {
 		return result;
 	}
 	public synchronized String derezPrim(String selector,String destination,String folder,boolean execute,boolean confirmDelete) {
+		if ("copy".equals(destination)) {
+			try { return takeCopy(selector,folder,execute); }
+			catch (IOException e) { throw new IllegalStateException(e.getMessage(),e); }
+		}
 		int code=switch (destination) { case "take"->4; case "trash"->6; case "return"->9;
 			default->throw new IllegalArgumentException("Destination must be take, trash or return"); };
 		if (code!=9) { Layout.uuid(folder); }
@@ -1652,6 +1656,143 @@ public class Prims extends Handler {
 		sendChecked(region,PrimPackets.derez(identity(),p.id.value,code,folder),p,uuid);
 		await(()->region.getObject(new LLUUID(uuid))==null,15000,"Derez not verified; inspect before retrying");
 		return "Derez disappearance verified";
+	}
+	private void ownedStandalone(Connection connection,ObjectData root,int permission) {
+		connected(connection);
+		if (root.fullid==null||connection.region().getObject(root.fullid)!=root||root.primState==null||
+		    root.primState.pcode()!=9||root.primState.parentId()!=0||root.primState.attachmentState()!=0||
+		    root.fullProperties==null||root.fullProperties.baseMask()==null||
+		    !root.fullProperties.owner().equalsIgnoreCase(connection.agent())||
+		    root.updateOwner==null||!root.updateOwner.toUUIDString().equalsIgnoreCase(connection.agent())||
+		    (root.fullProperties.ownerMask()&root.fullProperties.baseMask()&permission)!=permission) {
+			throw new IllegalStateException("Requires an exact bot-owned, unattached rezzed root with observed Base/Owner permissions");
+		}
+	}
+	public synchronized String takeCopy(String selector,String folder,boolean execute) throws IOException {
+		String uuid=Reindex.id(selector); Layout.uuid(folder);
+		if (!execute) { return "Preview: non-destructive take-copy of "+uuid+" into explicit owned agent folder "+folder+"; execute true required"; }
+		Connection connection=connection(); Inventory inventory=inventory(); LLUUID destination=new LLUUID(folder);
+		inventory.requireOwnedFolder(destination);
+		ObjectData root=resolve(connection.region(),uuid); int local=root.id.value;
+		refresh(connection.region(),List.of(root)); ownedStandalone(connection,root,0x8000);
+		Message raw=PrimPackets.derez(connection.identity(),local,1,folder);
+		DeRezObject packet=(DeRezObject)raw;
+		String transaction=packet.bagentblock.vtransactionid.toUUIDString();
+		boolean attempted=false;
+		try (Inventory.CopyReceipt receipt=inventory.beginCopy(packet.bagentblock.vtransactionid,destination,
+		                                                     root.fullProperties.name(),root.fullProperties.description())) {
+			attempted=true;
+			guardedSend(connection,packet,()->{
+				ownedStandalone(connection,root,0x8000);
+				if (root.id.value!=local||!root.fullid.toUUIDString().equalsIgnoreCase(uuid)) { throw new IllegalStateException("Take-copy root identity changed"); }
+				receipt.markSent();
+			});
+			long deadline=System.nanoTime()+handoffTimeoutMillis*1_000_000;
+			TaskInventory.Item item=receipt.item();
+			while (item==null&&System.nanoTime()<deadline) {
+				connected(connection);
+				try { Thread.sleep(25); }
+				catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IOException("Take-copy wait interrupted",e); }
+				item=receipt.item();
+			}
+			if (item==null) { item=receipt.fallback(inventory.refreshAgentFolderItems(destination)); }
+			connected(connection);
+			if (resolve(connection.region(),uuid)!=root||root.id.value!=local) { throw new IOException("Original root identity not preserved"); }
+			refresh(connection.region(),List.of(root)); ownedStandalone(connection,root,0x8000);
+			if (!root.fullid.toUUIDString().equalsIgnoreCase(uuid)||root.id.value!=local) { throw new IOException("Original root identity changed during readback"); }
+			if (!item.equals(receipt.item())||!item.equals(inventory.primItem(new LLUUID(item.id())))) {
+				throw new IOException("Take-copy item evidence changed during original-root verification");
+			}
+			connected(connection);
+			Map<String,Object> result=new LinkedHashMap<>();
+			result.put("status","copy-item-observed-original-preserved"); result.put("transaction",transaction);
+			result.put("binding",receipt.binding()); result.put("original",uuid); result.put("item",item.id());
+			result.put("name",item.name()); result.put("folder",item.parent()); result.put("type",item.type());
+			result.put("inventoryType",item.inventoryType()); result.put("baseMask",Integer.toUnsignedLong(item.baseMask()));
+			result.put("ownerMask",Integer.toUnsignedLong(item.ownerMask())); result.put("nextOwnerMask",Integer.toUnsignedLong(item.nextOwnerMask()));
+			result.put("everyoneMask",Integer.toUnsignedLong(item.everyoneMask())); result.put("groupMask",Integer.toUnsignedLong(item.groupMask()));
+			result.put("groupOwned",item.groupOwned()); result.put("flags",Integer.toUnsignedLong(item.flags()));
+			result.put("recipientAcceptance","not offered or verified");
+			return Layout.JSON.toJson(result);
+		} catch (IOException|RuntimeException e) {
+			if (!attempted) { throw e; }
+			throw new IOException("Take-copy outcome unknown; transaction="+transaction+" root="+uuid+" local="+Integer.toUnsignedString(local)+
+			                      "; never auto-retry (duplicate copies possible): "+e.getMessage(),e);
+		}
+	}
+	private void permissionMembers(Connection connection,ObjectData root,List<ObjectData> members,Map<ObjectData,Integer> locals) {
+		ownedStandalone(connection,root,0x4000); Set<ObjectData> expected=new HashSet<>(members),observed=new HashSet<>();
+		for (int id:connection.region().getObjects()) {
+			ObjectData object=connection.region().getObject(id);
+			if (object==root||object.primState!=null&&object.primState.parentId()==root.id.value) { observed.add(object); }
+		}
+		if (!observed.equals(expected)) { throw new IllegalStateException("Permission target linkset membership changed/incomplete"); }
+		for (ObjectData object:members) {
+			if (connection.region().getObject(object.fullid)!=object||object.id.value!=locals.get(object)||
+			    object.primState==null||object.primState.attachmentState()!=0||
+			    object.primState.parentId()!=(object==root?0:root.id.value)||object.fullProperties==null||
+			    object.fullProperties.baseMask()==null||object.fullProperties.nextOwnerMask()==null||
+			    !object.fullProperties.owner().equalsIgnoreCase(connection.agent())||object.updateOwner==null||
+			    !object.updateOwner.toUUIDString().equalsIgnoreCase(connection.agent())||
+			    (object.fullProperties.ownerMask()&object.fullProperties.baseMask()&0x4000)==0) {
+				throw new IllegalStateException("Permission target identity/owner/Modify/observed masks unavailable: "+object.fullid.toUUIDString());
+			}
+		}
+	}
+	public synchronized String addNextOwner(String selector,int bits,boolean execute,boolean confirm) {
+		String uuid=Reindex.id(selector);
+		PrimPackets.nextOwner(identity(),List.of(1),bits);
+		if (execute) { require(confirm,"confirmPermissions"); }
+		Connection connection=connection();
+		Layout.Snapshot snapshot=captureHUD(uuid,null);
+		ObjectData root=resolve(connection.region(),uuid);
+		List<ObjectData> members=snapshot.prims().stream().map(p->resolve(connection.region(),p.uuid())).toList();
+		Map<ObjectData,Integer> locals=new HashMap<>(); Map<ObjectData,ObjectData.Properties> before=new HashMap<>();
+		Map<ObjectData,String> identities=new HashMap<>();
+		for (int index=0;index<members.size();index++) {
+			ObjectData member=members.get(index); Layout.Prim captured=snapshot.prims().get(index);
+			if (captured.localId()!=Integer.toUnsignedLong(member.id.value)||!captured.uuid().equalsIgnoreCase(member.fullid.toUUIDString())) {
+				throw new IllegalStateException("Permission target UUID/local identity changed after capture: "+captured.uuid());
+			}
+			locals.put(member,member.id.value); before.put(member,member.fullProperties); identities.put(member,member.fullid.toUUIDString());
+		}
+		permissionMembers(connection,root,members,locals);
+		List<Integer> submitted=new ArrayList<>();
+		try {
+			if (execute) {
+				for (int offset=0;offset<members.size();offset+=32) {
+					List<Integer> chunk=members.subList(offset,Math.min(offset+32,members.size())).stream().map(p->p.id.value).toList();
+					guardedSend(connection,PrimPackets.nextOwner(connection.identity(),chunk,bits),()->{
+						permissionMembers(connection,root,members,locals);
+						for (ObjectData member:members) { if (!member.fullid.toUUIDString().equalsIgnoreCase(identities.get(member))) { throw new IllegalStateException("Permission target UUID changed"); } }
+					});
+					submitted.addAll(chunk);
+				}
+				refresh(connection.region(),members); permissionMembers(connection,root,members,locals);
+			}
+			List<Map<String,Object>> rows=new ArrayList<>(); boolean capped=false;
+			for (ObjectData member:members) {
+				ObjectData.Properties old=before.get(member),now=member.fullProperties;
+				if (!member.fullid.toUUIDString().equalsIgnoreCase(identities.get(member))||
+				    !old.baseMask().equals(now.baseMask())||old.ownerMask()!=now.ownerMask()||
+				    old.groupMask()!=now.groupMask()||old.everyoneMask()!=now.everyoneMask()||
+				    (now.nextOwnerMask()&old.nextOwnerMask())!=old.nextOwnerMask()) {
+					throw new IllegalStateException("Permission readback changed unrelated masks or cleared existing next-owner bits: "+identities.get(member));
+				}
+				int missing=bits&~now.nextOwnerMask(); capped|=missing!=0;
+				Map<String,Object> row=new LinkedHashMap<>(); row.put("uuid",identities.get(member)); row.put("local",Integer.toUnsignedLong(member.id.value));
+				row.put("before",Integer.toUnsignedLong(old.nextOwnerMask())); row.put("after",Integer.toUnsignedLong(now.nextOwnerMask()));
+				row.put("missingRequestedBits",Integer.toUnsignedLong(missing)); rows.add(row);
+			}
+			Map<String,Object> result=new LinkedHashMap<>(); result.put("preview",!execute); result.put("root",uuid);
+			result.put("requestedMask",Integer.toUnsignedLong(bits)); result.put("status",!execute?"preview":capped?"partial-simulator-capped":"verified");
+			result.put("prims",rows); result.put("contents","Task inventory/script permissions untouched; editable contents not certified");
+			connected(connection);
+			return Layout.JSON.toJson(result);
+		} catch (RuntimeException e) {
+			throw new IllegalStateException("Next-owner additions not fully verified; submitted locals="+submitted+
+				"; inspect readbacks before any retry; no rollback/clear attempted: "+e.getMessage(),e);
+		}
 	}
 	public synchronized ApplyResult apply(Layout.Snapshot baseline,Layout.Document layout,Options options) {
 		if (options.allowReindex()) {
@@ -2451,12 +2592,16 @@ public class Prims extends Handler {
 		if (p.name==null) { unknowns.add("Name not received"); }
 		if (p.description==null) { unknowns.add("Description not received"); }
 		if (properties==null) { unknowns.add("Permissions not received"); }
+		if (properties==null||properties.baseMask()==null) { unknowns.add("baseMask not received in full ObjectProperties"); }
+		if (properties==null||properties.nextOwnerMask()==null) { unknowns.add("nextOwnerMask not received in full ObjectProperties"); }
 		result.put("unknowns",unknowns);
 		result.put("owner",properties==null?null:properties.owner()); result.put("group",properties==null?null:properties.group());
 		result.put("creator",properties==null?null:properties.creator());
 		result.put("ownerMask",properties==null?null:Integer.toUnsignedLong(properties.ownerMask()));
 		result.put("groupMask",properties==null?null:Integer.toUnsignedLong(properties.groupMask()));
 		result.put("everyoneMask",properties==null?null:Integer.toUnsignedLong(properties.everyoneMask()));
+		result.put("baseMask",properties==null||properties.baseMask()==null?null:Integer.toUnsignedLong(properties.baseMask()));
+		result.put("nextOwnerMask",properties==null||properties.nextOwnerMask()==null?null:Integer.toUnsignedLong(properties.nextOwnerMask()));
 		result.put("propertiesSource",properties==null?null:properties.source());
 		result.put("propertiesAt",properties==null?null:properties.receivedAt()); result.put("completePrimAt",p.completePrimAt);
 		result.put("updateOwner",p.updateOwner==null?null:p.updateOwner.toUUIDString());
@@ -2558,13 +2703,26 @@ public class Prims extends Handler {
 	                                @Param(name="pauseScripts",description="Explicit true to pause scripts") String pause) throws IOException {
 		return delinkExisting(baseline(event,file),Integer.parseInt(link),options(execute,confirm,null,pause));
 	}
-	@CmdHelp(description="Preview/take, trash or return a rezzed root; never silently detaches a worn HUD")
+	@CmdHelp(description="Preview/copy, take, trash or return a rezzed root; never silently detaches a worn HUD")
 	public String primDerezCommand(CommandEvent event,@Param(name="target",description="Rezzed root selector") String target,
-	                               @Param(name="destination",description="take, trash, or return") String destination,
-	                               @Param(name="folder",description="Explicit inventory folder UUID for take/trash") String folder,
+	                               @Param(name="destination",description="copy, take, trash, or return") String destination,
+	                               @Param(name="folder",description="Explicit inventory folder UUID; copy requires an owned Objects/custom folder") String folder,
 	                               @Param(name="execute",description="Explicit true to derez") String execute,
 	                               @Param(name="confirmDelete",description="Explicit true destructive-operation confirmation") String confirm) {
 		return derezPrim(target,destination,folder,flag(execute),flag(confirm));
+	}
+	@CmdHelp(description="Add only next-owner Modify/Copy/Transfer bits across a fully captured standalone linkset; never edits contents")
+	public String primNextOwnerCommand(CommandEvent event,@Param(name="target",description="Exact standalone root UUID") String target,
+	                                  @Param(name="permissions",description="Comma-separated modify,copy,transfer bits to add") String permissions,
+	                                  @Param(name="execute",description="Explicit true to add; default read-only preview") String execute,
+	                                  @Param(name="confirmPermissions",description="Explicit true whole-linkset permission confirmation") String confirm) {
+		int bits=0;
+		if (permissions==null) { throw new IllegalArgumentException("Explicit permissions required"); }
+		for (String permission:permissions.split(",",-1)) {
+			bits|=switch(permission.trim()) { case "modify"->0x4000; case "copy"->0x8000; case "transfer"->0x2000;
+				default->throw new IllegalArgumentException("Only modify,copy,transfer additions allowed"); };
+		}
+		return addNextOwner(target,bits,flag(execute),flag(confirm));
 	}
 	@CmdHelp(description="Move a rezzed root to the explicit trash folder; requires both confirmations")
 	public String primDeleteCommand(CommandEvent event,@Param(name="target",description="Rezzed root selector") String target,

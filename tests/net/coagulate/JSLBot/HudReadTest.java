@@ -135,6 +135,21 @@ class HudReadTest {
 		f.prims.primReadCommand(f.event(),ROOT);
 		assertFalse(f.prims.sent.stream().anyMatch(m->m instanceof ObjectDeselect));
 	}
+	@Test void baseAndNextOwnerMasksRequireFullObservedFieldsAndAreNeverInferredFromFamilyOrOwner() throws Exception {
+		Fixture f=fixture();
+		var before=com.google.gson.JsonParser.parseString(f.prims.primFindCommand(f.event(),ROOT)).getAsJsonObject();
+		assertTrue(before.get("baseMask").isJsonNull()); assertTrue(before.get("nextOwnerMask").isJsonNull());
+		var family=new ObjectPropertiesFamily(); family.bobjectdata.vobjectid=new LLUUID(ROOT); family.bobjectdata.vownermask=new U32(0x7fffffff);
+		((net.coagulate.JSLBot.Handlers.Objects)f.bot.getHandler("Objects")).objectPropertiesFamilyUDPImmediate(new UDPEvent(f.bot,f.bot.region,family,"ObjectPropertiesFamily"));
+		var familyOnly=com.google.gson.JsonParser.parseString(f.prims.primFindCommand(f.event(),ROOT)).getAsJsonObject();
+		assertTrue(familyOnly.get("baseMask").isJsonNull()); assertTrue(familyOnly.get("nextOwnerMask").isJsonNull());
+		f.prims.primReadCommand(f.event(),ROOT);
+		var packet=new ObjectProperties(); var data=new ObjectProperties_bObjectData(); data.vobjectid=new LLUUID(ROOT);
+		data.vbasemask=new U32(0x7fffffff); data.vnextownermask=new U32(0x80000000); packet.bobjectdata=List.of(data);
+		((net.coagulate.JSLBot.Handlers.Objects)f.bot.getHandler("Objects")).objectPropertiesUDPImmediate(new UDPEvent(f.bot,f.bot.region,packet,"ObjectProperties"));
+		var observed=com.google.gson.JsonParser.parseString(f.prims.primFindCommand(f.event(),ROOT)).getAsJsonObject();
+		assertEquals(2147483647L,observed.get("baseMask").getAsLong()); assertEquals(2147483648L,observed.get("nextOwnerMask").getAsLong());
+	}
 	@Test void staleDiagnosticsIdentifyTheMissingReplyAndRestoreSelection() throws Exception {
 		Fixture f=fixture(); f.prims.properties=false; f.prims.familyReply=true;
 		String missingProperties=assertThrows(IllegalStateException.class,()->f.prims.primReadCommand(f.event(),ROOT)).getMessage();

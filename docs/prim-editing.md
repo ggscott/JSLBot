@@ -30,6 +30,80 @@ Use the bot's normal locally configured account/grid login. Read-only discovery 
 
 No extra credentials are introduced. Never send account configuration, passwords, capability URLs, or complete chat/network logs to another agent. Share only the structured capture output. Tests never log into a grid. The module does not silently attach, detach, or rez an inventory HUD: normal login/auto-attachment must make the HUD available on the bot's avatar.
 
+## Add prim next-owner bits and take a non-destructive inventory copy
+
+`primFind` and fresh `primRead` expose unsigned `baseMask` and `nextOwnerMask`.
+Missing full `ObjectProperties` fields are JSON `null` with explicit unknowns;
+family/owner masks are never used to infer them.
+
+```text
+primNextOwner target <exact-standalone-root-UUID> permissions modify,copy,transfer
+primNextOwner target <exact-standalone-root-UUID> permissions modify,copy,transfer execute true confirmPermissions true
+primDerez target <exact-standalone-root-UUID> destination copy folder <owned-agent-folder-UUID>
+primDerez target <exact-standalone-root-UUID> destination copy folder <owned-agent-folder-UUID> execute true
+inventoryItem item <returned-new-inventory-item-UUID>
+inventorySend item <returned-new-inventory-item-UUID> target <recipient-avatar-UUID>
+```
+
+The next-owner command previews with fresh reads by default. It uses the existing
+running capture helper to prove **complete linkset membership**, then requires
+fresh full properties and bot ownership/Modify on every member of an unattached,
+unparented root. It does not install or start a helper. Missing capture evidence,
+unknown masks, membership/identity drift or insufficient rights fail closed.
+Only comma-separated `modify`, `copy`, `transfer` additions are supported:
+`ObjectPermissions` uses field `PERM_NEXT_OWNER` (`0x10`), `Set=1`,
+`Override=false`, with at most 32 members per packet. No bits are cleared and
+base/owner/group/everyone masks, geometry, inventory and script permissions are
+not written. Fresh final readbacks report every prim's before/after next-owner
+mask and missing requested bits; `partial-simulator-capped` is **not verified
+permission success**. Lost readbacks or unexpected changes are errors, with
+submitted local IDs and no automatic rollback or mutation retry.
+
+`destination copy` uses `DRD_ACQUIRE_TO_AGENT_INVENTORY` (`1`), not take (`4`).
+It requires an exact bot-owned standalone root with observed Base/Owner Copy,
+an explicit cached owned Objects/custom folder, and `execute true`; it does
+**not** require `confirmDelete`. It never detaches, deletes, changes permissions,
+stops scripts, or sends an offer automatically. Initial inventory download must
+be complete. A fresh folder baseline precedes the single DeRez request.
+
+`BulkUpdateInventory` and simulator-approved `UpdateCreateInventoryItem` replies
+(UDP or EventQueue) populate the existing item cache with observed metadata and
+correlate the new item by DeRez transaction, agent, session, region, folder,
+identity, object types and labels. Identical repeated notifications are harmless;
+conflicting/multiple items, rejected or incomplete evidence are errors. If that
+notification is absent, one folder fetch allows only a sole matching new arrival,
+preserved existing items and no contradictory known transaction. Subfolders in
+Objects are allowed; exclusive script-backup folder checks remain unchanged.
+The fallback cannot certify provenance amid an unseen concurrent identical
+arrival: keep this folder free of concurrent operations. Current
+[OpenSim's asynchronous derez queue](https://github.com/opensim/opensim/blob/master/OpenSim/Region/Framework/Scenes/AsyncSceneObjectGroupDeleter.cs)
+does not carry the transaction into its inventory-copy work; the
+[viewer reads inventory transaction IDs](https://github.com/secondlife/viewer/blob/develop/indra/newview/llinventorymodel.cpp),
+but a server is not assumed to echo them reliably.
+
+The delivery wait uses `Prims.handoffTimeoutMillis` and folder fetches use the
+existing CAPS connect/read timeouts. **DeRez is never automatically repeated**:
+a timeout/ambiguity reports outcome unknown with transaction/root/local IDs,
+because the inventory copy may already exist. Success also requires fresh
+readback that the original root retains the same UUID/local identity. The result
+contains the new item UUID/name/folder/types, actual base/owner/next-owner/
+everyone/group masks, group-owned state and flags, plus its correlation method.
+That cached UUID is immediately usable by `inventorySend`.
+
+`inventorySend` returns `offerTransaction=<UUID>`, exactly the outgoing inventory
+offer's IM ID. Packet submission is **not recipient acceptance or delivery**.
+Inspect actual inventory masks/flags before offering; requested prim bits are
+not handoff eligibility evidence. Restricted contents remain restricted:
+being a script's creator or previous owner is not proof of current Modify
+permission or recompilable source. These commands never broaden protected
+script/helper permissions, remove scripts, or publish their source/configuration.
+Object Modify alone does not certify a fully editable set of contents.
+
+Typed prim APIs are `addNextOwner(root, bits, execute, confirmPermissions)` and
+`takeCopy(root, folder, execute)` (also `derezPrim(..., "copy", ...)`).
+No new credentials or configuration are introduced; keep `Inventory`, `Objects`,
+`Prims` and normal command authorization enabled.
+
 ## Receive and explicitly wear an editable working copy
 
 Keep `Inventory`, `Objects`, `CnC` and `Prims` enabled and wait for the normal initial inventory download. No new handler/configuration or credentials are required. Have the owner offer a trusted, **modifiable object copy** to the bot through the viewer's agent-to-agent inventory offer. Existing scripts in an object may run when it is attached; this interface does not automatically install, inspect or pause them.

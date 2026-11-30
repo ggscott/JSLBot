@@ -7,6 +7,13 @@ import net.coagulate.JSLBot.JSLBot;
 import net.coagulate.JSLBot.JSLBot.CmdHelp;
 import net.coagulate.JSLBot.LLSD.*;
 import net.coagulate.JSLBot.Packets.Messages.ImprovedInstantMessage;
+import net.coagulate.JSLBot.Packets.Messages.BulkUpdateInventory;
+import net.coagulate.JSLBot.Packets.Messages.UpdateCreateInventoryItem;
+import net.coagulate.JSLBot.Packets.Block;
+import net.coagulate.JSLBot.UDPEvent;
+import net.coagulate.JSLBot.XMLEvent;
+import net.coagulate.JSLBot.Regional;
+import net.coagulate.JSLBot.Prims.TaskInventory;
 import net.coagulate.JSLBot.Packets.Types.*;
 
 import javax.annotation.Nonnull;
@@ -29,6 +36,7 @@ public class Inventory extends Handler implements Runnable {
 	private final Map<LLUUID,InventoryAtom> inventory    =new HashMap<>();
 	private final Set<LLUUID>               downloadqueue=new HashSet<>();
 	private volatile boolean                inventorycomplete;
+	private final Map<String,CopyReceipt> copyReceipts=new java.util.concurrent.ConcurrentHashMap<>();
 	
 	
 	public Inventory(@Nonnull final JSLBot bot,final Configuration config) {
@@ -38,6 +46,7 @@ public class Inventory extends Handler implements Runnable {
 	// ---------- INSTANCE ----------
 	@Override
 	public void loggedIn() {
+		copyReceipts.clear();
 		inventorytree.clear();
 		inventory.clear();
 		inventorycomplete=false;
@@ -360,8 +369,9 @@ public class Inventory extends Handler implements Runnable {
 		if (invitem==null) {
 			return "1 - Could not find item by that UUID";
 		}
-		sendInventory(invitem,targetuuid);
-		return "0 - Inventory transfer message sent";
+		LLUUID transaction=sendInventoryOffer(invitem,targetuuid);
+		return "0 - Inventory transfer message sent; offerTransaction="+transaction.toUUIDString()+
+			"; recipient acceptance/delivery unverified";
 	}
 	
 	private InventoryItem inventoryFind(@Nonnull final LLUUID uuid) {
@@ -383,6 +393,9 @@ public class Inventory extends Handler implements Runnable {
 	 * @param target UUID of avatar to receive item
 	 */
 	public void sendInventory(@Nonnull final InventoryItem item,@Nonnull final LLUUID target) {
+		sendInventoryOffer(item,target);
+	}
+	private LLUUID sendInventoryOffer(final InventoryItem item,final LLUUID target) {
 		@Nonnull final ImprovedInstantMessage im=new ImprovedInstantMessage(bot);
 		im.bmessageblock.vtoagentid=target;
 		im.bmessageblock.vdialog=ImprovedInstantMessage.InstantMessageDialog.InventoryOffered.getValue();
@@ -397,6 +410,7 @@ public class Inventory extends Handler implements Runnable {
 		System.arraycopy(item.id.content().array(),0,binary,1,16);
 		im.bmessageblock.vbinarybucket=new Variable2(binary);
 		bot.send(im,true);
+		return im.bmessageblock.vid;
 	}
 	
 	/**
@@ -562,6 +576,12 @@ public class Inventory extends Handler implements Runnable {
 		return folder;
 	}
 	public List<net.coagulate.JSLBot.Prims.TaskInventory.Item> refreshPrimFolderItems(LLUUID id) throws IOException {
+		return refreshFolderItems(id,true);
+	}
+	public List<TaskInventory.Item> refreshAgentFolderItems(LLUUID id) throws IOException {
+		return refreshFolderItems(id,false);
+	}
+	private List<TaskInventory.Item> refreshFolderItems(LLUUID id,boolean exclusive) throws IOException {
 		requireOwnedFolder(id); LLUUID session=bot.getSession(); var region=bot.getRegional();
 		LLSDMap response=requestPrimFolder(id),folder=exactPrimFolder(id,response);
 		if (!session.equals(bot.getSession())||region!=bot.getRegional()) { throw new IOException("Connection changed during folder refresh"); }
@@ -575,8 +595,227 @@ public class Inventory extends Handler implements Runnable {
 			    !seen.add(value.id().toLowerCase(Locale.ROOT))) { throw new IOException("Ambiguous/unowned folder item binding"); }
 			result.add(value);
 		}
-		if (!((LLSDArray)folder.get("categories")).get().isEmpty()) { throw new IOException("Backup folder contains unexpected subfolders"); }
+		if (exclusive&&!((LLSDArray)folder.get("categories")).get().isEmpty()) { throw new IOException("Backup folder contains unexpected subfolders"); }
 		return List.copyOf(result);
+	}
+	public final class CopyReceipt implements AutoCloseable {
+		private final String transaction,name,description,agent,session;
+		private final LLUUID folder;
+		private final Regional region;
+		private final Set<String> prior,priorFolder,foreign=new HashSet<>();
+		private final Map<String,TaskInventory.Item> arrived=new HashMap<>();
+		private boolean sent;
+		private String failure,binding="transaction";
+		private CopyReceipt(LLUUID transaction,LLUUID folder,String name,String description,List<TaskInventory.Item> baseline) {
+			this.transaction=transaction.toUUIDString().toLowerCase(Locale.ROOT); this.folder=folder; this.name=name; this.description=description;
+			agent=bot.getUUID().toUUIDString(); session=bot.getSession().toUUIDString(); region=bot.getRegional();
+			priorFolder=new HashSet<>(); for (TaskInventory.Item item:baseline) { priorFolder.add(item.id().toLowerCase(Locale.ROOT)); }
+			prior=new HashSet<>(priorFolder);
+			synchronized(inventory) { for (LLUUID id:inventory.keySet()) { prior.add(id.toUUIDString().toLowerCase(Locale.ROOT)); } }
+		}
+		private boolean current() {
+			return region==bot.getRegional()&&bot.getSession()!=null&&session.equalsIgnoreCase(bot.getSession().toUUIDString())&&
+				bot.getUUID()!=null&&agent.equalsIgnoreCase(bot.getUUID().toUUIDString());
+		}
+		public synchronized void markSent() {
+			if (!current()) { throw new IllegalStateException("Connection changed before take-copy"); }
+			sent=true;
+		}
+		private void validate(TaskInventory.Item item) throws IOException {
+			if (prior.contains(item.id().toLowerCase(Locale.ROOT))||!item.parent().equalsIgnoreCase(folder.toUUIDString())||
+			    !item.owner().equalsIgnoreCase(agent)||item.groupOwned()||item.type()!=6||item.inventoryType()!=6||
+			    !item.name().equals(name)||!item.description().equals(description)) {
+				throw new IOException("Take-copy item identity/owner/folder/type/name binding unavailable");
+			}
+		}
+		private synchronized void observe(String tx,TaskInventory.Item item) throws IOException {
+			if (!sent||!current()) { return; }
+			if (!transaction.equalsIgnoreCase(tx)) {
+				if (!tx.equals("00000000-0000-0000-0000-000000000000")&&item.parent().equalsIgnoreCase(folder.toUUIDString())) {
+					foreign.add(item.id().toLowerCase(Locale.ROOT));
+				}
+				return;
+			}
+			try {
+				validate(item);
+				TaskInventory.Item previous=arrived.putIfAbsent(item.id().toLowerCase(Locale.ROOT),item);
+				if (arrived.size()>1||previous!=null&&!previous.equals(item)) { throw new IOException("Ambiguous take-copy transaction items"); }
+			} catch (IOException e) { failure=e.getMessage(); throw e; }
+		}
+		public synchronized TaskInventory.Item item() throws IOException {
+			if (!current()) { throw new IOException("Connection changed during take-copy"); }
+			if (failure!=null) { throw new IOException(failure); }
+			return arrived.isEmpty()?null:arrived.values().iterator().next();
+		}
+		public synchronized TaskInventory.Item fallback(List<TaskInventory.Item> items) throws IOException {
+			TaskInventory.Item correlated=item(); if (correlated!=null) { return correlated; }
+			Set<String> now=new HashSet<>(); List<TaskInventory.Item> added=new ArrayList<>();
+			for (TaskInventory.Item item:items) {
+				String id=item.id().toLowerCase(Locale.ROOT); now.add(id);
+				if (!prior.contains(id)) { added.add(item); }
+			}
+			if (!now.containsAll(priorFolder)||added.size()!=1||foreign.contains(added.get(0).id().toLowerCase(Locale.ROOT))) {
+				throw new IOException("Take-copy outcome unknown: folder arrival missing/ambiguous or has another transaction");
+			}
+			validate(added.get(0)); binding="exclusive-folder-arrival";
+			arrived.put(added.get(0).id().toLowerCase(Locale.ROOT),added.get(0)); return added.get(0);
+		}
+		public String binding() { return binding; }
+		public synchronized void close() { sent=false; copyReceipts.remove(transaction,this); }
+	}
+	public CopyReceipt beginCopy(LLUUID transaction,LLUUID folder,String name,String description) throws IOException {
+		requireOwnedFolder(folder); LLUUID session=bot.getSession(); Regional region=bot.getRegional();
+		List<TaskInventory.Item> baseline=refreshAgentFolderItems(folder);
+		if (region!=bot.getRegional()||!session.equals(bot.getSession())) { throw new IOException("Connection changed during take-copy preflight"); }
+		CopyReceipt receipt=new CopyReceipt(transaction,folder,name,description,baseline);
+		if (copyReceipts.putIfAbsent(receipt.transaction,receipt)!=null) { throw new IOException("Copy transaction already active"); }
+		return receipt;
+	}
+	public void bulkUpdateInventoryUDPImmediate(UDPEvent event) throws IOException {
+		BulkUpdateInventory packet=(BulkUpdateInventory)event.body();
+		inventoryUpdate(event.region(),packet.bagentdata.vagentid,packet.bagentdata.vtransactionid,true,packet.bitemdata);
+	}
+	public void updateCreateInventoryItemUDPImmediate(UDPEvent event) throws IOException {
+		UpdateCreateInventoryItem packet=(UpdateCreateInventoryItem)event.body();
+		inventoryUpdate(event.region(),packet.bagentdata.vagentid,packet.bagentdata.vtransactionid,
+			packet.bagentdata.vsimapproved!=null&&packet.bagentdata.vsimapproved.value!=0,packet.binventorydata);
+	}
+	public void bulkUpdateInventoryXMLImmediate(XMLEvent event) throws IOException {
+		inventoryUpdateXML(event,"ItemData",false);
+	}
+	public void updateCreateInventoryItemXMLImmediate(XMLEvent event) throws IOException {
+		inventoryUpdateXML(event,"InventoryData",true);
+	}
+	private void inventoryUpdateXML(XMLEvent event,String itemBlock,boolean approvalRequired) throws IOException {
+		if (event.region()!=bot.getRegional()) { return; }
+		if (!(event.body() instanceof LLSDMap body)) { throw new IOException("Inventory EventQueue body unavailable"); }
+		LLSDMap agent;
+		if (body.get("AgentData") instanceof LLSDArray blocks&&blocks.get().size()==1&&blocks.get().get(0) instanceof LLSDMap block) { agent=block; }
+		else if (body.get("AgentData") instanceof LLSDMap block) { agent=block; }
+		else { throw new IOException("Inventory EventQueue AgentData unavailable/ambiguous"); }
+		if (!bot.getUUID().equals(new LLUUID(primUUID(agent,"AgentID")))) { return; }
+		String transaction=primUUID(agent,"TransactionID"); CopyReceipt receipt=copyReceipts.get(transaction.toLowerCase(Locale.ROOT));
+		try {
+			if (approvalRequired&&(!(agent.get("SimApproved") instanceof LLSDBoolean approved)||!approved.get())) {
+				throw new IOException("Inventory creation approval missing/rejected");
+			}
+			if (!(body.get(itemBlock) instanceof LLSDArray blocks)) { throw new IOException("Inventory EventQueue item blocks unavailable"); }
+			List<LLSDMap> items=new ArrayList<>();
+			for (Atomic node:blocks.get()) {
+				if (!(node instanceof LLSDMap block)) { throw new IOException("Inventory EventQueue item block invalid"); }
+				items.add(inventoryMetadataXML(block));
+			}
+			publishInventoryItems(transaction,items);
+		} catch (IOException e) {
+			if (receipt!=null&&receipt.current()) { synchronized(receipt) { receipt.failure="Invalid/rejected take-copy EventQueue response"; } }
+			throw e;
+		}
+	}
+	private static int inventoryWireInteger(LLSDMap map,String field) throws IOException {
+		if (map.get(field) instanceof LLSDInteger value) { return value.get(); }
+		if (map.get(field) instanceof LLSDBinary value) {
+			try {
+				byte[] bytes=value.toByte();
+				if (bytes.length==4) { return java.nio.ByteBuffer.wrap(bytes).getInt(); }
+			} catch (IllegalArgumentException e) { throw new IOException("Invalid inventory EventQueue binary integer: "+field,e); }
+		}
+		throw new IOException("Inventory EventQueue integer unavailable: "+field);
+	}
+	private static LLSDMap inventoryMetadataXML(LLSDMap block) throws IOException {
+		LLSDMap item=new LLSDMap(),permissions=new LLSDMap(),sale=new LLSDMap();
+		for (String[] pair:new String[][]{{"item_id","ItemID"},{"parent_id","FolderID"},{"asset_id","AssetID"}}) {
+			item.put(pair[0],new LLSDUUID(new LLUUID(primUUID(block,pair[1]))));
+		}
+		for (String[] pair:new String[][]{{"creator_id","CreatorID"},{"owner_id","OwnerID"},{"group_id","GroupID"}}) {
+			permissions.put(pair[0],new LLSDUUID(new LLUUID(primUUID(block,pair[1]))));
+		}
+		for (String[] pair:new String[][]{{"base_mask","BaseMask"},{"owner_mask","OwnerMask"},{"group_mask","GroupMask"},
+		                                {"everyone_mask","EveryoneMask"},{"next_owner_mask","NextOwnerMask"}}) {
+			permissions.put(pair[0],new LLSDInteger(inventoryWireInteger(block,pair[1])));
+		}
+		if (!(block.get("GroupOwned") instanceof LLSDBoolean groupOwned)) { throw new IOException("Inventory EventQueue GroupOwned unknown"); }
+		permissions.put("is_owner_group",new LLSDBoolean(groupOwned.get()));
+		for (String[] pair:new String[][]{{"name","Name"},{"desc","Description"}}) {
+			if (!(block.get(pair[1]) instanceof LLSDString text)) { throw new IOException("Inventory EventQueue label unavailable"); }
+			item.put(pair[0],new LLSDString(text.toString()));
+		}
+		for (String[] pair:new String[][]{{"type","Type"},{"inv_type","InvType"},{"flags","Flags"},{"created_at","CreationDate"}}) {
+			item.put(pair[0],new LLSDInteger(inventoryWireInteger(block,pair[1])));
+		}
+		sale.put("sale_type",new LLSDInteger(inventoryWireInteger(block,"SaleType")));
+		sale.put("sale_price",new LLSDInteger(inventoryWireInteger(block,"SalePrice")));
+		item.put("permissions",permissions); item.put("sale_info",sale); return item;
+	}
+	private void inventoryUpdate(Regional region,LLUUID agent,LLUUID transaction,boolean approved,List<? extends Block> blocks) throws IOException {
+		if (region!=bot.getRegional()||bot.getUUID()==null||!bot.getUUID().equals(agent)) { return; }
+		CopyReceipt receipt=copyReceipts.get(transaction.toUUIDString().toLowerCase(Locale.ROOT));
+		if (!approved) {
+			if (receipt!=null&&receipt.current()) { synchronized(receipt) { receipt.failure="Simulator rejected take-copy inventory creation"; } }
+			return;
+		}
+		try {
+			List<LLSDMap> items=new ArrayList<>();
+			for (Block block:blocks) { items.add(inventoryMetadata(block)); }
+			publishInventoryItems(transaction.toUUIDString(),items);
+		} catch (IOException e) {
+			if (receipt!=null&&receipt.current()) { synchronized(receipt) { receipt.failure="Invalid take-copy inventory response"; } }
+			throw e;
+		}
+	}
+	private void publishInventoryItems(String transaction,List<LLSDMap> items) throws IOException {
+		List<TaskInventory.Item> decoded=new ArrayList<>();
+		for (LLSDMap data:items) {
+			TaskInventory.Item item=metadataItem(data);
+			if (!new LLUUID(item.id()).equals(new LLUUID())&&!item.owner().equalsIgnoreCase(bot.getUUID().toUUIDString())) { throw new IOException("Unowned inventory update"); }
+			synchronized(inventory) {
+				if (inventory.get(new LLUUID(item.id())) instanceof InventoryCategory) { throw new IOException("Inventory item/category identity collision"); }
+			}
+			decoded.add(item);
+		}
+		int index=0;
+		for (LLSDMap data:items) {
+			TaskInventory.Item item=decoded.get(index++);
+			LLUUID id=new LLUUID(primUUID(data,"item_id"));
+			if (id.equals(new LLUUID())) { continue; }
+			LLSDMap response=new LLSDMap(); LLSDArray array=new LLSDArray(); array.add(data); response.put("items",array);
+			cachePrimResponse(id,response);
+			for (CopyReceipt receipt:copyReceipts.values()) { receipt.observe(transaction,item); }
+		}
+	}
+	private static TaskInventory.Item metadataItem(LLSDMap data) throws IOException {
+		if (!(data.get("permissions") instanceof LLSDMap p)||!(data.get("sale_info") instanceof LLSDMap sale)||
+		    !(p.get("is_owner_group") instanceof LLSDBoolean groupOwned)||
+		    !(data.get("name") instanceof LLSDString name)||!(data.get("desc") instanceof LLSDString description)) {
+			throw new IOException("Inventory update permissions/sale/labels unavailable");
+		}
+		return new TaskInventory.Item(new LLUUID(primUUID(data,"item_id")).toUUIDString(),new LLUUID(primUUID(data,"parent_id")).toUUIDString(),
+			new LLUUID(primUUID(data,"asset_id")).toUUIDString(),
+			primUUID(p,"creator_id"),primUUID(p,"owner_id"),primUUID(p,"group_id"),integer(p,"base_mask"),integer(p,"owner_mask"),
+			integer(p,"group_mask"),integer(p,"everyone_mask"),integer(p,"next_owner_mask"),groupOwned.get(),
+			integer(data,"type"),integer(data,"inv_type"),integer(data,"flags"),integer(sale,"sale_type"),integer(sale,"sale_price"),
+			name.toString(),description.toString(),integer(data,"created_at"));
+	}
+	private static Object wireField(Block block,String name) throws IOException {
+		try { Object value=block.getClass().getField("v"+name).get(block); if (value!=null) { return value; } }
+		catch (ReflectiveOperationException e) { throw new IOException("Inventory packet field unavailable: "+name,e); }
+		throw new IOException("Inventory packet field missing: "+name);
+	}
+	private static LLSDMap inventoryMetadata(Block block) throws IOException {
+		LLSDMap item=new LLSDMap(),permissions=new LLSDMap(),sale=new LLSDMap();
+		for (String[] pair:new String[][]{{"item_id","itemid"},{"parent_id","folderid"},{"asset_id","assetid"}}) {
+			item.put(pair[0],new LLSDUUID((LLUUID)wireField(block,pair[1])));
+		}
+		for (String field:new String[]{"creator","owner","group"}) { permissions.put(field+"_id",new LLSDUUID((LLUUID)wireField(block,field+"id"))); }
+		for (String field:new String[]{"base","owner","group","everyone","nextowner"}) {
+			permissions.put(field.equals("nextowner")?"next_owner_mask":field+"_mask",new LLSDInteger(((U32)wireField(block,field+"mask")).value));
+		}
+		permissions.put("is_owner_group",new LLSDBoolean(((BOOL)wireField(block,"groupowned")).value!=0));
+		item.put("name",new LLSDString(net.coagulate.JSLBot.Prims.PrimTracking.string(((Variable1)wireField(block,"name")).value)));
+		item.put("desc",new LLSDString(net.coagulate.JSLBot.Prims.PrimTracking.string(((Variable1)wireField(block,"description")).value)));
+		item.put("type",new LLSDInteger(((S8)wireField(block,"type")).value)); item.put("inv_type",new LLSDInteger(((S8)wireField(block,"invtype")).value));
+		item.put("flags",new LLSDInteger(((U32)wireField(block,"flags")).value)); item.put("created_at",new LLSDInteger(((S32)wireField(block,"creationdate")).value));
+		sale.put("sale_type",new LLSDInteger(((U8)wireField(block,"saletype")).value)); sale.put("sale_price",new LLSDInteger(((S32)wireField(block,"saleprice")).value));
+		item.put("permissions",permissions); item.put("sale_info",sale); return item;
 	}
 	public boolean verifyNewPrimFolder(LLUUID parent,LLUUID id,String name) throws IOException {
 		requireOwnedFolder(parent); LLUUID session=bot.getSession(); var region=bot.getRegional();

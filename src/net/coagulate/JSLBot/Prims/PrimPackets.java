@@ -115,7 +115,7 @@ public final class PrimPackets {
 		}).toList(); return packet;
 	}
 	public static DeRezObject derez(Identity identity,int id,int destination,String folder) {
-		if (!Set.of(4,6,9).contains(destination)) { throw new IllegalArgumentException("Unsupported derez destination"); }
+		if (!Set.of(1,4,6,9).contains(destination)) { throw new IllegalArgumentException("Unsupported derez destination"); }
 		if (destination!=9) { Layout.uuid(folder); }
 		DeRezObject packet=agent(new DeRezObject(),identity);
 		packet.bagentblock.vdestination=new U8(destination);
@@ -123,6 +123,17 @@ public final class PrimPackets {
 		packet.bagentblock.vpacketcount=new U8(1); packet.bagentblock.vpacketnumber=new U8(1);
 		DeRezObject_bObjectData data=new DeRezObject_bObjectData(); data.vobjectlocalid=new U32(id);
 		packet.bobjectdata=List.of(data); return packet;
+	}
+	public static ObjectPermissions nextOwner(Identity identity,List<Integer> ids,int bits) {
+		if (bits==0||(bits&~0xe000)!=0||ids.isEmpty()||ids.size()>32) { throw new IllegalArgumentException("Only Modify/Copy/Transfer additions on 1..32 prims supported"); }
+		ObjectPermissions packet=agent(new ObjectPermissions(),identity); packet.bheaderdata.voverride=bool(false);
+		packet.bobjectdata=new ArrayList<>();
+		for (int id:ids) {
+			ObjectPermissions_bObjectData data=new ObjectPermissions_bObjectData();
+			data.vobjectlocalid=new U32(id); data.vfield=new U8(0x10); data.vset=new U8(1); data.vmask=new U32(bits);
+			packet.bobjectdata.add(data);
+		}
+		return packet;
 	}
 	public static Message taskAdd(Identity identity,int id,TaskInventory.Item item,boolean enabled) {
 		if (item.script()) {
