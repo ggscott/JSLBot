@@ -657,6 +657,41 @@ transport logging. Existing standalone upload commands keep their behavior.
 
 ### Protected Copy-original replacement
 
+#### Remaining root and child scripts
+
+`hudRemainingScriptMigrate` replaces **one** explicitly identified script per
+command. It only accepts `UI` or `Attacher` on the root, or `Floating text` on
+an exact direct child. It never selects the nine HUD replacements or other items.
+Provide the authorized source's SHA256, exact prim and original task-item UUID,
+and an existing owned folder for the backup:
+
+```text
+hudRemainingScriptMigrate root <root-UUID> target <root-or-child-UUID> item <original-task-item-UUID> name "Floating text" file "<private-authorized-source.lsl>" sourceSha256 <source-SHA256> backupFolder <owned-backup-folder-UUID>
+hudRemainingScriptMigrate root <root-UUID> target <root-or-child-UUID> item <original-task-item-UUID> name "Floating text" file "<same-private-source.lsl>" sourceSha256 <same-source-SHA256> backupFolder <same-backup-folder-UUID> execute true confirmReplace true confirmNextOwner true previewHash <preview-SHA256> migrationFile "<new-private-journal-path>"
+```
+
+For root scripts, use the root UUID for `target` and the exact `UI` or
+`Attacher` name. Preview reads the selected prim/item, reports its observed
+Experience UUID (the all-zero UUID means explicitly observed unbound), and
+requires the original to be stopped and Copy-permitted. Missing or invalid
+Experience metadata is unknown and blocks replacement. For a bound Experience,
+fresh creator/contributor authorization is required before compilation. Execute
+checks the preview again, verifies a new Copy backup in the chosen folder,
+compiles a private stopped replacement preserving the observed association,
+then removes the original and installs the exact name and M/C/T permissions on
+the **new item only**. Association, permissions and stopped state are read back
+after installation. Source and paths are excluded from command logging and the
+recovery journal. Source may become visible to recipients under these permissions.
+
+The command refreshes only the root and selected target, not the entire linkset;
+do not make concurrent inventory or geometry edits. Folder arrival must be
+unambiguous, so do not concurrently add inventory to the backup folder. Hidden
+asset IDs cannot independently prove source equivalence. On any failure, inspect
+the new journal, backup and selected prim before recovery: pending mutations may
+have succeeded and are never automatically retried. Repeat preview for every
+item. Successful script permission readbacks do not establish the containing
+inventory object's recipient rights or clear its no-Modify label.
+
 #### Fast root-only replacement using existing backups
 
 `hudScriptMigrateFast` is an opt-in alternative; the thorough command below is unchanged.

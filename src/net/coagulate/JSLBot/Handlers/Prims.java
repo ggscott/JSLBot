@@ -168,6 +168,7 @@ public class Prims extends Handler {
 		if (keyword.equalsIgnoreCase("primExperienceTestCreate")) { return "primExperienceTestCreate [private parameters omitted]"; }
 		if (keyword.equalsIgnoreCase("hudScriptMigrate")) { return "hudScriptMigrate [private parameters omitted]"; }
 		if (keyword.equalsIgnoreCase("hudScriptMigrateFast")) { return "hudScriptMigrateFast [private parameters omitted]"; }
+		if (keyword.equalsIgnoreCase("hudRemainingScriptMigrate")) { return "hudRemainingScriptMigrate [private parameters omitted]"; }
 		return message;
 	}
 	public String submitCommand(CommandEvent event,java.util.function.Supplier<String> action,java.util.function.Consumer<String> reply) {
@@ -1487,6 +1488,95 @@ public class Prims extends Handler {
 	}
 	public record ScriptSource(String name,String item,String file,String sha256) {}
 	public record ScriptManifest(int version,String root,String baseline,String baselineSha256,List<ScriptSource> scripts) {}
+	public synchronized String migrateRemainingScript(RemainingScriptMigration.Plan plan,byte[] source,boolean execute,
+	                                                  boolean confirmReplace,boolean confirmNextOwner,String previewHash,
+	                                                  Path migrationFile) throws Exception {
+		String text=StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(source)).toString(); source(text);
+		if (execute) {
+			require(confirmReplace,"confirmReplace"); require(confirmNextOwner,"confirmNextOwner");
+			if (migrationFile==null||Files.exists(migrationFile)) { throw new IllegalArgumentException("New recovery journal required"); }
+		}
+		Connection connection=connection(); Inventory inventory=inventory();
+		ReadOperation previous=readOperation.get(),operation=new ReadOperation(connection); operation.mutableInventoryRoot=plan.target();
+		readOperation.set(operation);
+		try {
+			RemainingScriptMigration.Backend backend=new RemainingScriptMigration.Backend() {
+				private ObjectData root,target;
+				private FreshPrim rootIdentity,targetIdentity;
+				public String agent() { return connection.agent(); }
+				public void prepare() {
+					connected(connection); root=resolve(connection.region(),plan.root()); target=resolve(connection.region(),plan.target());
+					List<ObjectData> members=root==target?List.of(root):List.of(root,target);
+					refresh(connection.region(),members); ownedStandalone(connection,root,0x4000);
+					requireStoppedUploadTarget(connection,root,target,root==target);
+					if (target.primState.pcode()!=9||conflictingUpdateOwner(target,connection.agent())) {
+						throw new RemainingScriptMigration.Failure("TARGET_IDENTITY_OR_OWNERSHIP_CONFLICT");
+					}
+					rootIdentity=new FreshPrim(root); targetIdentity=new FreshPrim(target);
+					operation.batch=readBatch(connection,members);
+				}
+				private void guard() {
+					connected(connection); rootIdentity.check(connection); targetIdentity.check(connection);
+					ownedStandalone(connection,root,0x4000); requireStoppedUploadTarget(connection,root,target,root==target);
+					if (target.primState.pcode()!=9||conflictingUpdateOwner(target,connection.agent())) {
+						throw new RemainingScriptMigration.Failure("TARGET_IDENTITY_OR_OWNERSHIP_CONFLICT");
+					}
+				}
+				public List<TaskInventory.Item> targetItems() { guard(); return taskList(plan.target()); }
+				public List<TaskInventory.Item> folderItems(String folder) throws IOException {
+					guard(); List<TaskInventory.Item> result=inventory.refreshPrimFolderItems(new LLUUID(folder)); guard(); return result;
+				}
+				public boolean running(String item) { guard(); boolean value=scriptRunning(plan.target(),item); guard(); return value; }
+				public String association(String item) {
+					try { guard(); String value=associatedExperience(connection,plan.target(),item); guard(); return value; }
+					catch (IOException|RuntimeException failure) { throw new RemainingScriptMigration.Failure("EXPERIENCE_OBSERVATION_UNKNOWN"); }
+				}
+				public void authorize(String experience) {
+					try { guard(); requireAuthorizedExperience(connection,experience); guard(); }
+					catch (IOException|RuntimeException failure) { throw new RemainingScriptMigration.Failure("EXPERIENCE_AUTHORIZATION_UNKNOWN_OR_DENIED"); }
+				}
+				public void copy(String item,String folder) {
+					MoveTaskInventory packet=new MoveTaskInventory(bot); packet.bagentdata.vfolderid=new LLUUID(folder);
+					packet.binventorydata.vlocalid=target.id; packet.binventorydata.vitemid=new LLUUID(item);
+					guardedSend(connection,packet,this::guard);
+				}
+				public void create(String name) {
+					guardedSend(connection,PrimPackets.newScript(connection.identity(),target.id.value,plan.target(),name,
+						"JSLBot stopped migration staging",(int)(System.currentTimeMillis()/1000)),this::guard);
+				}
+				public String compile(String item,byte[] bytes,String experience) throws IOException {
+					guard(); LLSDMap request=new LLSDMap();
+					request.put("task_id",new LLSDUUID(new LLUUID(plan.target())));
+					request.put("item_id",new LLSDUUID(new LLUUID(item))); request.put("target",new LLSDString("mono"));
+					request.put("is_script_running",new LLSDBoolean(false));
+					if (!experience.equals(Experience.ZERO)) { request.put("experience",new LLSDUUID(new LLUUID(experience))); }
+					LLSDMap response=uploadTaskScript(connection.region(),request,bytes); guard();
+					if (response==null||!"complete".equals(response.get("state")==null?null:response.get("state").toString())||
+					    !(response.get("compiled") instanceof LLSDBoolean compiled)||!compiled.get()||
+					    !(response.get("new_asset") instanceof LLSDUUID asset)) {
+						throw new IOException("Compilation was not confirmed");
+					}
+					String value=Reindex.id(asset.toLLUUID().toUUIDString());
+					if (value.equals(Experience.ZERO)) { throw new IOException("Compiled asset missing"); }
+					return value;
+				}
+				public void remove(String item) {
+					RemoveTaskInventory packet=new RemoveTaskInventory(bot);
+					packet.binventorydata.vlocalid=target.id; packet.binventorydata.vitemid=new LLUUID(item);
+					guardedSend(connection,packet,this::guard);
+				}
+				public void install(TaskInventory.Item item,String asset,String name,String description) {
+					TaskInventory.Item updated=new TaskInventory.Item(item.id(),item.parent(),asset,item.creator(),item.owner(),item.group(),
+						item.baseMask(),item.ownerMask(),item.groupMask(),item.everyoneMask(),item.nextOwnerMask()|RemainingScriptMigration.RECIPIENT_BITS,
+						item.groupOwned(),item.type(),item.inventoryType(),item.flags(),item.saleType(),item.salePrice(),name,description,item.creationDate());
+					guardedSend(connection,PrimPackets.taskMetadata(connection.identity(),target.id.value,updated),this::guard);
+				}
+				public void journal(RemainingScriptMigration.Recovery state,boolean create) { Prims.journal(migrationFile,state,create); }
+			};
+			if (!execute) { return Layout.JSON.toJson(RemainingScriptMigration.preview(plan,source,backend)); }
+			return Layout.JSON.toJson(RemainingScriptMigration.run(plan,source,previewHash,backend,refreshTimeoutMillis));
+		} finally { if (previous==null) { readOperation.remove(); } else { readOperation.set(previous); } }
+	}
 	public synchronized String migrateScriptsFast(ScriptManifest manifest,String backupFolder,Path priorJournal,
 	                                             boolean execute,boolean confirmReplace,String previewHash,Path migrationFile,
 	                                             String experience,int nextOwnerBits,boolean confirmNextOwner) throws Exception {
@@ -3275,6 +3365,30 @@ public class Prims extends Handler {
 		} catch (IOException|RuntimeException failure) {
 			if (failure instanceof IOException io&&io.getMessage()!=null&&io.getMessage().startsWith("Fast migration ")) { throw io; }
 			throw new IOException("Fast migration input/preflight rejected; no private paths, source or diagnostics reported");
+		}
+	}
+	@CmdHelp(description="Replace one exact root UI/Attacher or child Floating text script with an Experience-preserving stopped copy")
+	public String hudRemainingScriptMigrateCommand(CommandEvent event,
+		@Param(name="root",description="Exact bot-owned standalone HUD root UUID") String root,
+		@Param(name="target",description="Exact root or direct child prim UUID") String target,
+		@Param(name="item",description="Exact original task script UUID") String item,
+		@Param(name="name",description="Exact original name: UI, Attacher, or Floating text") String name,
+		@Param(name="file",description="Private authorized preprocessed LSL source") String file,
+		@Param(name="sourceSha256",description="Reviewed SHA256 of the source bytes") String sourceSha256,
+		@Param(name="backupFolder",description="Explicit bot-owned backup folder UUID") String folder,
+		@Param(name="execute",description="Explicit true to replace; default preview") String execute,
+		@Param(name="confirmReplace",description="Explicit true to remove the backed-up original") String confirmReplace,
+		@Param(name="confirmNextOwner",description="Explicit true to grant M/C/T to the new script only") String confirmNextOwner,
+		@Param(name="previewHash",description="Matching reviewed preview hash") String preview,
+		@Param(name="migrationFile",description="New private JSONL recovery journal") String journal) throws IOException {
+		try {
+			localFile(event);
+			RemainingScriptMigration.Plan plan=new RemainingScriptMigration.Plan(root,target,item,name,sourceSha256,folder);
+			return migrateRemainingScript(plan,Files.readAllBytes(Path.of(file)),flag(execute),flag(confirmReplace),
+				flag(confirmNextOwner),preview,journal==null?null:Path.of(journal));
+		} catch (Exception failure) {
+			if (failure instanceof IOException io&&io.getMessage()!=null&&io.getMessage().startsWith("Remaining migration ")) { throw io; }
+			throw new IOException("Remaining migration input/preflight rejected; no writes sent; "+RemainingScriptMigration.safeError(failure));
 		}
 	}
 	@CmdHelp(description="Explicitly create/install/compile the interrogation helper; never performed by hudCapture")

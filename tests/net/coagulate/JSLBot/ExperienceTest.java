@@ -384,6 +384,7 @@ class ExperienceTest {
 	@Test void privateCommandParametersAndInvalidPrivateInputsNeverReachLogOrFailureText() throws Exception {
 		assertEquals("hudScriptMigrate [private parameters omitted]",Prims.commandLogText("HUDSCRIPTMIGRATE manifest "+PRIVATE));
 		assertEquals("hudScriptMigrateFast [private parameters omitted]",Prims.commandLogText("HUDSCRIPTMIGRATEFAST manifest "+PRIVATE));
+		assertEquals("hudRemainingScriptMigrate [private parameters omitted]",Prims.commandLogText("HUDREMAININGSCRIPTMIGRATE file "+PRIVATE));
 		String command="  PRIMEXPERIENCETESTCREATE root "+ROOT+" file \"C:\\private\\built.lsl\" name "+NAME;
 		assertEquals("primExperienceTestCreate [private parameters omitted]",Prims.commandLogText(command));
 		assertEquals("primRead target "+ROOT,Prims.commandLogText("primRead target "+ROOT));
