@@ -29,7 +29,7 @@ class ScriptMigrationTest {
 		List<TaskInventory.Item> folder=new ArrayList<>();
 		List<ScriptMigration.Recovery> journal=new ArrayList<>();
 		List<String> events=new ArrayList<>();
-		int copies,stages,compiles,removes,renames;
+		int copies,stages,compiles,removes,renames,scopeReads;
 		boolean noCopy,lostBackup,ambiguousBackup,changedPermissions,compileFail,lostStage,removeLost,renameLost,scopeDrift,journalFail;
 		boolean backupAssetDrift;
 		int initialPrivacy=-1,privacyDrift;
@@ -50,6 +50,7 @@ class ScriptMigrationTest {
 		String key(String item) { return id(1)+":"+Reindex.id(item); }
 		public String agent() { return id(1); }
 		public Map<String,TaskInventory.Item> scope() {
+			scopeReads++;
 			if (noCopy) {
 				TaskInventory.Item old=scope.get(key(id(1001)));
 				scope.put(key(old.id()),ScriptMigrationTest.copy(old,old.id(),old.parent(),old.name(),old.description(),0x82000));
@@ -113,6 +114,7 @@ class ScriptMigrationTest {
 	@Test void copyProtectedOriginalsCompileAllStagesThenInstallStoppedAndPreserveEveryUnmentionedItem() throws Exception {
 		Sim sim=new Sim(); var result=run(sim);
 		assertTrue(result.complete()); assertEquals(2,sim.copies); assertEquals(2,sim.compiles); assertEquals(2,sim.removes);
+		assertEquals(18,sim.scopeReads,"Previously 22: reuse the same freshly verified copy/install scope, never across a mutation");
 		assertTrue(sim.events.lastIndexOf("compile-stopped")<sim.events.indexOf("remove-backed-original"));
 		for (var c:result.replacements()) {
 			assertEquals(565248,c.backup().ownerMask()); assertTrue(c.installed()); assertTrue((c.staged().ownerMask()&0x4000)!=0);

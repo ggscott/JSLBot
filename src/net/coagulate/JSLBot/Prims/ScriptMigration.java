@@ -49,6 +49,7 @@ public final class ScriptMigration {
 	public interface Backend {
 		String agent();
 		Map<String,TaskInventory.Item> scope() throws Exception;
+		default Map<String,TaskInventory.Item> finalScope() throws Exception { return scope(); }
 		void geometry() throws Exception;
 		void createFolder(String parent,String folder,String name) throws Exception;
 		List<TaskInventory.Item> folder(String folder) throws Exception;
@@ -126,7 +127,8 @@ public final class ScriptMigration {
 			if (!backend.folder(folder).isEmpty()) { throw new IllegalStateException("New backup folder is not empty"); }
 			for (Entry e:plan.entries()) {
 				phase="backup-copy-pending:"+Reindex.id(e.item()); save(backend,phase,plan,digest,folder,originals,changes);
-				verifyScope(expected,backend.scope()); TaskInventory.Item old=item(backend.scope(),plan.root(),e.item());
+				Map<String,TaskInventory.Item> copyScope=backend.scope();
+				verifyScope(expected,copyScope); TaskInventory.Item old=item(copyScope,plan.root(),e.item());
 				if ((old.baseMask()&old.ownerMask()&0x8000)==0) { throw new IllegalStateException("Copy permission changed before backup"); }
 				Set<String> prior=new HashSet<>(); for (TaskInventory.Item b:backend.folder(folder)) { prior.add(Reindex.id(b.id())); }
 				backend.copy(e.item(),folder);
@@ -185,18 +187,19 @@ public final class ScriptMigration {
 				}
 				phase="install-name-pending:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
 				backend.rename(staged,c.compiledAsset(),old.name(),old.description());
-				TaskInventory.Item installed=item(backend.scope(),plan.root(),staged.id());
+				Map<String,TaskInventory.Item> installedScope=backend.scope();
+				TaskInventory.Item installed=item(installedScope,plan.root(),staged.id());
 				requirePrivateItem(installed,backend.agent());
 				TaskInventory.Item intended=new TaskInventory.Item(staged.id(),staged.parent(),c.compiledAsset(),staged.creator(),staged.owner(),staged.group(),
 					staged.baseMask(),staged.ownerMask(),staged.groupMask(),staged.everyoneMask(),staged.nextOwnerMask(),staged.groupOwned(),
 					staged.type(),staged.inventoryType(),staged.flags(),staged.saleType(),staged.salePrice(),old.name(),old.description(),staged.creationDate());
 				if (!sameItem(intended,installed)||!compatibleAsset(c.compiledAsset(),installed.asset())) { throw new IllegalStateException("Stopped installation identity mismatch"); }
 				expected.put(plan.root()+":"+Reindex.id(installed.id()),installed);
-				verifyScope(expected,backend.scope()); backend.geometry();
+				verifyScope(expected,installedScope); backend.geometry();
 				changes.set(i,new Replacement(c.original(),c.name(),c.sourceSha256(),c.backup(),c.backupAsset(),identity(installed),c.compiledAsset(),visibleAsset(installed.asset()),true));
 				phase="installed-stopped:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
 			}
-			verifyBackups(changes,backend.folder(folder)); verifyScope(expected,backend.scope()); backend.geometry();
+			verifyBackups(changes,backend.folder(folder)); verifyScope(expected,backend.finalScope()); backend.geometry();
 			Recovery complete=state("complete-all-runtime-scripts-remain-stopped",plan,digest,folder,originals,changes,true,null);
 			backend.journal(complete,false); return complete;
 		} catch (Exception failure) {

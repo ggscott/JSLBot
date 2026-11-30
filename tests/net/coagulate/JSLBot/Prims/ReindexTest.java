@@ -42,9 +42,11 @@ class ReindexTest {
 		final Map<String,Boolean> running=new HashMap<>();
 		final List<String> stopped=new ArrayList<>();
 		final List<Integer> configuredLinks=new ArrayList<>();
-		int rezzes,links,captures;
+		int rezzes,links,captures,inventoryReads,stateReads,targetReads;
+		final List<Integer> additionInventoryReads=new ArrayList<>(),additionStateReads=new ArrayList<>();
+		int beforeAdditionInventories,beforeAdditionStates;
 		boolean failRezAfterId,failLinkAfterInsertion,mutateOld,restartRuntime,readonly,wrongAppearance,
-			failStop,unexpectedNewScripts,helperAssetDrift,uppercaseAssets;
+			failStop,unexpectedNewScripts,helperAssetDrift,uppercaseAssets,finalDrift,failTargetAfterRead,restartBeforeLink,lateUnexpected;
 		Sim() { this(config()); }
 		Sim(Configuration config) {
 			super(new JSLBot(config) {
@@ -69,7 +71,16 @@ class ReindexTest {
 		}
 		static String key(String p,String s) { return Reindex.id(p)+":"+Reindex.id(s); }
 		Layout.Snapshot snapshot() { return new Layout.Snapshot(1,id(1),null,0,1,"post-timers",1,scene.size(),scene); }
-		@Override public Layout.Snapshot captureHUD(String root,String state) { captures++; return snapshot(); }
+		@Override public Layout.Snapshot captureHUD(String root,String state) {
+			captures++;
+			if (finalDrift&&captures==7) {
+				Layout.Prim old=scene.get(scene.size()-1);
+				scene.set(scene.size()-1,prim(old.link(),old.uuid(),old.position(),old.name(),"late changed state",old.scale(),old.faces()));
+			}
+			return snapshot();
+		}
+		@Override protected <T> T operationReads(java.util.function.Supplier<T> action) { return action.get(); }
+		@Override protected <T> T batchedReads(Layout.Snapshot snapshot,boolean captured,java.util.function.Supplier<T> action) { return action.get(); }
 		@Override protected void checkReindexEditable(Layout.Snapshot snapshot) {
 			if (readonly) { throw new IllegalStateException("Missing fresh ownership/Modify"); }
 		}
@@ -82,13 +93,14 @@ class ReindexTest {
 			}
 		}
 		@Override public List<TaskInventory.Item> taskList(String uuid) {
+			inventoryReads++;
 			if (captures>=2&&uuid.equalsIgnoreCase(id(1))&&(helperAssetDrift||uppercaseAssets)) {
 				return List.of(item(5001,"JSLPrimCapture",helperAssetDrift?id(9999):id(6001).toUpperCase(Locale.ROOT)),
 					item(5002,"LSHUD_Layout",uppercaseAssets?id(6002).toUpperCase(Locale.ROOT):id(6002)));
 			}
 			return inventory.getOrDefault(Reindex.id(uuid),List.of());
 		}
-		@Override public boolean scriptRunning(String uuid,String item) { return running.getOrDefault(key(uuid,item),false); }
+		@Override public boolean scriptRunning(String uuid,String item) { stateReads++; return running.getOrDefault(key(uuid,item),false); }
 		@Override public String setScriptRunning(String uuid,String item,boolean state,boolean execute) {
 			assertFalse(state,"Reindex must never resume a script");
 			assertNotEquals(key(id(1),id(5001)),key(uuid,item),"Root helper must never be stopped");
@@ -96,6 +108,7 @@ class ReindexTest {
 			stopped.add(key(uuid,item)); running.put(key(uuid,item),state); return "verified stopped";
 		}
 		@Override protected RezResult rezReindexPrim(Layout.Edit e,Consumer<String> identified) {
+			beforeAdditionInventories=inventoryReads; beforeAdditionStates=stateReads;
 			String uuid=id(1000+ ++rezzes);
 			unlinked.put(uuid,prim(1,uuid,e.position(),e.name(),e.description(),e.scale(),faces()));
 			identified.accept(uuid);
@@ -104,6 +117,11 @@ class ReindexTest {
 				running.put(key(uuid,id(5101)),true); running.put(key(uuid,id(5102)),true);
 			}
 			if (failRezAfterId) { throw new IllegalStateException("Rez labelling/readback failed after UUID identification"); }
+			if (restartBeforeLink) { running.put(key(id(1),id(5002)),true); }
+			if (lateUnexpected) {
+				inventory.put(id(4),List.of(item(5103,"external runtime")));
+				running.put(key(id(4),id(5103)),true);
+			}
 			return new RezResult(false,uuid,"created");
 		}
 		@Override protected void linkReindexPrim(String root,String uuid) {
@@ -131,6 +149,13 @@ class ReindexTest {
 			}
 			scene.set(p.link()-1,prim(p.link(),uuid,e.position(),e.name(),e.description(),e.scale(),updated));
 		}
+		@Override protected Layout.Prim readConfiguredReindexPrim(String uuid,Layout.Edit edit,Layout.Snapshot snapshot) {
+			targetReads++;
+			if (failTargetAfterRead) { throw new IllegalStateException("Target readback lost after configuration"); }
+			additionInventoryReads.add(inventoryReads-beforeAdditionInventories);
+			additionStateReads.add(stateReads-beforeAdditionStates);
+			return Reindex.index(snapshot()).get(uuid);
+		}
 	}
 	Prims.Options execute(Path file) { return new Prims.Options(true,true,false,true,true,file); }
 	Reindex.Recovery last(Path file) throws Exception {
@@ -151,6 +176,10 @@ class ReindexTest {
 		}
 		assertTrue(last(file).complete()); assertEquals("reindexed-awaiting-script-migration",last(file).lastAuthenticatedSnapshot().runtimeState());
 		assertTrue(Files.readAllLines(file).stream().anyMatch(line->line.contains("rez-identified-plan:79")));
+		assertEquals(7,sim.captures,"initial, post-stop, four post-link, final; no post-configure whole captures");
+		assertEquals(4,sim.targetReads);
+		assertEquals(List.of(79,80,81,82),sim.additionInventoryReads,"One version-checked metadata scan plus new-prim inventory per addition, not seven scans");
+		assertEquals(List.of(8,8,8,8),sim.additionStateReads,"Two fresh state gates for three runtimes plus helper, not seven");
 	}
 	@Test void defaultGuardAndExplicitPreviewRemainOfflineAndRejectMixedPlansAndMissingConfirmations() throws Exception {
 		Sim sim=new Sim(); var before=sim.snapshot();
@@ -226,6 +255,29 @@ class ReindexTest {
 		Sim sim=new Sim(); sim.restartRuntime=true; Path file=directory.resolve("restart.jsonl");
 		assertThrows(IllegalStateException.class,()->sim.apply(sim.snapshot(),additions(),execute(file)));
 		assertFalse(sim.scriptRunning(id(1),id(5002))); assertEquals(1,sim.links); assertFalse(last(file).complete());
+	}
+	@Test void knownRestartOrUnexpectedExistingPrimScriptBlocksLinkEvenAfterRez() throws Exception {
+		for (boolean known:List.of(true,false)) {
+			Sim sim=new Sim(); sim.restartBeforeLink=known; sim.lateUnexpected=!known;
+			Path file=directory.resolve("before-link-"+known+".jsonl");
+			assertThrows(IllegalStateException.class,()->sim.apply(sim.snapshot(),additions(),execute(file)));
+			assertEquals(1,sim.rezzes); assertEquals(0,sim.links); assertFalse(last(file).complete());
+			assertFalse(sim.scriptRunning(known?id(1):id(4),known?id(5002):id(5103)));
+		}
+	}
+	@Test void targetFailureRetainsOnlyActualLastCaptureAndFinalCaptureRejectsLateOldStateDrift() throws Exception {
+		Sim failed=new Sim(); failed.failTargetAfterRead=true;
+		Path failure=directory.resolve("configured-failure.jsonl");
+		assertThrows(IllegalStateException.class,()->failed.apply(failed.snapshot(),additions(),execute(failure)));
+		assertEquals(3,failed.captures); assertEquals(1,failed.links); assertFalse(last(failure).complete());
+		Layout.Prim recorded=Reindex.index(last(failure).lastAuthenticatedSnapshot()).get(id(1001));
+		assertEquals(faces(),recorded.faces(),"Last authenticated capture is before configuration, not a composite");
+		assertNotEquals(recorded.faces(),failed.scene.get(1).faces());
+		Sim finalDrift=new Sim(); finalDrift.finalDrift=true;
+		Path drift=directory.resolve("final-drift.jsonl");
+		assertThrows(IllegalStateException.class,()->finalDrift.apply(finalDrift.snapshot(),additions(),execute(drift)));
+		assertEquals(4,finalDrift.links); assertEquals(7,finalDrift.captures); assertFalse(last(drift).complete());
+		assertEquals("final-capture-and-script-verification",last(drift).phase());
 	}
 	@Test void missingModifyWornBaselineAndExistingJournalFailBeforeAnyRez() throws Exception {
 		Sim sim=new Sim(); sim.readonly=true;

@@ -27,11 +27,14 @@ class RezReadbackTest {
 		String created=HudReadTest.ROOT,owner=HudReadTest.WEARER;
 		Layout.Vec position,placementOffset=new Layout.Vec(0,0,0);
 		boolean ignoreCorrection,changeSessionOnCorrection;
+		int parent,lagAppearance;
+		byte[] texture=new byte[0];
 		Service(HudReadTest.OfflineBot bot,Configuration config) { super(bot,config); client=bot; }
 		RezResult tracked(Layout.Edit edit) { return rezReindexPrim(edit,uuid->identified=uuid); }
 		RezResult failedJournal(Layout.Edit edit) {
 			return rezReindexPrim(edit,uuid->{ identified=uuid; throw new IllegalStateException("Journal write failed"); });
 		}
+		Layout.Prim configured(Layout.Edit edit,Layout.Snapshot snapshot) { return readConfiguredReindexPrim(created,edit,snapshot); }
 		@Override protected void send(Regional region,Message message) {
 			sent.add(message);
 			if (message instanceof ObjectAdd add) {
@@ -76,6 +79,8 @@ class RezReadbackTest {
 			var data=new ObjectUpdate_bObjectData(); var source=addition.bobjectdata;
 			data.vid=new U32(42); data.vfullid=new LLUUID(created); data.vpcode=new U8(9);
 			data.vownerid=new LLUUID(HudReadTest.WEARER); data.vupdateflags=new U32(6);
+			data.vparentid=new U32(parent);
+			data.vtextureentry.value=lagAppearance-->0?new byte[47]:texture;
 			data.vscale=wrong&&(mismatch==null||mismatch.equals("scale"))?new LLVector3(.5f,.5f,.5f):source.vscale;
 			try {
 				for (String field:PrimPackets.boxShape().keySet()) {
@@ -114,6 +119,51 @@ class RezReadbackTest {
 		var service=fixture(); service.lagProperties=1;
 		assertEquals(HudReadTest.ROOT,service.tracked(spec("!!equip_bg")).uuid()); assertEquals(HudReadTest.ROOT,service.identified);
 		assertEquals(3,service.properties); assertEquals(2,service.geometries); service.once();
+	}
+	Layout.Snapshot linked(Service service) {
+		service.client.region.getObject(41).requested=true;
+		var rootData=new ObjectUpdate_bObjectData(); rootData.vid=new U32(41); rootData.vfullid=new LLUUID(HudReadTest.OWNER);
+		rootData.vpcode=new U8(9); rootData.vownerid=new LLUUID(HudReadTest.WEARER); rootData.vscale=new LLVector3(1,1,1);
+		rootData.vobjectdata.value=new byte[60];
+		var rootUpdate=new ObjectUpdate(); rootUpdate.bobjectdata=List.of(rootData);
+		service.objects().objectUpdateUDPImmediate(new UDPEvent(service.client,service.client.region,rootUpdate,"ObjectUpdate"));
+		service.parent=41; service.texture=new byte[47]; service.update(false);
+		var state=service.client.region.getObject(42).primState;
+		var child=new Layout.Prim(2,service.created,42,service.name,service.description,state.position(),state.rotation(),
+			state.scale(),state.shape(),6,new TextureEntry(service.texture).faces(6),state.text(),state.textureEntry(),"");
+		var root=new Layout.Prim(1,HudReadTest.OWNER,41,"root","",new Layout.Vec(0,0,0),new Layout.Rotation(0,0,0,1),
+			new Layout.Vec(1,1,1),state.shape(),6,child.faces(),child.text(),child.textureEntry(),"");
+		return new Layout.Snapshot(1,HudReadTest.OWNER,null,0,service.client.region.handle(),"stopped",1,2,List.of(root,child));
+	}
+	Layout.Edit appearance(Service service) {
+		var spec=spec(service.name);
+		var face=new Layout.Face(4,HudReadTest.OWNER,new Layout.Vec(.35,.35,.35),1.0,0.0,true,1.0,1.0,0.0,0.0,0.0);
+		var entry=new TextureEntry(new byte[47]); entry.patch(face,6); service.texture=entry.bytes();
+		return new Layout.Edit("update",2,service.created,service.name,service.description,spec.position(),spec.rotation(),
+			spec.scale(),null,List.of(face),null);
+	}
+	@Test void targetedConfiguredReadRetriesOnlyAppearanceAndKeepsActualParentAndFullLabels() {
+		var service=fixture(); service.tracked(spec("")); var snapshot=linked(service); var edit=appearance(service);
+		service.lagAppearance=1; service.familyClobber=true;
+		int geometries=service.geometries,properties=service.properties,writes=service.sent.size();
+		var measured=service.configured(edit,snapshot);
+		assertEquals("",measured.name()); assertEquals(2,measured.link()); assertEquals(service.created,measured.uuid());
+		assertEquals(geometries+2,service.geometries); assertEquals(properties+1,service.properties);
+		assertEquals(HudReadTest.OWNER.toLowerCase(Locale.ROOT),measured.faces().get(4).texture());
+		assertTrue(service.sent.subList(writes,service.sent.size()).stream().allMatch(p->
+			p instanceof RequestMultipleObjects||p instanceof ObjectSelect||p instanceof ObjectDeselect));
+	}
+	@Test void targetedConfiguredReadFailsClosedOnPersistentAppearanceOrWrongParentOrOwnership() {
+		for (int failure=0;failure<3;failure++) {
+			var service=fixture(); service.tracked(spec("Equipment.menu Weapon")); var snapshot=linked(service);
+			var edit=appearance(service); int writes=service.sent.size();
+			if (failure==0) { service.lagAppearance=99; }
+			if (failure==1) { service.parent=7; }
+			if (failure==2) { service.owner=HudReadTest.OWNER; }
+			assertThrows(IllegalStateException.class,()->service.configured(edit,snapshot));
+			assertTrue(service.sent.subList(writes,service.sent.size()).stream().allMatch(p->
+				p instanceof RequestMultipleObjects||p instanceof ObjectSelect||p instanceof ObjectDeselect));
+		}
 	}
 	@Test void geometryOnlyMismatchRerequestsOnlyGeometryAndKeepsTheExistingTolerance() {
 		var service=fixture(); service.lagGeometry=1;
