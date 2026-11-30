@@ -120,7 +120,7 @@ public final class PrimPackets {
 		DeRezObject packet=agent(new DeRezObject(),identity);
 		packet.bagentblock.vdestination=new U8(destination);
 		packet.bagentblock.vdestinationid=new LLUUID(folder); packet.bagentblock.vtransactionid=LLUUID.random();
-		packet.bagentblock.vpacketcount=new U8(1); packet.bagentblock.vpacketnumber=new U8(1);
+		packet.bagentblock.vpacketcount=new U8(1); packet.bagentblock.vpacketnumber=new U8(0);
 		DeRezObject_bObjectData data=new DeRezObject_bObjectData(); data.vobjectlocalid=new U32(id);
 		packet.bobjectdata=List.of(data); return packet;
 	}

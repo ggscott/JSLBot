@@ -108,6 +108,27 @@ Typed prim APIs are `addNextOwner(root, bits, execute, confirmPermissions)` and
 No new credentials or configuration are introduced; keep `Inventory`, `Objects`,
 `Prims` and normal command authorization enabled.
 
+### Inspect inventory candidates without edit permission
+
+```text
+inventoryInspect item <exact-agent-inventory-item-UUID>
+```
+
+This separate read-only command performs a fresh `FetchInventory2` metadata read,
+requires same-agent ownership and unchanged connection context, and does not
+require Modify, Copy or object type. It reports item/folder UUIDs, types,
+name/description, all unsigned permission masks and flags, creation date,
+creator/owner/group, sale information and the observed asset UUID. Inventory
+links (type 24) are inspected as links: their target UUID is reported in `asset`
+without following it. No assets/source are fetched and nothing is mutated.
+Missing/failed metadata is an error, not a cached success or automatic retry.
+The typed API is `inspectInventory(item)`. Existing `inventoryItem`,
+`inventoryObject` and edit/rez permission guards remain unchanged.
+
+Use this path to inspect possible copies after an ambiguous take-copy; inspection
+does not prove a candidate belongs to that transaction and does not repeat DeRez.
+Single-packet DeRez requests use `PacketCount=1`, `PacketNumber=0` (zero-based).
+
 ## Receive and explicitly wear an editable working copy
 
 Keep `Inventory`, `Objects`, `CnC` and `Prims` enabled and wait for the normal initial inventory download. No new handler/configuration or credentials are required. Have the owner offer a trusted, **modifiable object copy** to the bot through the viewer's agent-to-agent inventory offer. Existing scripts in an object may run when it is attached; this interface does not automatically install, inspect or pause them.

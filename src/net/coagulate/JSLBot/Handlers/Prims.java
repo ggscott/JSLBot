@@ -392,6 +392,13 @@ public class Prims extends Handler {
 		TaskInventory.Item result=inventory().refreshPrimItem(new LLUUID(InventoryHandoff.id(item)));
 		connected(connection); InventoryHandoff.editableObject(result,connection.agent()); return result;
 	}
+	public TaskInventory.Item inspectInventory(String item) throws IOException {
+		Connection connection=connection();
+		TaskInventory.Item result=inventory().refreshPrimItem(new LLUUID(InventoryHandoff.id(item)));
+		connected(connection);
+		if (!result.owner().equalsIgnoreCase(connection.agent())) { throw new IOException("Inventory inspection requires same-agent ownership"); }
+		return result;
+	}
 	public synchronized String acceptInventory(String offer,String item,String folder,boolean execute,boolean confirmAccept) throws IOException {
 		Connection connection=connection();
 		String itemId=InventoryHandoff.id(item);
@@ -771,6 +778,19 @@ public class Prims extends Handler {
 	@CmdHelp(description="Refresh and inspect one owned editable inventory object")
 	public String inventoryItemCommand(CommandEvent event,@Param(name="item",description="Inventory item UUID") String item) throws IOException {
 		return Layout.JSON.toJson(inventoryObject(item));
+	}
+	@CmdHelp(description="Fresh same-agent item metadata only; no Modify/Copy requirement, asset/source fetch, or mutation")
+	public String inventoryInspectCommand(CommandEvent event,@Param(name="item",description="Exact agent inventory item UUID; links are not followed") String item) throws IOException {
+		TaskInventory.Item data=inspectInventory(item); Map<String,Object> result=new LinkedHashMap<>();
+		result.put("item",data.id()); result.put("folder",data.parent()); result.put("asset",data.asset());
+		result.put("type",data.type()); result.put("inventoryType",data.inventoryType());
+		result.put("name",data.name()); result.put("description",data.description());
+		result.put("baseMask",Integer.toUnsignedLong(data.baseMask())); result.put("ownerMask",Integer.toUnsignedLong(data.ownerMask()));
+		result.put("nextOwnerMask",Integer.toUnsignedLong(data.nextOwnerMask())); result.put("everyoneMask",Integer.toUnsignedLong(data.everyoneMask()));
+		result.put("groupMask",Integer.toUnsignedLong(data.groupMask())); result.put("flags",Integer.toUnsignedLong(data.flags()));
+		result.put("creationDate",data.creationDate()); result.put("creator",data.creator()); result.put("owner",data.owner());
+		result.put("group",data.group()); result.put("groupOwned",data.groupOwned()); result.put("saleType",data.saleType()); result.put("salePrice",data.salePrice());
+		return Layout.JSON.toJson(result);
 	}
 	@CmdHelp(description="Preview or confirm one copy-only rez from unworn agent inventory; no automatic retry")
 	public String inventoryRezCommand(CommandEvent event,

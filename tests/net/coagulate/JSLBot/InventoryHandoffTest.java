@@ -45,9 +45,11 @@ class InventoryHandoffTest {
 		TaskInventory.Item object=item(HudReadTest.WEARER,0xe000);
 		int missing,queries;
 		boolean unavailable;
+		Runnable onRefresh;
 		FakeInventory(JSLBot bot,Configuration config) { super(bot,config); }
 		@Override public TaskInventory.Item refreshPrimItem(LLUUID id) throws IOException {
 			queries++;
+			if(onRefresh!=null) { onRefresh.run(); }
 			if (unavailable||missing-->0) { throw new ItemUnavailableException("not delivered"); }
 			assertEquals(ITEM,id.toUUIDString()); return object;
 		}
@@ -108,6 +110,43 @@ class InventoryHandoffTest {
 		ObjectData avatar=bot.region.getObject(7); avatar.agent=true; avatar.fullid=new LLUUID(HudReadTest.WEARER);
 		service.root(HudReadTest.ROOT,42,38,HudReadTest.OWNER,null);
 		return new Fixture(bot,service);
+	}
+	@Test void inspectionRefreshesNoModifyNoCopyMetadataWithoutWeakeningEditableObjectGuard() throws Exception {
+		Fixture f=fixture();
+		assertTrue(f.bot.brain().getCommands().contains("inventoryinspectcommand"));
+		f.bot.inventory.object=new TaskInventory.Item(ITEM,FOLDER,HIDDEN_ASSET,HudReadTest.OWNER,HudReadTest.WEARER,COPY,
+			0x7fffffff,0x80000,7,0x80000000,0x80000,false,6,6,0x80000100,1,123,"Restricted object","inspection only",1700000000);
+		var data=com.google.gson.JsonParser.parseString(f.service.inventoryInspectCommand(null,ITEM)).getAsJsonObject();
+		assertEquals(ITEM,data.get("item").getAsString()); assertEquals(FOLDER,data.get("folder").getAsString());
+		assertEquals(HIDDEN_ASSET,data.get("asset").getAsString()); assertEquals(6,data.get("type").getAsInt()); assertEquals(6,data.get("inventoryType").getAsInt());
+		assertEquals("Restricted object",data.get("name").getAsString()); assertEquals("inspection only",data.get("description").getAsString());
+		assertEquals(0x7fffffffL,data.get("baseMask").getAsLong()); assertEquals(0x80000L,data.get("ownerMask").getAsLong());
+		assertEquals(0x80000L,data.get("nextOwnerMask").getAsLong()); assertEquals(2147483648L,data.get("everyoneMask").getAsLong());
+		assertEquals(7,data.get("groupMask").getAsInt()); assertEquals(2147483904L,data.get("flags").getAsLong());
+		assertEquals(1700000000,data.get("creationDate").getAsInt()); assertEquals(1,f.bot.inventory.queries);
+		assertThrows(IllegalArgumentException.class,()->f.service.inventoryObject(ITEM));
+		f.bot.inventory.object=item(HudReadTest.WEARER,0x2000);
+		var changed=com.google.gson.JsonParser.parseString(f.service.inventoryInspectCommand(null,ITEM)).getAsJsonObject();
+		assertEquals("HUD copy",changed.get("name").getAsString()); assertEquals(0x2000,changed.get("ownerMask").getAsInt());
+		assertEquals(3,f.bot.inventory.queries); assertTrue(f.service.sent.isEmpty());
+	}
+	@Test void inspectionReportsInventoryLinkMetadataWithoutFollowingItOrRequiringObjectType() throws Exception {
+		Fixture f=fixture();
+		f.bot.inventory.object=new TaskInventory.Item(ITEM,FOLDER,COPY,HudReadTest.WEARER,HudReadTest.WEARER,ITEM,
+			0x80000,0x80000,0,0,0x80000,false,24,24,0,0,0,"Inventory link","target UUID only",2);
+		var data=com.google.gson.JsonParser.parseString(f.service.inventoryInspectCommand(null,ITEM)).getAsJsonObject();
+		assertEquals(24,data.get("type").getAsInt()); assertEquals(24,data.get("inventoryType").getAsInt());
+		assertEquals(COPY,data.get("asset").getAsString()); assertEquals(1,f.bot.inventory.queries); assertTrue(f.service.sent.isEmpty());
+		assertThrows(IllegalArgumentException.class,()->f.service.inventoryObject(ITEM));
+	}
+	@Test void inspectionRejectsForeignOwnershipAndConnectionDriftAndDoesNotRetryFailedMetadataReads() throws Exception {
+		Fixture f=fixture(); f.bot.inventory.object=item(HudReadTest.OWNER,0);
+		assertThrows(IOException.class,()->f.service.inspectInventory(ITEM)); assertEquals(1,f.bot.inventory.queries);
+		f.bot.inventory.object=item(HudReadTest.WEARER,0); f.bot.inventory.onRefresh=()->f.bot.session=LLUUID.random();
+		assertThrows(IllegalStateException.class,()->f.service.inspectInventory(ITEM)); assertEquals(2,f.bot.inventory.queries);
+		f.bot.inventory.onRefresh=null; f.bot.inventory.unavailable=true;
+		assertThrows(Inventory.ItemUnavailableException.class,()->f.service.inspectInventory(ITEM));
+		assertEquals(3,f.bot.inventory.queries); assertTrue(f.service.sent.isEmpty());
 	}
 	@Test void offersArePassiveSelectedConfirmedAndDeliveryIsRefreshedBeforeAnyAttach() throws Exception {
 		Fixture f=fixture();

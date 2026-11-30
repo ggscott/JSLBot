@@ -10,6 +10,16 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class PacketInventoryTest {
 	static PrimPackets.Identity identity() { return new PrimPackets.Identity(LayoutTest.ROOT,LayoutTest.CHILD); }
+	@Test void singleDerezPacketIsZeroIndexedOnTheWireForEverySupportedDestination() {
+		for(int destination:new int[]{1,4,6,9}) {
+			var packet=PrimPackets.derez(identity(),42,destination,LayoutTest.CHILD);
+			var wire=ByteBuffer.allocate(packet.size()); packet.writeBytes(wire); wire.flip();
+			var decoded=new DeRezObject(); decoded.readBytes(wire);
+			assertEquals(1,decoded.bagentblock.vpacketcount.value); assertEquals(0,decoded.bagentblock.vpacketnumber.value);
+			assertEquals(destination,decoded.bagentblock.vdestination.value); assertEquals(packet.bagentblock.vtransactionid,decoded.bagentblock.vtransactionid);
+			assertEquals(new LLUUID(LayoutTest.CHILD),decoded.bagentblock.vdestinationid); assertEquals(42,decoded.bobjectdata.get(0).vobjectlocalid.value);
+		}
+	}
 	@Test void nextOwnerAndTakeCopyWirePacketsOnlyUseRequestedFieldsAndPreserveTheTransaction() {
 		var packet=PrimPackets.nextOwner(identity(),List.of(42,43),0xe000);
 		var wire=ByteBuffer.allocate(packet.size()); packet.writeBytes(wire); wire.flip();
