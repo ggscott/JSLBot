@@ -8,6 +8,7 @@ import net.coagulate.JSLBot.Packets.Types.*;
 import net.coagulate.JSLBot.Prims.*;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.*;
@@ -31,7 +32,9 @@ class RemainingScriptIntegrationTest {
 	}
 	static class Service extends HelperInstallTest.Service {
 		final Folder folder; final String target; final int targetLocal; final String experience;
-		int reads,authorizations,associations,childParent=42; boolean missingMetadata;
+		int reads,authorizations,associations,childParent=42,metadataMode,ownerMask=0xe000;
+		boolean missingMetadata,failAuthorization,foreignTarget,mutateDuringMetadata;
+		LLSDMap authorization=ExperienceTest.list(EXP);
 		final List<String> operations=new ArrayList<>();
 		Service(InventoryHandoffTest.Bot bot,Configuration config,Folder folder,boolean child,boolean bound) {
 			super(bot,config); this.folder=folder; target=child?CHILD:ROOT; targetLocal=child?43:42;
@@ -51,13 +54,26 @@ class RemainingScriptIntegrationTest {
 		@Override public List<TaskInventory.Item> taskList(String prim) {
 			assertEquals(target.toLowerCase(Locale.ROOT),prim.toLowerCase(Locale.ROOT)); reads++; return List.copyOf(items);
 		}
-		@Override protected LLSDMap experienceRequest(Regional region,String capability,String suffix,LLSDMap body) {
-			if (capability.equals("GetCreatorExperiences")) { authorizations++; return ExperienceTest.list(EXP); }
+		@Override protected LLSDMap experienceRequest(Regional region,String capability,String suffix,LLSDMap body) throws IOException {
+			if (capability.equals("GetCreatorExperiences")) {
+				authorizations++; if (failAuthorization) { throw new IOException("private authorization error"); } return authorization;
+			}
 			assertEquals("GetMetadata",capability); associations++;
 			assertEquals(new LLUUID(target),((LLSDUUID)body.get("object-id")).toLLUUID());
+			assertEquals(1,((LLSDArray)body.get("fields")).get().size());
+			assertEquals("experience",((LLSDArray)body.get("fields")).get().get(0).toString());
 			String id=Experience.uuid(body.get("item-id"),false);
 			assertTrue(items.stream().anyMatch(i->i.id().equalsIgnoreCase(id)));
-			return missingMetadata?new LLSDMap():ExperienceTest.association(experience);
+			if (mutateDuringMetadata) {
+				var old=items.get(0); items.set(0,copy(old,old.id(),old.parent(),"changed",old.description(),old.asset(),old.nextOwnerMask()));
+			}
+			if (metadataMode==1||missingMetadata) { return new LLSDMap(); }
+			if (metadataMode==2) { LLSDMap invalid=new LLSDMap(); invalid.put("experience",new LLSDBoolean(false)); return invalid; }
+			if (metadataMode==3) { LLSDMap error=new LLSDMap(); error.put("error",new LLSDString("private error detail")); return error; }
+			if (metadataMode==4) { return null; }
+			if (metadataMode==5) { throw new IOException("private network error"); }
+			if (metadataMode==6) { LLSDMap invalid=new LLSDMap(); invalid.put("experience",new LLSDString("not-a-uuid")); return invalid; }
+			return ExperienceTest.association(experience);
 		}
 		@Override protected void send(Regional region,Message packet) {
 			if (packet instanceof RequestMultipleObjects refresh) {
@@ -71,8 +87,9 @@ class RemainingScriptIntegrationTest {
 				for (var entry:select.bobjectdata) {
 					var object=region.getObject(entry.vobjectlocalid.value);
 					var properties=new ObjectProperties_bObjectData(); properties.vobjectid=object.fullid;
-					properties.vownerid=new LLUUID(HudReadTest.WEARER); properties.vbasemask=new U32(0xe000);
-					properties.vownermask=new U32(0xe000); properties.vnextownermask=new U32(0xe000);
+					properties.vownerid=new LLUUID(foreignTarget&&object.id.value==targetLocal?HudReadTest.OWNER:HudReadTest.WEARER);
+					properties.vbasemask=new U32(0xe000);
+					properties.vownermask=new U32(ownerMask); properties.vnextownermask=new U32(0xe000);
 					var response=new ObjectProperties(); response.bobjectdata=List.of(properties);
 					objects().objectPropertiesUDPImmediate(new UDPEvent(client,region,response,"ObjectProperties"));
 				}
@@ -143,5 +160,59 @@ class RemainingScriptIntegrationTest {
 		Service wrongParent=fixture(true,false); wrongParent.childParent=99;
 		assertThrows(Exception.class,()->wrongParent.migrateRemainingScript(plan(true),SOURCE,false,false,false,null,null));
 		assertTrue(wrongParent.operations.isEmpty());
+	}
+	@Test void readOnlyPreflightTargetsExactRootOrChildEvenWithoutModify() throws Exception {
+		for (boolean child:new boolean[]{false,true}) {
+			Service s=fixture(child,!child); s.ownerMask=0;
+			var result=s.experienceTargetPreflight(ROOT,child?CHILD:ROOT,ORIGINAL,child?"Floating text":"UI");
+			assertEquals(child?Experience.ZERO:EXP.toLowerCase(Locale.ROOT),result.associatedExperience());
+			assertEquals(child?"unbound":"bound",result.status()); assertEquals("observed",result.observation());
+			assertEquals("observed",result.authorizationStatus()); assertEquals(List.of(EXP.toLowerCase(Locale.ROOT)),result.authorizedExperiences());
+			assertEquals(1,s.associations); assertEquals(2,s.reads); assertTrue(s.operations.isEmpty());
+			assertTrue(s.sent.stream().noneMatch(p->p instanceof SetScriptRunning||p instanceof GetScriptRunning||
+				p instanceof ScriptReset||p instanceof MoveTaskInventory||p instanceof RezScript||p instanceof UpdateTaskInventory||
+				p instanceof RemoveTaskInventory));
+			assertFalse(Layout.JSON.toJson(result).contains("private original description"));
+		}
+		Service child=fixture(true,true);
+		var command=Layout.JSON.fromJson(child.primExperienceInspectCommand(null,ROOT,CHILD,ORIGINAL,"Floating text"),Experience.TargetPreflight.class);
+		assertEquals("bound",command.status()); assertEquals(EXP.toLowerCase(Locale.ROOT),command.associatedExperience());
+	}
+	@Test void missingMalformedErrorAndFailedChildMetadataStayUnknown() throws Exception {
+		String[] reasons={"metadata-field-missing","metadata-field-invalid","metadata-error",
+			"metadata-response-missing","metadata-request-failed","metadata-field-invalid"};
+		for (int mode=1;mode<=reasons.length;mode++) {
+			Service s=fixture(true,false); s.metadataMode=mode;
+			var result=s.experienceTargetPreflight(ROOT,CHILD,ORIGINAL,"Floating text");
+			assertNull(result.associatedExperience()); assertEquals("unknown",result.status());
+			assertEquals(reasons[mode-1],result.observation()); assertEquals("observed",result.authorizationStatus());
+			assertEquals(List.of(EXP.toLowerCase(Locale.ROOT)),result.authorizedExperiences());
+			String json=Layout.JSON.toJson(result);
+			assertFalse(json.contains(Experience.ZERO)); assertFalse(json.contains("private error"));
+			assertEquals(1,s.associations); assertTrue(s.operations.isEmpty());
+		}
+	}
+	@Test void unknownAuthorizationIsNotReportedAsAnEmptyAuthorizedList() throws Exception {
+		Service s=fixture(true,true); s.authorization=ExperienceTest.list();
+		var empty=s.experienceTargetPreflight(ROOT,CHILD,ORIGINAL,"Floating text");
+		assertEquals("observed",empty.authorizationStatus()); assertTrue(empty.authorizedExperiences().isEmpty());
+		s.authorization=new LLSDMap();
+		var malformed=s.experienceTargetPreflight(ROOT,CHILD,ORIGINAL,"Floating text");
+		assertEquals("bound",malformed.status()); assertEquals("unknown",malformed.authorizationStatus());
+		assertNull(malformed.authorizedExperiences());
+		s.failAuthorization=true;
+		var failed=s.experienceTargetPreflight(ROOT,CHILD,ORIGINAL,"Floating text");
+		assertEquals("unknown",failed.authorizationStatus()); assertNull(failed.authorizedExperiences());
+	}
+	@Test void preflightRejectsWrongIdentityNameOrMembershipBeforeMetadataAndDetectsDrift() throws Exception {
+		for (int scenario=0;scenario<4;scenario++) {
+			Service s=fixture(true,true); if (scenario==0) { s.childParent=99; } if (scenario==1) { s.foreignTarget=true; }
+			String item=scenario==2?FOLDER:ORIGINAL,name=scenario==3?"Other":"Floating text";
+			assertThrows(IOException.class,()->s.experienceTargetPreflight(ROOT,CHILD,item,name));
+			assertEquals(0,s.associations); assertTrue(s.operations.isEmpty());
+		}
+		Service changed=fixture(true,true); changed.mutateDuringMetadata=true;
+		assertThrows(IOException.class,()->changed.experienceTargetPreflight(ROOT,CHILD,ORIGINAL,"Floating text"));
+		assertEquals(1,changed.associations); assertTrue(changed.operations.isEmpty());
 	}
 }

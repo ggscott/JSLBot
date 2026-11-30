@@ -1290,6 +1290,73 @@ public class Prims extends Handler {
 			throw new IOException("Experience preflight unknown: missing, invalid, failed or changed observation; no authorization inferred");
 		}
 	}
+	private void requireExperienceInspectionTarget(Connection connection,ObjectData root,ObjectData target,
+	                                               FreshPrim rootIdentity,FreshPrim targetIdentity) {
+		connected(connection); rootIdentity.check(connection); targetIdentity.check(connection);
+		if (root.primState.pcode()!=9||root.primState.parentId()!=0||root.primState.attachmentState()!=0||
+		    target.primState.pcode()!=9||target.primState.parentId()!=(root==target?0:root.id.value)||
+		    target.primState.attachmentState()!=0||!root.fullProperties.owner().equalsIgnoreCase(connection.agent())||
+		    !target.fullProperties.owner().equalsIgnoreCase(connection.agent())||conflictingUpdateOwner(root,connection.agent())||
+		    conflictingUpdateOwner(target,connection.agent())) {
+			throw new IllegalStateException("Exact owned standalone root/direct-child identity not verified");
+		}
+	}
+	private TaskInventory.Item experienceInspectionItem(Connection connection,ObjectData root,ObjectData target,
+	                                                    FreshPrim rootIdentity,FreshPrim targetIdentity,String item,String name) {
+		requireExperienceInspectionTarget(connection,root,target,rootIdentity,targetIdentity);
+		List<TaskInventory.Item> found=taskList(target.fullid.toUUIDString()).stream().filter(i->i.id().equalsIgnoreCase(item)).toList();
+		requireExperienceInspectionTarget(connection,root,target,rootIdentity,targetIdentity);
+		if (found.size()!=1) { throw new IllegalStateException("Exact task item unavailable or ambiguous"); }
+		TaskInventory.Item script=found.get(0);
+		if (!script.script()||!script.name().equals(name)||!script.parent().equalsIgnoreCase(target.fullid.toUUIDString())||
+		    !script.owner().equalsIgnoreCase(connection.agent())||script.groupOwned()) {
+			throw new IllegalStateException("Task script UUID/name/parent/owner mismatch");
+		}
+		return script;
+	}
+	public synchronized Experience.TargetPreflight experienceTargetPreflight(String rootId,String targetId,String item,String name) throws IOException {
+		try {
+			String root=Reindex.id(rootId),target=Reindex.id(targetId),selected=Reindex.id(item);
+			if (name==null||name.isEmpty()) { throw new IllegalArgumentException("Exact task script name required"); }
+			Connection connection=connection();
+			ObjectData rootObject=resolve(connection.region(),root),targetObject=resolve(connection.region(),target);
+			List<ObjectData> members=rootObject==targetObject?List.of(rootObject):List.of(rootObject,targetObject);
+			ReadOperation previous=readOperation.get(),operation=new ReadOperation(connection); operation.mutableInventoryRoot=target;
+			readOperation.set(operation);
+			try {
+				refresh(connection.region(),members); operation.batch=readBatch(connection,members);
+				FreshPrim rootIdentity=new FreshPrim(rootObject),targetIdentity=new FreshPrim(targetObject);
+				TaskInventory.Item before=experienceInspectionItem(connection,rootObject,targetObject,rootIdentity,targetIdentity,selected,name);
+				String observed=null,observation;
+				LLSDMap metadata=null; boolean requestFailed=false;
+				try { metadata=experienceRequest(connection.region(),"GetMetadata","",Experience.metadataRequest(target,selected)); }
+				catch (IOException|RuntimeException|AssertionError failure) { requestFailed=true; }
+				requireExperienceInspectionTarget(connection,rootObject,targetObject,rootIdentity,targetIdentity);
+				if (requestFailed) { observation="metadata-request-failed"; }
+				else if (metadata==null) { observation="metadata-response-missing"; }
+				else if (metadata.containsKey("error")||metadata.containsKey("errors")) { observation="metadata-error"; }
+				else if (!metadata.containsKey("experience")) { observation="metadata-field-missing"; }
+				else {
+					try { observed=Experience.association(metadata); observation="observed"; }
+					catch (RuntimeException failure) { observation="metadata-field-invalid"; }
+				}
+				List<String> authorized=null; String authorizationStatus;
+				try { authorized=List.copyOf(authorizedExperiences(connection)); authorizationStatus="observed"; }
+				catch (IOException|RuntimeException|AssertionError failure) { authorizationStatus="unknown"; }
+				requireExperienceInspectionTarget(connection,rootObject,targetObject,rootIdentity,targetIdentity);
+				refresh(connection.region(),members); operation.batch=readBatch(connection,members);
+				rootIdentity=new FreshPrim(rootObject); targetIdentity=new FreshPrim(targetObject);
+				TaskInventory.Item after=experienceInspectionItem(connection,rootObject,targetObject,rootIdentity,targetIdentity,selected,name);
+				if (!sameScriptItem(before,after)||!sameAsset(before.asset(),after.asset())) {
+					throw new IllegalStateException("Task item changed during Experience inspection");
+				}
+				return new Experience.TargetPreflight(observed,observed==null?"unknown":
+					observed.equals(Experience.ZERO)?"unbound":"bound",observation,authorizationStatus,authorized);
+			} finally { if (previous==null) { readOperation.remove(); } else { readOperation.set(previous); } }
+		} catch (RuntimeException|AssertionError failure) {
+			throw new IOException("Target Experience preflight unknown: exact owned root/target/item identity, name or freshness unavailable; no result inferred");
+		}
+	}
 	private TaskInventory.Item stagePrivateStoppedScript(Connection connection,String root,String name,String description) {
 		checkStoppedUploadTarget(connection,root,root);
 		List<TaskInventory.Item> inventory=taskList(root); Set<String> before=new HashSet<>();
@@ -3311,6 +3378,14 @@ public class Prims extends Handler {
 		@Param(name="root",description="Exact bot-owned standalone root UUID") String root,
 		@Param(name="item",description="Exact original reference task script UUID; Modify/Copy not required on script") String item) throws IOException {
 		return Layout.JSON.toJson(experiencePreflight(root,item));
+	}
+	@CmdHelp(description="Read-only Experience metadata for an exact owned standalone root or direct-child task script")
+	public String primExperienceInspectCommand(CommandEvent event,
+		@Param(name="root",description="Exact bot-owned standalone HUD root UUID") String root,
+		@Param(name="target",description="Exact root or direct-child prim UUID") String target,
+		@Param(name="item",description="Exact owned task script UUID") String item,
+		@Param(name="name",description="Exact task script name") String name) throws IOException {
+		return Layout.JSON.toJson(experienceTargetPreflight(root,target,item,name));
 	}
 	@CmdHelp(description="Create/compile only a new unique private stopped Experience test; never replaces, starts or deletes originals")
 	public String primExperienceTestCreateCommand(CommandEvent event,

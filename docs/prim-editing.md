@@ -683,6 +683,24 @@ the **new item only**. Association, permissions and stopped state are read back
 after installation. Source and paths are excluded from command logging and the
 recovery journal. Source may become visible to recipients under these permissions.
 
+To diagnose Experience metadata without compiling, granting permissions or
+requiring Modify/Copy, use the exact root, direct-child (or root) prim, task-item
+UUID and case-sensitive name:
+
+```text
+primExperienceInspect root <root-UUID> target <root-or-child-UUID> item <task-script-UUID> name "Floating text"
+```
+
+`associatedExperience` is non-null only when explicitly observed; `status` is
+`bound`, `unbound`, or `unknown`. For unknown metadata, `observation` reports
+whether the request failed, response was missing, returned an error, lacked the
+field, or contained an invalid field; raw server errors are not returned.
+`authorizationStatus` distinguishes an observed `authorizedExperiences` list,
+including an empty list, from an unknown authorization list (`null`). Both
+target ownership/membership and item identity/name are checked again after the
+read; changing them rejects the result. The original root-only
+`primExperiencePreflight` behavior is unchanged.
+
 The command refreshes only the root and selected target, not the entire linkset;
 do not make concurrent inventory or geometry edits. Folder arrival must be
 unambiguous, so do not concurrently add inventory to the backup folder. Hidden

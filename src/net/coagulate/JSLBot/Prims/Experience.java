@@ -11,6 +11,8 @@ public final class Experience {
 	public record PublicInfo(String id,String name) {}
 	public record Preflight(String root,String item,String associatedExperience,String associatedName,
 	                        boolean authorized,String status,List<PublicInfo> authorizedExperiences) {}
+	public record TargetPreflight(String associatedExperience,String status,String observation,
+	                              String authorizationStatus,List<String> authorizedExperiences) {}
 	public static String uuid(Atomic value,boolean allowZero) {
 		if (!(value instanceof LLSDUUID)&&!(value instanceof LLSDString)) {
 			throw new IllegalStateException("Experience UUID observation missing or invalid");
