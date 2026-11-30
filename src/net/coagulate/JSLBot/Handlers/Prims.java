@@ -403,6 +403,49 @@ public class Prims extends Handler {
 		if (!result.owner().equalsIgnoreCase(connection.agent())) { throw new IOException("Inventory inspection requires same-agent ownership"); }
 		return result;
 	}
+	public record CheckedInventoryOffer(String status,String item,String recipient,String owner,String folder,String name,
+	                                    int type,int inventoryType,InventoryHandoff.RecipientRights rights,boolean eligible,
+	                                    String offerTransaction,String detail) {}
+	private static CheckedInventoryOffer checkedOfferResult(String status,TaskInventory.Item item,String recipient,
+	                                                       InventoryHandoff.RecipientRights rights,String transaction,String detail) {
+		return new CheckedInventoryOffer(status,item.id(),recipient,item.owner(),item.parent(),item.name(),item.type(),item.inventoryType(),
+			rights,rights.eligible()&&!status.equals("rejected"),transaction,detail+" Inventory-item rights are not in-world prim editing rights; take-copy, "+
+			"source prim/sender masks and packet submission do not prove recipient acceptance, delivery or editable contents.");
+	}
+	public synchronized String sendInventoryChecked(String item,String recipient,int expected,boolean execute,boolean confirmSend) throws IOException {
+		String uuid=InventoryHandoff.id(item),target=InventoryHandoff.id(recipient); Connection connection=connection();
+		if (execute) { require(confirmSend,"confirmSend"); }
+		if (expected==0||(expected&~0xe000)!=0||target.equals(connection.agent())) {
+			throw new IllegalArgumentException("Explicit other recipient UUID and nonempty Modify/Copy/Transfer expected bits required");
+		}
+		TaskInventory.Item before=inventory().refreshOfferItem(new LLUUID(uuid)); connected(connection);
+		InventoryHandoff.RecipientRights rights=InventoryHandoff.recipientRights(before,uuid,connection.agent(),target,expected);
+		if (!rights.eligible()||!execute) {
+			return Layout.JSON.toJson(checkedOfferResult(rights.eligible()?"preview":"rejected",before,target,rights,null,
+				rights.eligible()?"Fresh inventory metadata satisfies the requested gate; no offer sent.":
+					"Requested recipient bits or sender Copy/Transfer prerequisites missing; no offer sent."));
+		}
+		TaskInventory.Item fresh=inventory().refreshOfferItem(new LLUUID(uuid)); connected(connection);
+		rights=InventoryHandoff.recipientRights(fresh,uuid,connection.agent(),target,expected);
+		if (!rights.eligible()||!sameScriptItem(before,fresh)||!sameAsset(before.asset(),fresh.asset())) {
+			return Layout.JSON.toJson(checkedOfferResult("rejected",fresh,target,rights,null,
+				"Fresh inventory permissions or exact item metadata changed before submission; no offer sent."));
+		}
+		ImprovedInstantMessage packet=InventoryHandoff.offer(connection.identity(),uuid,target,fresh.type(),fresh.name(),bot.getUsername());
+		guardedSend(connection,packet,()->{
+			connected(connection);
+			try {
+				TaskInventory.Item cached=inventory().checkedOfferItem(new LLUUID(uuid));
+				InventoryHandoff.RecipientRights current=InventoryHandoff.recipientRights(cached,uuid,connection.agent(),target,expected);
+				if (!current.eligible()||!sameScriptItem(fresh,cached)||!sameAsset(fresh.asset(),cached.asset())) {
+					throw new IllegalStateException("Checked offer rejected before submission: "+
+						Layout.JSON.toJson(checkedOfferResult("rejected",cached,target,current,null,"Inventory evidence changed; no offer sent.")));
+				}
+			} catch (IOException failure) { throw new IllegalStateException("Checked offer inventory metadata unknown before submission; no offer sent"); }
+		});
+		return Layout.JSON.toJson(checkedOfferResult("offer-submitted-recipient-unverified",fresh,target,rights,
+			packet.bmessageblock.vid.toUUIDString(),"Checked offer submitted once; actual recipient permissions and contained content editability remain unverified."));
+	}
 	public synchronized String acceptInventory(String offer,String item,String folder,boolean execute,boolean confirmAccept) throws IOException {
 		Connection connection=connection();
 		String itemId=InventoryHandoff.id(item);
@@ -795,6 +838,15 @@ public class Prims extends Handler {
 		result.put("creationDate",data.creationDate()); result.put("creator",data.creator()); result.put("owner",data.owner());
 		result.put("group",data.group()); result.put("groupOwned",data.groupOwned()); result.put("saleType",data.saleType()); result.put("salePrice",data.salePrice());
 		return Layout.JSON.toJson(result);
+	}
+	@CmdHelp(description="Opt-in fresh inventory-object recipient permission gate; preview by default, no permission changes or content fetches")
+	public String inventorySendCheckedCommand(CommandEvent event,
+		@Param(name="item",description="Exact owned agent inventory object UUID, not a link or prim UUID") String item,
+		@Param(name="target",description="Explicit other recipient avatar UUID") String target,
+		@Param(name="permissions",description="Required recipient bits: comma-separated modify,copy,transfer") String permissions,
+		@Param(name="execute",description="Explicit true to submit offer; default read-only preview") String execute,
+		@Param(name="confirmSend",description="Explicit true checked offer confirmation") String confirm) throws IOException {
+		return sendInventoryChecked(item,target,InventoryHandoff.recipientBits(permissions),flag(execute),flag(confirm));
 	}
 	@CmdHelp(description="Preview or confirm one copy-only rez from unworn agent inventory; no automatic retry")
 	public String inventoryRezCommand(CommandEvent event,

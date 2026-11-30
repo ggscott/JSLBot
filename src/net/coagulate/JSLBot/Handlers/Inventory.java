@@ -396,19 +396,9 @@ public class Inventory extends Handler implements Runnable {
 		sendInventoryOffer(item,target);
 	}
 	private LLUUID sendInventoryOffer(final InventoryItem item,final LLUUID target) {
-		@Nonnull final ImprovedInstantMessage im=new ImprovedInstantMessage(bot);
-		im.bmessageblock.vtoagentid=target;
-		im.bmessageblock.vdialog=ImprovedInstantMessage.InstantMessageDialog.InventoryOffered.getValue();
-		im.bmessageblock.vfromagentname=new Variable1(bot.getUsername());
-		im.bmessageblock.vmessage=new Variable2(item.name);
-		im.bmessageblock.voffline=new U8(0);
-		im.bmessageblock.vposition=new LLVector3(0,0,0);
-		//im.bmessageblock.vregionid=circuit().getRegionUUID();
-		im.bmessageblock.vid=LLUUID.random();
-		final byte[] binary=new byte[17];
-		binary[0]=(byte)(item.type&0xff);
-		System.arraycopy(item.id.content().array(),0,binary,1,16);
-		im.bmessageblock.vbinarybucket=new Variable2(binary);
+		final ImprovedInstantMessage im=net.coagulate.JSLBot.Prims.InventoryHandoff.offer(
+			new net.coagulate.JSLBot.Prims.PrimPackets.Identity(bot.getUUID().toUUIDString(),bot.getSession().toUUIDString()),
+			item.id.toUUIDString(),target.toUUIDString(),item.type,item.name,bot.getUsername());
 		bot.send(im,true);
 		return im.bmessageblock.vid;
 	}
@@ -532,6 +522,21 @@ public class Inventory extends Handler implements Runnable {
 			if (!session.equals(bot.getSession())||region!=bot.getRegional()) { throw new IOException("Connection changed during inventory refresh"); }
 			cachePrimResponse(id,response);
 			return primItem(id);
+	}
+	public TaskInventory.Item refreshOfferItem(LLUUID id) throws IOException {
+		refreshPrimItem(id); return checkedOfferItem(id);
+	}
+	public TaskInventory.Item checkedOfferItem(LLUUID id) throws IOException {
+		InventoryItem cached=inventoryFind(id);
+		if (cached==null||cached.metadata==null||!(cached.metadata.get("permissions") instanceof LLSDMap permissions)) {
+			throw new IOException("Checked offer permission metadata unknown; no offer sent");
+		}
+		Atomic groupOwned=permissions.get("is_owner_group");
+		if (groupOwned!=null&&!(groupOwned instanceof LLSDBoolean)) {
+			throw new IOException("Checked offer group ownership observation invalid; no offer sent");
+		}
+		// An absent group flag is compatible with affirmative ownership by the authenticated agent.
+		return primItem(id);
 	}
 	protected LLSDMap requestPrimItem(LLUUID id) throws IOException {
 			LLSDMap request=new LLSDMap(),entry=new LLSDMap();

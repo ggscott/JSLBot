@@ -103,6 +103,39 @@ permission or recompilable source. These commands never broaden protected
 script/helper permissions, remove scripts, or publish their source/configuration.
 Object Modify alone does not certify a fully editable set of contents.
 
+For editable HUD handoffs, use the separate **opt-in checked offer**, not raw
+`inventorySend`:
+
+```text
+inventorySendChecked item <actual-agent-inventory-object-UUID> target <recipient-avatar-UUID> permissions modify,copy,transfer
+inventorySendChecked item <actual-agent-inventory-object-UUID> target <recipient-avatar-UUID> permissions modify,copy,transfer execute true confirmSend true
+```
+
+Default is read-only preview. Expected bits must be explicit; only Modify, Copy
+and Transfer are supported. The exact owned nongroup object (asset type 6,
+inventory type 6/17; never a link) is freshly fetched with `FetchInventory2`.
+Every requested recipient bit must appear in **base AND owner AND next-owner**
+on that actual inventory item. Effective sender base/owner **Copy and Transfer**
+are separately required, even when not requested for the recipient; no no-Copy
+move fallback exists. Execute requires both flags and a second fresh exact-item
+read immediately before submission; metadata/session/identity drift or unknown
+fields block the offer. Only metadata is read; no assets or script sources are
+fetched, and no permissions or contents are changed.
+
+`rights` reports unsigned observed masks, `missingExpected`, each mask's missing
+bits, and `missingSenderPrerequisites`. Rejection sends nothing. For example,
+base/owner `581632` with actual inventory next-owner `524288` lacks recipient
+**Modify, Copy and Transfer**, irrespective of the source linkset's prim masks.
+These are inventory-item rights, not in-world prim editing rights. Passing the
+gate does not certify editable contained scripts, recipient acceptance/delivery,
+or received permissions; success is only
+`offer-submitted-recipient-unverified` with the outgoing `offerTransaction`.
+Perform recipient-side readback separately. There is no automatic retry or
+permission repair; private helper/test-script defaults remain unchanged.
+Existing `inventorySend` and its Java APIs retain their raw, unchecked behavior.
+Typed checked API: `sendInventoryChecked(item, recipient, expectedBits, execute,
+confirmSend)` on `bot.api().prims()`.
+
 Typed prim APIs are `addNextOwner(root, bits, execute, confirmPermissions)` and
 `takeCopy(root, folder, execute)` (also `derezPrim(..., "copy", ...)`).
 No new credentials or configuration are introduced; keep `Inventory`, `Objects`,

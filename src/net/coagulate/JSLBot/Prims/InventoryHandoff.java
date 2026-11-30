@@ -20,6 +20,55 @@ public final class InventoryHandoff {
 		// Delivery and RezSingleAttachmentFromInv use item identity; asset IDs may be hidden.
 		id(item.id());
 	}
+	public static int recipientBits(String permissions) {
+		if (permissions==null) { throw new IllegalArgumentException("Explicit expected recipient permissions required"); }
+		int bits=0;
+		for (String permission:permissions.split(",",-1)) {
+			bits|=switch(permission.trim().toLowerCase(Locale.ROOT)) {
+				case "modify"->0x4000; case "copy"->0x8000; case "transfer"->0x2000;
+				default->throw new IllegalArgumentException("Expected recipient permissions must be modify,copy,transfer");
+			};
+		}
+		return bits;
+	}
+	public record RecipientRights(long expectedMask,long baseMask,long ownerMask,long nextOwnerMask,long effectiveRecipientMask,
+	                              List<String> missingExpected,List<String> missingFromBase,List<String> missingFromOwner,
+	                              List<String> missingFromNextOwner,List<String> missingSenderPrerequisites) {
+		public boolean eligible() { return missingExpected.isEmpty()&&missingSenderPrerequisites.isEmpty(); }
+	}
+	private static List<String> permissionNames(int bits) {
+		List<String> names=new ArrayList<>();
+		if ((bits&0x4000)!=0) { names.add("modify"); }
+		if ((bits&0x8000)!=0) { names.add("copy"); }
+		if ((bits&0x2000)!=0) { names.add("transfer"); }
+		return List.copyOf(names);
+	}
+	public static RecipientRights recipientRights(TaskInventory.Item item,String expectedItem,String agent,String recipient,int expected) {
+		if (expected==0||(expected&~0xe000)!=0) { throw new IllegalArgumentException("Choose nonempty Modify/Copy/Transfer recipient bits only"); }
+		String owner=id(agent),target=id(recipient),uuid=id(expectedItem);
+		if (owner.equals(target)) { throw new IllegalArgumentException("Checked recipient must be an explicit other avatar UUID"); }
+		if (item==null||!id(item.id()).equals(uuid)||!id(item.owner()).equals(owner)||item.groupOwned()||
+		    item.type()!=6||(item.inventoryType()!=6&&item.inventoryType()!=17)) {
+			throw new IllegalArgumentException("Checked offer requires the exact agent-owned nongroup inventory object (type 6, inventoryType 6/17); no offer sent");
+		}
+		id(item.parent());
+		int sender=item.baseMask()&item.ownerMask(),effective=sender&item.nextOwnerMask();
+		return new RecipientRights(Integer.toUnsignedLong(expected),Integer.toUnsignedLong(item.baseMask()),
+			Integer.toUnsignedLong(item.ownerMask()),Integer.toUnsignedLong(item.nextOwnerMask()),Integer.toUnsignedLong(effective),
+			permissionNames(expected&~effective),permissionNames(expected&~item.baseMask()),permissionNames(expected&~item.ownerMask()),
+			permissionNames(expected&~item.nextOwnerMask()),permissionNames(0xa000&~sender));
+	}
+	public static ImprovedInstantMessage offer(PrimPackets.Identity identity,String item,String recipient,int type,String name,String senderName) {
+		ImprovedInstantMessage packet=new ImprovedInstantMessage();
+		packet.bagentdata.vagentid=new LLUUID(identity.agent()); packet.bagentdata.vsessionid=new LLUUID(identity.session());
+		var data=packet.bmessageblock;
+		data.vtoagentid=new LLUUID(recipient); data.vdialog=ImprovedInstantMessage.InstantMessageDialog.InventoryOffered.getValue();
+		data.vfromagentname=new Variable1(senderName); data.vmessage=new Variable2(name); data.voffline=new U8(0);
+		data.vposition=new LLVector3(0,0,0); data.vid=LLUUID.random();
+		byte[] binary=new byte[17]; binary[0]=(byte)(type&255);
+		System.arraycopy(new LLUUID(item).content().array(),0,binary,1,16); data.vbinarybucket=new Variable2(binary);
+		return packet;
+	}
 	public static String attachmentItem(String values) {
 		String result=null;
 		for (String line: values.split("\\r?\\n")) {

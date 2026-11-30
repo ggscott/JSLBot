@@ -29,12 +29,14 @@ class InventoryCopyTest {
 		@Override public void send(Message message,boolean reliable) { sent=message; }
 	}
 	static class Store extends Inventory {
-		List<LLSDMap> items=List.of(),categories=List.of(); int folderReads;
+		List<LLSDMap> items=List.of(),categories=List.of(); int folderReads,itemReads; LLSDMap itemReply;
 		Store(Bot bot,Configuration config) { super(bot,config); }
 		@Override protected LLSDMap requestPrimFolder(LLUUID id) {
 			folderReads++; return InventoryUUIDTest.folderReply(FOLDER,items,categories);
 		}
-		@Override protected LLSDMap requestPrimItem(LLUUID id) { throw new AssertionError("Unexpected item fetch"); }
+		@Override protected LLSDMap requestPrimItem(LLUUID id) {
+			itemReads++; if (itemReply==null) { throw new AssertionError("Unexpected item fetch"); } return itemReply;
+		}
 	}
 	record Fixture(Bot bot,Store store) {
 		Inventory.CopyReceipt receipt() throws IOException {
@@ -85,6 +87,20 @@ class InventoryCopyTest {
 				assertArrayEquals(new LLUUID(ITEM).content().array(),Arrays.copyOfRange(offer.bmessageblock.vbinarybucket.value,1,17));
 			}
 			assertDoesNotThrow(()->{ try(var ignored=f.receipt()) {} },"Ticket cleanup");
+		}
+	}
+	@Test void checkedOfferMetadataRejectsMissingMalformedPermissionMasksAndGroupObservation() throws Exception {
+		for (String field:List.of("base_mask","owner_mask","next_owner_mask","is_owner_group")) {
+			for (boolean malformed:new boolean[]{false,true}) {
+				var f=fixture(); LLSDMap data=item(ITEM),permissions=(LLSDMap)data.get("permissions");
+				if (malformed) { permissions.put(field,new LLSDString("unknown")); }
+				else { permissions.keys().remove(field); }
+				LLSDMap reply=new LLSDMap(); LLSDArray rows=new LLSDArray(); rows.add(data); reply.put("items",rows); f.store.itemReply=reply;
+				if (field.equals("is_owner_group")&&!malformed) {
+					assertEquals(OWNER,f.store.refreshOfferItem(new LLUUID(ITEM)).owner());
+				} else { assertThrows(IOException.class,()->f.store.refreshOfferItem(new LLUUID(ITEM))); }
+				assertEquals(1,f.store.itemReads); assertNull(f.bot.sent);
+			}
 		}
 	}
 	@Test void foreignAgentsRegionsTransactionsAndSessionDriftCannotBindACopy() throws Exception {

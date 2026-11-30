@@ -53,6 +53,8 @@ class InventoryHandoffTest {
 			if (unavailable||missing-->0) { throw new ItemUnavailableException("not delivered"); }
 			assertEquals(ITEM,id.toUUIDString()); return object;
 		}
+		@Override public TaskInventory.Item refreshOfferItem(LLUUID id) throws IOException { return refreshPrimItem(id); }
+		@Override public TaskInventory.Item checkedOfferItem(LLUUID id) { assertEquals(ITEM,id.toUUIDString()); return object; }
 		@Override public LLUUID folderForType(int type) { return new LLUUID(FOLDER); }
 		@Override public void requireOwnedFolder(LLUUID id) {
 			if (!id.equals(new LLUUID(FOLDER))) { throw new IllegalArgumentException("wrong folder"); }
@@ -147,6 +149,92 @@ class InventoryHandoffTest {
 		f.bot.inventory.onRefresh=null; f.bot.inventory.unavailable=true;
 		assertThrows(Inventory.ItemUnavailableException.class,()->f.service.inspectInventory(ITEM));
 		assertEquals(3,f.bot.inventory.queries); assertTrue(f.service.sent.isEmpty());
+	}
+	static TaskInventory.Item rightsItem(int base,int owner,int next) {
+		var item=item(HudReadTest.WEARER,owner,HIDDEN_ASSET);
+		return new TaskInventory.Item(item.id(),item.parent(),item.asset(),item.creator(),item.owner(),item.group(),
+			base,owner,item.groupMask(),item.everyoneMask(),next,false,item.type(),item.inventoryType(),item.flags(),
+			item.saleType(),item.salePrice(),item.name(),item.description(),item.creationDate());
+	}
+	static com.google.gson.JsonObject checked(Fixture f,int bits,boolean execute,boolean confirm) throws IOException {
+		return com.google.gson.JsonParser.parseString(f.service.sendInventoryChecked(ITEM,HudReadTest.OWNER,bits,execute,confirm)).getAsJsonObject();
+	}
+	@Test void checkedOfferRejectsObservedMoveOnlyInventoryDespiteFullSenderPrimStyleMasks() throws Exception {
+		Fixture f=fixture(); f.bot.inventory.object=rightsItem(581632,581632,524288);
+		var result=checked(f,0xe000,true,true); var rights=result.getAsJsonObject("rights");
+		assertEquals("rejected",result.get("status").getAsString()); assertFalse(result.get("eligible").getAsBoolean());
+		assertEquals(524288,rights.get("nextOwnerMask").getAsInt());
+		assertEquals(List.of("modify","copy","transfer"),rights.getAsJsonArray("missingExpected").asList().stream().map(com.google.gson.JsonElement::getAsString).toList());
+		assertEquals(rights.get("missingExpected"),rights.get("missingFromNextOwner"));
+		assertTrue(result.get("detail").getAsString().contains("not in-world prim editing rights"));
+		assertEquals(1,f.bot.inventory.queries); assertTrue(f.service.sent.isEmpty()); assertTrue(result.get("offerTransaction").isJsonNull());
+	}
+	@Test void checkedOfferRequiresEveryExpectedBitInBaseOwnerAndNextAndSenderCopyTransfer() throws Exception {
+		for (int field=0;field<3;field++) {
+			Fixture f=fixture(); f.bot.inventory.object=rightsItem(field==0?0xa000:0xe000,field==1?0xa000:0xe000,field==2?0xa000:0xe000);
+			var result=checked(f,0xe000,true,true);
+			assertEquals("rejected",result.get("status").getAsString());
+			assertEquals("modify",result.getAsJsonObject("rights").getAsJsonArray(
+				field==0?"missingFromBase":field==1?"missingFromOwner":"missingFromNextOwner").get(0).getAsString());
+			assertTrue(f.service.sent.isEmpty());
+		}
+		Fixture f=fixture(); f.bot.inventory.object=rightsItem(0x4000,0x4000,0xe000);
+		var result=checked(f,0x4000,true,true); var rights=result.getAsJsonObject("rights");
+		assertTrue(rights.getAsJsonArray("missingExpected").isEmpty());
+		assertEquals(List.of("copy","transfer"),rights.getAsJsonArray("missingSenderPrerequisites").asList().stream().map(com.google.gson.JsonElement::getAsString).toList());
+		assertEquals("rejected",result.get("status").getAsString()); assertTrue(f.service.sent.isEmpty());
+	}
+	@Test void checkedOfferPreviewAndConfirmationUseFreshExactItemAndReportOnlySubmissionNotDelivery() throws Exception {
+		Fixture f=fixture(); f.bot.inventory.object=rightsItem(-1,-1,0xe000);
+		assertTrue(f.bot.brain().getCommands().contains("inventorysendcheckedcommand"));
+		var preview=checked(f,0xe000,false,false); assertEquals("preview",preview.get("status").getAsString());
+		assertEquals(4294967295L,preview.getAsJsonObject("rights").get("baseMask").getAsLong()); assertTrue(f.service.sent.isEmpty());
+		assertThrows(IllegalArgumentException.class,()->checked(f,0xe000,true,false));
+		var result=checked(f,0xe000,true,true); assertEquals(3,f.bot.inventory.queries); assertEquals(1,f.service.sent.size());
+		assertEquals("offer-submitted-recipient-unverified",result.get("status").getAsString());
+		ImprovedInstantMessage packet=(ImprovedInstantMessage)f.service.sent.get(0);
+		ByteBuffer bytes=ByteBuffer.allocate(packet.size()); packet.writeBytes(bytes); bytes.flip();
+		var wire=new ImprovedInstantMessage(); wire.readBytes(bytes);
+		assertEquals(new LLUUID(HudReadTest.OWNER),wire.bmessageblock.vtoagentid);
+		assertEquals(new LLUUID(HudReadTest.WEARER),wire.bagentdata.vagentid); assertEquals(f.bot.session,wire.bagentdata.vsessionid);
+		assertEquals(result.get("offerTransaction").getAsString(),wire.bmessageblock.vid.toUUIDString()); assertEquals(4,wire.bmessageblock.vdialog.value);
+		assertEquals(6,wire.bmessageblock.vbinarybucket.value[0]);
+		assertArrayEquals(new LLUUID(ITEM).content().array(),Arrays.copyOfRange(wire.bmessageblock.vbinarybucket.value,1,17));
+		assertTrue(result.get("detail").getAsString().contains("contents"));
+		assertEquals(HIDDEN_ASSET,f.bot.inventory.object.asset(),"No asset/source lookup needed or performed");
+	}
+	@Test void checkedOfferDoesNotSendWhenPermissionsIdentityOrConnectionChangeOnFinalRefresh() throws Exception {
+		for (int scenario=0;scenario<3;scenario++) {
+			Fixture f=fixture(); final int change=scenario;
+			f.bot.inventory.onRefresh=()->{
+				if (f.bot.inventory.queries==2) {
+					if (change==0) { f.bot.inventory.object=rightsItem(0xe000,0xe000,0x80000); }
+					else if (change==1) { f.bot.inventory.object=item(HudReadTest.WEARER,0xe000,COPY); }
+					else { f.bot.session=LLUUID.random(); }
+				}
+			};
+			if (scenario==2) { assertThrows(IllegalStateException.class,()->checked(f,0xe000,true,true)); }
+			else { assertEquals("rejected",checked(f,0xe000,true,true).get("status").getAsString()); }
+			assertEquals(2,f.bot.inventory.queries); assertTrue(f.service.sent.isEmpty());
+		}
+	}
+	@Test void checkedOfferRejectsForeignWrongItemLinksScriptsInvalidRecipientsAndUnknownMetadataWithoutRetry() throws Exception {
+		for (int scenario=0;scenario<6;scenario++) {
+			Fixture f=fixture(); var i=f.bot.inventory.object;
+			f.bot.inventory.object=new TaskInventory.Item(scenario==0?COPY:i.id(),i.parent(),i.asset(),i.creator(),
+				scenario==1?HudReadTest.OWNER:i.owner(),i.group(),i.baseMask(),i.ownerMask(),i.groupMask(),i.everyoneMask(),i.nextOwnerMask(),
+				scenario==4,scenario==2?24:scenario==3?10:6,scenario==2||scenario==5?24:scenario==3?10:6,
+				i.flags(),i.saleType(),i.salePrice(),i.name(),i.description(),i.creationDate());
+			assertThrows(IllegalArgumentException.class,()->checked(f,0xe000,true,true)); assertTrue(f.service.sent.isEmpty());
+		}
+		Fixture f=fixture();
+		for (String target:List.of(HIDDEN_ASSET,HudReadTest.WEARER,"Lasher2")) {
+			assertThrows(IllegalArgumentException.class,()->f.service.sendInventoryChecked(ITEM,target,0xe000,true,true));
+		}
+		for (int bits:new int[]{0,0x80000}) { assertThrows(IllegalArgumentException.class,()->checked(f,bits,true,true)); }
+		assertThrows(IllegalArgumentException.class,()->InventoryHandoff.recipientBits("modify,unknown"));
+		f.bot.inventory.unavailable=true; assertThrows(IOException.class,()->checked(f,0xe000,true,true));
+		assertEquals(1,f.bot.inventory.queries); assertTrue(f.service.sent.isEmpty());
 	}
 	@Test void offersArePassiveSelectedConfirmedAndDeliveryIsRefreshedBeforeAnyAttach() throws Exception {
 		Fixture f=fixture();
