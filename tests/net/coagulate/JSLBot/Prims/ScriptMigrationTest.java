@@ -87,6 +87,14 @@ class ScriptMigrationTest {
 			}
 			return id(11000+compiles);
 		}
+		public String association(String item) { return id(50); }
+		public TaskInventory.Item nextOwner(TaskInventory.Item item,String asset,int bits) {
+			events.add("replacement-permissions");
+			scope.put(key(item.id()),new TaskInventory.Item(item.id(),item.parent(),item.asset(),item.creator(),item.owner(),item.group(),
+				item.baseMask(),item.ownerMask(),item.groupMask(),item.everyoneMask(),item.nextOwnerMask()|bits,item.groupOwned(),
+				item.type(),item.inventoryType(),item.flags(),item.saleType(),item.salePrice(),item.name(),item.description(),item.creationDate()));
+			return scope.get(key(item.id()));
+		}
 		public void remove(String item) {
 			events.add("remove-backed-original"); assertEquals(2,copies); assertEquals(2,compiles); removes++;
 			if (!removeLost) { scope.remove(key(item)); }
@@ -104,7 +112,7 @@ class ScriptMigrationTest {
 	ScriptMigration.Plan plan() {
 		String hash=ScriptMigration.hash("approved source".getBytes(StandardCharsets.UTF_8));
 		return new ScriptMigration.Plan(id(1),ScriptMigration.hash("measured baseline".getBytes(StandardCharsets.UTF_8)),
-			List.of(new ScriptMigration.Entry("HUD",id(1001),hash),new ScriptMigration.Entry("LSHUD_State",id(1002),hash)));
+			List.of(new ScriptMigration.Entry("HUD",id(1001),hash),new ScriptMigration.Entry("LSHUD_State",id(1002),hash)),id(50),0);
 	}
 	ScriptMigration.Recovery run(Sim sim) throws Exception {
 		var plan=plan(); byte[] source="approved source".getBytes(StandardCharsets.UTF_8);
@@ -165,10 +173,10 @@ class ScriptMigrationTest {
 	@Test void helperUiAttacherAndDuplicateNamesAreNotValidReplacementTargets() {
 		for (String name:List.of("JSLPrimCapture","UI","Attacher")) {
 			assertThrows(IllegalArgumentException.class,()->new ScriptMigration.Plan(id(1),plan().baselineSha256(),
-				List.of(new ScriptMigration.Entry(name,id(1003),plan().entries().get(0).sha256()))));
+				List.of(new ScriptMigration.Entry(name,id(1003),plan().entries().get(0).sha256())),id(50),0));
 		}
 		assertThrows(IllegalArgumentException.class,()->new ScriptMigration.Plan(id(1),plan().baselineSha256(),
-			List.of(plan().entries().get(0),plan().entries().get(0))));
+			List.of(plan().entries().get(0),plan().entries().get(0)),id(50),0));
 	}
 	@Test void rootNameCollisionBlocksBeforeMutationButMatchingChildNameHasAnIndependentNamespace() throws Exception {
 		Sim collision=new Sim(); collision.scope.put(collision.key(id(1099)),item(id(1099),id(1),"HUD",565248,""));

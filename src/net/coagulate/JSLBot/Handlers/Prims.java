@@ -165,7 +165,9 @@ public class Prims extends Handler {
 	}
 	public static String commandLogText(String message) {
 		String keyword=message.stripLeading().split("\\s+",2)[0];
-		return keyword.equalsIgnoreCase("primExperienceTestCreate")?"primExperienceTestCreate [private parameters omitted]":message;
+		if (keyword.equalsIgnoreCase("primExperienceTestCreate")) { return "primExperienceTestCreate [private parameters omitted]"; }
+		if (keyword.equalsIgnoreCase("hudScriptMigrate")) { return "hudScriptMigrate [private parameters omitted]"; }
+		return message;
 	}
 	public String submitCommand(CommandEvent event,java.util.function.Supplier<String> action,java.util.function.Consumer<String> reply) {
 		String id=UUID.randomUUID().toString().substring(0,8);
@@ -1485,7 +1487,14 @@ public class Prims extends Handler {
 	public record ScriptSource(String name,String item,String file,String sha256) {}
 	public record ScriptManifest(int version,String root,String baseline,String baselineSha256,List<ScriptSource> scripts) {}
 	public synchronized String migrateScripts(ScriptManifest manifest,String backupParent,boolean execute,
-	                                         boolean confirmReplace,String previewHash,Path migrationFile) throws Exception {
+	                                         boolean confirmReplace,String previewHash,Path migrationFile,
+	                                         String experience,int nextOwnerBits,boolean confirmNextOwner) throws Exception {
+		experience=Reindex.id(experience);
+		if (experience.equals(Experience.ZERO)||(nextOwnerBits&~0xe000)!=0) {
+			throw new IllegalArgumentException("Explicit nonzero Experience and valid next-owner bits required");
+		}
+		if (execute&&nextOwnerBits!=0) { require(confirmNextOwner,"confirmNextOwner"); }
+		final String selectedExperience=experience;
 		if (manifest.version()!=1||manifest.scripts()==null) { throw new IllegalArgumentException("Script manifest version 1 required"); }
 		String root=Reindex.id(manifest.root()),parent=Reindex.id(backupParent);
 		byte[] baselineBytes=Files.readAllBytes(Path.of(manifest.baseline()));
@@ -1503,10 +1512,12 @@ public class Prims extends Handler {
 			if (!ScriptMigration.hash(bytes).equals(source.sha256())) { throw new IllegalArgumentException("Source hash mismatch"); }
 			sources.put(Reindex.id(source.item()),bytes); entries.add(new ScriptMigration.Entry(source.name(),source.item(),source.sha256()));
 		}
-		ScriptMigration.Plan plan=new ScriptMigration.Plan(root,manifest.baselineSha256(),entries);
+		ScriptMigration.Plan plan=new ScriptMigration.Plan(root,manifest.baselineSha256(),entries,selectedExperience,nextOwnerBits);
 		String digest=ScriptMigration.previewHash(plan,parent);
 		if (!execute) { return Layout.JSON.toJson(Map.of("preview",true,"previewHash",digest,"root",root,
+			"experience",selectedExperience,"nextOwnerBits",nextOwnerBits,
 			"sources",entries,"requirements",List.of("execute true","confirmReplace true","previewHash "+digest,
+			nextOwnerBits==0?"Private next-owner default":"confirmNextOwner true; replacement items only",
 			"fresh new-item private permissions: owned Modify, zero group/everyone, next-owner Move/none, not for sale",
 			"new migrationFile; fresh Copy backups; all runtime scripts already stopped; helper unchanged; no automatic resume"))); }
 		require(confirmReplace,"confirmReplace");
@@ -1514,6 +1525,7 @@ public class Prims extends Handler {
 			throw new IllegalArgumentException("Matching reviewed previewHash and new migrationFile required");
 		}
 		Connection connection=connection(); Inventory inventory=inventory();
+		requireAuthorizedExperience(connection,selectedExperience);
 		ScriptMigration.Backend backend=new ScriptMigration.Backend() {
 			public String agent() { return connection.agent(); }
 			public Map<String,TaskInventory.Item> scope() { checkStoppedUploadTarget(connection,root,root); return stoppedUploadScope(connection,root); }
@@ -1554,7 +1566,7 @@ public class Prims extends Handler {
 			public String compile(String item,byte[] bytes) throws IOException {
 				StoppedUploadRecovery result;
 				try {
-					result=Layout.JSON.fromJson(uploadStoppedScript(root,root,item,new String(bytes,StandardCharsets.UTF_8),true,true,true),StoppedUploadRecovery.class);
+					result=Layout.JSON.fromJson(uploadStoppedScript(root,root,item,new String(bytes,StandardCharsets.UTF_8),true,true,true,selectedExperience),StoppedUploadRecovery.class);
 				} catch (StoppedUploadFailure failure) {
 					StoppedUploadRecovery observed=failure.recovery;
 					throw new ScriptMigration.CompilationFailure(new ScriptMigration.CompilationObservation(observed.item(),observed.phase(),
@@ -1563,6 +1575,7 @@ public class Prims extends Handler {
 				if (!result.runningState().equals("stopped")||result.compiledAsset()==null) { throw new IOException("Stopped compilation not verified"); }
 				return result.compiledAsset();
 			}
+			public String association(String item) throws IOException { return associatedExperience(connection,root,item); }
 			public void remove(String item) {
 				checkStoppedUploadTarget(connection,root,root);
 				TaskInventory.Item original=requireScript(taskList(root),item);
@@ -1581,6 +1594,31 @@ public class Prims extends Handler {
 					item.type(),item.inventoryType(),item.flags(),item.saleType(),item.salePrice(),name,description,item.creationDate());
 				guardedSend(connection,PrimPackets.taskMetadata(connection.identity(),resolve(connection.region(),root).id.value,renamed),()->connected(connection));
 				await(()->requireScript(taskList(root),item.id()).name().equals(name),refreshTimeoutMillis,"Exact stopped replacement name not read back");
+			}
+			public TaskInventory.Item nextOwner(TaskInventory.Item item,String asset,int bits) {
+				TaskInventory.Item intended=new TaskInventory.Item(item.id(),item.parent(),asset,item.creator(),item.owner(),item.group(),
+					item.baseMask(),item.ownerMask(),item.groupMask(),item.everyoneMask(),item.nextOwnerMask()|bits,item.groupOwned(),
+					item.type(),item.inventoryType(),item.flags(),item.saleType(),item.salePrice(),item.name(),item.description(),item.creationDate());
+				checkStoppedUploadTarget(connection,root,root);
+				ObjectData object=resolve(connection.region(),root); FreshPrim identity=new FreshPrim(object);
+				guardedSend(connection,PrimPackets.taskMetadata(connection.identity(),object.id.value,intended),()->{
+					identity.check(connection); checkStoppedUploadTarget(connection,root,root);
+					TaskInventory.Item current=requireScript(taskList(root),item.id());
+					if (!sameScriptItem(item,current)||!sameAsset(item.asset(),current.asset())||scriptRunning(root,item.id())) {
+						throw new IllegalStateException("Exact installed item or stopped state changed before permission write");
+					}
+				},()->{ identity.check(connection); requireStoppedUploadTarget(connection,object,object,true); });
+				long deadline=System.nanoTime()+refreshTimeoutMillis*1_000_000;
+				while (true) {
+					checkStoppedUploadTarget(connection,root,root);
+					TaskInventory.Item observed=requireScript(taskList(root),item.id());
+					if (sameScriptItem(intended,observed)&&(!knownAsset(observed.asset())||sameAsset(asset,observed.asset()))&&
+					    !scriptRunning(root,item.id())) { return observed; }
+					if (System.nanoTime()>=deadline) {
+						throw new ScriptMigration.ObservationFailure("Replacement permission/stopped readback unknown or capped",List.of(observed));
+					}
+					sleep(100);
+				}
 			}
 		};
 		ReadOperation previous=readOperation.get();
@@ -3101,12 +3139,16 @@ public class Prims extends Handler {
 	public String hudScriptMigrateCommand(CommandEvent event,
 		@Param(name="manifest",description="Local reviewed source/hash/post-link baseline manifest") String file,
 		@Param(name="backupParent",description="Owned Objects/custom folder UUID; a new child folder is created") String parent,
+		@Param(name="experience",description="Explicit authorized nonzero Experience UUID") String experience,
+		@Param(name="nextOwner",description="Optional replacement-only modify,copy,transfer bits; default private") String nextOwner,
+		@Param(name="confirmNextOwner",description="Explicit true to grant requested replacement permissions") String confirmNextOwner,
 		@Param(name="execute",description="Explicit true to back up/stage/replace; default preview") String execute,
 		@Param(name="confirmReplace",description="Explicit true to remove only verified backed-up originals") String confirm,
 		@Param(name="previewHash",description="Matching hash returned by reviewed preview") String preview,
 		@Param(name="migrationFile",description="New JSONL recovery journal required for execute") String journal) throws Exception {
 		localFile(event); return migrateScripts(Layout.parse(Files.readString(Path.of(file)),ScriptManifest.class),parent,
-			flag(execute),flag(confirm),preview,journal==null?null:Path.of(journal));
+			flag(execute),flag(confirm),preview,journal==null?null:Path.of(journal),experience,
+			nextOwner==null?0:InventoryHandoff.recipientBits(nextOwner),flag(confirmNextOwner));
 	}
 	@CmdHelp(description="Explicitly create/install/compile the interrogation helper; never performed by hudCapture")
 	public String primHelperInstallCommand(CommandEvent event,@Param(name="target",description="HUD root selector") String target,

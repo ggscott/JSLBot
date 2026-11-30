@@ -8,9 +8,12 @@ import java.util.*;
 public final class ScriptMigration {
 	private ScriptMigration() {}
 	public record Entry(String name,String item,String sha256) {}
-	public record Plan(String root,String baselineSha256,List<Entry> entries) {
+	public record Plan(String root,String baselineSha256,List<Entry> entries,String experience,int nextOwnerBits) {
 		public Plan {
 			root=Reindex.id(root); Objects.requireNonNull(entries); entries=List.copyOf(entries);
+			experience=Reindex.id(experience);
+			if (experience.equals(Experience.ZERO)) { throw new IllegalArgumentException("Explicit nonzero Experience required"); }
+			if ((nextOwnerBits&~0xe000)!=0) { throw new IllegalArgumentException("Only next-owner Modify/Copy/Transfer bits supported"); }
 			hashText(baselineSha256); Set<String> ids=new HashSet<>(),names=new HashSet<>();
 			Set<String> allowed=Set.of("HUD","LSHUD_Avatar","LSHUD_FX","LSHUD_Inventory","LSHUD_Layout",
 				"LSHUD_Materia","LSHUD_State","LSHUD_Stats","LSHUD_Zone");
@@ -27,7 +30,9 @@ public final class ScriptMigration {
 	                       int groupMask,int everyoneMask,int nextOwnerMask,boolean groupOwned,int type,int inventoryType,
 	                       int flags,int saleType,int salePrice,int creationDate,String descriptionSha256) {}
 	public record Replacement(String original,String name,String sourceSha256,Identity backup,String backupAsset,Identity staged,
-	                          String compiledAsset,boolean assetReadbackVerified,boolean installed) {}
+	                          String compiledAsset,boolean assetReadbackVerified,boolean installed,
+	                          boolean compiledExperienceVerified,boolean installedExperienceVerified,
+	                          Integer nextOwnerBefore,Integer nextOwnerAfter) {}
 	public record CompilationObservation(String item,String phase,String compiledAsset,boolean assetReadbackVerified,
 	                                     String runningState,Identity observed,String errorCode) {}
 	public static final class CompilationFailure extends java.io.IOException {
@@ -39,7 +44,7 @@ public final class ScriptMigration {
 	public record Recovery(String phase,String root,String baselineSha256,String previewHash,String backupFolder,
 	                       Map<String,Identity> originalItems,List<Replacement> replacements,boolean complete,
 	                       List<String> limitations,String errorCode,List<Identity> unverifiedCandidates,
-	                       CompilationObservation compilationFailure) {}
+	                       CompilationObservation compilationFailure,String experience,int nextOwnerBits) {}
 	public static final class ObservationFailure extends IllegalStateException {
 		private final List<Identity> candidates;
 		public ObservationFailure(String message,List<TaskInventory.Item> observed) {
@@ -56,8 +61,10 @@ public final class ScriptMigration {
 		void copy(String original,String folder) throws Exception;
 		TaskInventory.Item stage(String name) throws Exception;
 		String compile(String item,byte[] source) throws Exception;
+		String association(String item) throws Exception;
 		void remove(String item) throws Exception;
 		void rename(TaskInventory.Item item,String compiledAsset,String name,String description) throws Exception;
+		TaskInventory.Item nextOwner(TaskInventory.Item item,String compiledAsset,int bits) throws Exception;
 		void journal(Recovery state,boolean create) throws Exception;
 	}
 	public static String hash(byte[] bytes) {
@@ -66,7 +73,8 @@ public final class ScriptMigration {
 	}
 	private static void hashText(String hash) { if (hash==null||!hash.matches("[0-9a-f]{64}")) { throw new IllegalArgumentException("SHA256 required"); } }
 	public static String previewHash(Plan plan,String parent) {
-		StringBuilder text=new StringBuilder(plan.root()).append('|').append(plan.baselineSha256()).append('|').append(Reindex.id(parent));
+		StringBuilder text=new StringBuilder(plan.root()).append('|').append(plan.baselineSha256()).append('|').append(Reindex.id(parent))
+			.append('|').append(plan.experience()).append('|').append(plan.nextOwnerBits());
 		for (Entry e:plan.entries()) { text.append('|').append(e.name()).append('|').append(Reindex.id(e.item())).append('|').append(e.sha256()); }
 		return hash(text.toString().getBytes(StandardCharsets.UTF_8));
 	}
@@ -150,7 +158,7 @@ public final class ScriptMigration {
 				}
 				verifyScope(expected,backend.scope());
 				changes.add(new Replacement(Reindex.id(e.item()),e.name(),e.sha256(),identity(backup),
-					visibleAsset(backup.asset())?Reindex.id(backup.asset()):null,null,null,false,false));
+					visibleAsset(backup.asset())?Reindex.id(backup.asset()):null,null,null,false,false,false,false,null,null));
 				phase="backup-verified:"+Reindex.id(e.item()); save(backend,phase,plan,digest,folder,originals,changes);
 			}
 			// All backups finish before staging, and all compilations finish before any removal.
@@ -164,7 +172,7 @@ public final class ScriptMigration {
 				    !staged.owner().equalsIgnoreCase(backend.agent())||staged.groupOwned()||
 				    (staged.baseMask()&staged.ownerMask()&0x4000)==0) { throw new IllegalStateException("New stopped owned script binding failed"); }
 				requirePrivateItem(staged,backend.agent());
-				expected.put(key,staged); changes.set(i,new Replacement(c.original(),c.name(),c.sourceSha256(),c.backup(),c.backupAsset(),identity(staged),null,false,false));
+				expected.put(key,staged); changes.set(i,new Replacement(c.original(),c.name(),c.sourceSha256(),c.backup(),c.backupAsset(),identity(staged),null,false,false,false,false,null,null));
 				phase="compile-pending:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
 				verifyScope(expected,backend.scope());
 				String asset=Reindex.id(backend.compile(staged.id(),sources.get(c.original())));
@@ -172,7 +180,11 @@ public final class ScriptMigration {
 				staged=item(backend.scope(),plan.root(),staged.id());
 				requirePrivateItem(staged,backend.agent());
 				if (!sameItem(expected.get(key),staged)||!compatibleAsset(asset,staged.asset())) { throw new IllegalStateException("Compiled item changed unexpectedly"); }
-				expected.put(key,staged); changes.set(i,new Replacement(c.original(),c.name(),c.sourceSha256(),c.backup(),c.backupAsset(),identity(staged),asset,visibleAsset(staged.asset()),false));
+				changes.set(i,new Replacement(c.original(),c.name(),c.sourceSha256(),c.backup(),c.backupAsset(),identity(staged),
+					asset,visibleAsset(staged.asset()),false,false,false,null,null));
+				phase="compiled-experience-readback:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
+				if (!plan.experience().equals(Reindex.id(backend.association(staged.id())))) { throw new IllegalStateException("Compiled Experience association mismatch"); }
+				expected.put(key,staged); changes.set(i,new Replacement(c.original(),c.name(),c.sourceSha256(),c.backup(),c.backupAsset(),identity(staged),asset,visibleAsset(staged.asset()),false,true,false,null,null));
 				backend.geometry(); phase="staged-compiled-stopped:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
 			}
 			for (int i=0;i<changes.size();i++) {
@@ -194,20 +206,45 @@ public final class ScriptMigration {
 					staged.baseMask(),staged.ownerMask(),staged.groupMask(),staged.everyoneMask(),staged.nextOwnerMask(),staged.groupOwned(),
 					staged.type(),staged.inventoryType(),staged.flags(),staged.saleType(),staged.salePrice(),old.name(),old.description(),staged.creationDate());
 				if (!sameItem(intended,installed)||!compatibleAsset(c.compiledAsset(),installed.asset())) { throw new IllegalStateException("Stopped installation identity mismatch"); }
+				changes.set(i,new Replacement(c.original(),c.name(),c.sourceSha256(),c.backup(),c.backupAsset(),identity(installed),
+					c.compiledAsset(),visibleAsset(installed.asset()),true,true,false,null,null));
+				phase="installed-experience-readback:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
+				if (!plan.experience().equals(Reindex.id(backend.association(installed.id())))) { throw new IllegalStateException("Installed Experience association mismatch"); }
 				expected.put(plan.root()+":"+Reindex.id(installed.id()),installed);
 				verifyScope(expected,installedScope); backend.geometry();
-				changes.set(i,new Replacement(c.original(),c.name(),c.sourceSha256(),c.backup(),c.backupAsset(),identity(installed),c.compiledAsset(),visibleAsset(installed.asset()),true));
+				changes.set(i,new Replacement(c.original(),c.name(),c.sourceSha256(),c.backup(),c.backupAsset(),identity(installed),c.compiledAsset(),visibleAsset(installed.asset()),true,true,true,null,null));
 				phase="installed-stopped:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
+				if (plan.nextOwnerBits()!=0) {
+					int beforeMask=installed.nextOwnerMask();
+					if ((installed.baseMask()&installed.ownerMask()&plan.nextOwnerBits())!=plan.nextOwnerBits()) {
+						throw new ObservationFailure("Replacement base/owner permissions cannot grant requested next-owner bits",List.of(installed));
+					}
+					phase="replacement-next-owner-pending:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
+					TaskInventory.Item permissionItem=backend.nextOwner(installed,c.compiledAsset(),plan.nextOwnerBits());
+					TaskInventory.Item intendedPermissions=new TaskInventory.Item(installed.id(),installed.parent(),installed.asset(),installed.creator(),
+						installed.owner(),installed.group(),installed.baseMask(),installed.ownerMask(),installed.groupMask(),installed.everyoneMask(),
+						beforeMask|plan.nextOwnerBits(),installed.groupOwned(),installed.type(),installed.inventoryType(),installed.flags(),installed.saleType(),
+						installed.salePrice(),installed.name(),installed.description(),installed.creationDate());
+					if (!sameItem(intendedPermissions,permissionItem)||!compatibleAsset(installed.asset(),permissionItem.asset())) {
+						throw new ObservationFailure("Replacement next-owner readback did not match requested additive bits",List.of(permissionItem));
+					}
+					changes.set(i,new Replacement(c.original(),c.name(),c.sourceSha256(),c.backup(),c.backupAsset(),identity(permissionItem),
+						c.compiledAsset(),visibleAsset(permissionItem.asset()),true,true,true,beforeMask,permissionItem.nextOwnerMask()));
+					phase="replacement-next-owner-readback:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
+					expected.put(plan.root()+":"+Reindex.id(permissionItem.id()),permissionItem);
+					verifyScope(expected,backend.scope());
+					phase="replacement-next-owner-verified:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
+				}
 			}
 			verifyBackups(changes,backend.folder(folder)); verifyScope(expected,backend.finalScope()); backend.geometry();
 			Recovery complete=state("complete-all-runtime-scripts-remain-stopped",plan,digest,folder,originals,changes,true,null);
 			backend.journal(complete,false); return complete;
-		} catch (Exception failure) {
+		} catch (Exception|AssertionError failure) {
 			Recovery last=state(phase,plan,digest,folder,originals,changes,false,failure.getClass().getSimpleName());
 			Recovery recovery=new Recovery(last.phase(),last.root(),last.baselineSha256(),last.previewHash(),last.backupFolder(),
 				last.originalItems(),last.replacements(),false,last.limitations(),last.errorCode(),
 				failure instanceof ObservationFailure observed?observed.candidates:List.of(),
-				failure instanceof CompilationFailure compiled?compiled.observation:null);
+				failure instanceof CompilationFailure compiled?compiled.observation:null,last.experience(),last.nextOwnerBits());
 			try { backend.journal(recovery,false); }
 			catch (Exception journalFailure) { throw new java.io.IOException("Migration persistence failed; recovery="+Layout.JSON.toJson(recovery)); }
 			// Compiler exceptions may contain source lines or configuration literals: never propagate their text/cause.
@@ -235,7 +272,8 @@ public final class ScriptMigration {
 				"Compiled assets bind targeted simulator CAPS acknowledgements to exact new task items; hidden task asset equality is not proof.",
 				"Only metadata/script-state readbacks and no module writes certify helper/unchanged items; unknown source identity is not independently proved.",
 				"All runtime scripts must remain stopped; a lost reply or startup-barrier violation makes state unknown and requires operator readback.",
-				"No protected source/permission edits, automatic start/retry/rollback or source/configuration text logging."),error,List.of(),null);
+				"No original/backup/helper permission edits, automatic start/retry/rollback or source/configuration text logging."),error,List.of(),null,
+			plan.experience(),plan.nextOwnerBits());
 	}
 	private static void save(Backend b,String phase,Plan p,String digest,String folder,Map<String,Identity> before,List<Replacement> changes) throws Exception {
 		b.journal(state(phase,p,digest,folder,before,changes,false,null),false);

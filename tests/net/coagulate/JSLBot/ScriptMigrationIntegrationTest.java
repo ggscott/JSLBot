@@ -17,6 +17,7 @@ class ScriptMigrationIntegrationTest {
 	@TempDir Path files;
 	static final String ROOT=HudReadTest.ROOT,HUD=HelperInstallTest.SCRIPT,STATE=InventoryHandoffTest.ITEM;
 	static final String HELPER=InventoryHandoffTest.FOLDER,CHILD=InventoryHandoffTest.COPY;
+	static final String EXPERIENCE=ExperienceTest.EXP;
 	static final String SOURCE="default { state_entry() { } }",DESCRIPTION="configuration-literal-not-for-logs";
 	static TaskInventory.Item copy(TaskInventory.Item i,String id,String parent,String name,String desc,String asset) {
 		return new TaskInventory.Item(id,parent,asset,i.creator(),i.owner(),i.group(),i.baseMask(),i.ownerMask(),
@@ -43,6 +44,8 @@ class ScriptMigrationIntegrationTest {
 		String runningItem;
 		int permissionDrift;
 		int stagedStateReads;
+		int associations,authorizationReads,withdrawAt;
+		boolean wrongCompiledExperience,wrongInstalledExperience,denyAuthorization,capNextOwner,missingAssociation,unboundAssociation;
 		TaskInventory.Item broaden(TaskInventory.Item item,boolean nextOwner) {
 			return new TaskInventory.Item(item.id(),item.parent(),item.asset(),item.creator(),item.owner(),item.group(),
 				item.baseMask(),item.ownerMask(),nextOwner?0:0x8000,item.everyoneMask(),nextOwner?0x82000:item.nextOwnerMask(),
@@ -51,6 +54,21 @@ class ScriptMigrationIntegrationTest {
 		}
 		Layout.Snapshot baseline;
 		Service(InventoryHandoffTest.Bot bot,Configuration config,Folder folder) { super(bot,config); this.folder=folder; }
+		String migrateScripts(Prims.ScriptManifest m,String parent,boolean execute,boolean confirm,String hash,Path journal) throws Exception {
+			return migrateScripts(m,parent,execute,confirm,hash,journal,EXPERIENCE,0,false);
+		}
+		@Override protected LLSDMap experienceRequest(Regional region,String capability,String suffix,LLSDMap body) {
+			if (capability.equals("GetCreatorExperiences")) {
+				authorizationReads++; return denyAuthorization||withdrawAt>0&&authorizationReads>=withdrawAt?ExperienceTest.list():ExperienceTest.list(EXPERIENCE);
+			}
+			assertEquals("GetMetadata",capability); associations++;
+			String id=Experience.uuid(body.get("item-id"),false);
+			TaskInventory.Item item=items.stream().filter(i->i.id().equalsIgnoreCase(id)).findFirst().orElseThrow();
+			boolean installed=!item.name().startsWith("!!migration_");
+			if (missingAssociation) { return new LLSDMap(); }
+			return ExperienceTest.association(unboundAssociation?Experience.ZERO:
+				(installed&&wrongInstalledExperience||!installed&&wrongCompiledExperience)?ROOT:EXPERIENCE);
+		}
 		@Override public Capture.Meta probeHelper(String root) { return new Capture.Meta(ROOT,HudReadTest.WEARER,0,2); }
 		@Override public Layout.Snapshot captureHUD(String selector,String runtime) { captures++; return baseline; }
 		@Override public List<TaskInventory.Item> taskList(String selector) {
@@ -96,13 +114,28 @@ class ScriptMigrationIntegrationTest {
 				sent.add(packet); events.add("remove"); assertEquals(2,compilations,"Every source must compile before any removal");
 				assertTrue(items.removeIf(i->new LLUUID(i.id()).equals(remove.binventorydata.vitemid)));
 			} else if (packet instanceof UpdateTaskInventory update) {
-				sent.add(packet); events.add("rename");
+				sent.add(packet);
 				assertEquals(new LLUUID(),update.binventorydata.vtransactionid,"Existing-item metadata rename, not an asset/start operation");
 				int index=-1;
 				for (int n=0;n<items.size();n++) { if (new LLUUID(items.get(n).id()).equals(update.binventorydata.vitemid)) { index=n; } }
 				assertTrue(index>=0);
 				var old=items.get(index);
 				String name=PrimTracking.string(update.binventorydata.vname.value),desc=PrimTracking.string(update.binventorydata.vdescription.value);
+				if (old.name().equals(name)) {
+					events.add("permissions");
+					assertTrue(name.equals("HUD")||name.equals("LSHUD_State"));
+					assertFalse(old.id().equalsIgnoreCase(HUD)||old.id().equalsIgnoreCase(STATE));
+					int next=capNextOwner?old.nextOwnerMask():update.binventorydata.vnextownermask.value;
+					items.set(index,new TaskInventory.Item(old.id(),old.parent(),old.asset(),old.creator(),old.owner(),old.group(),
+						old.baseMask(),old.ownerMask(),old.groupMask(),old.everyoneMask(),next,old.groupOwned(),
+						old.type(),old.inventoryType(),old.flags(),old.saleType(),old.salePrice(),name,desc,old.creationDate()));
+					assertEquals(update.binventorydata.vcrc.value,PrimPackets.crc(new TaskInventory.Item(old.id(),old.parent(),old.asset(),
+						old.creator(),old.owner(),old.group(),old.baseMask(),old.ownerMask(),old.groupMask(),old.everyoneMask(),
+						update.binventorydata.vnextownermask.value,old.groupOwned(),old.type(),old.inventoryType(),old.flags(),
+						old.saleType(),old.salePrice(),name,desc,old.creationDate())));
+					return;
+				}
+				events.add("rename");
 				assertTrue(items.stream().noneMatch(i->i.name().equals(name)),"Old exact name must be removed before binding");
 				items.set(index,copy(old,old.id(),old.parent(),name,desc,old.asset()));
 				assertEquals(PrimPackets.crc(items.get(index)),update.binventorydata.vcrc.value);
@@ -112,6 +145,8 @@ class ScriptMigrationIntegrationTest {
 		@Override protected LLSDMap uploadTaskScript(Regional region,LLSDMap body,byte[] source) throws IOException {
 			compilations++; events.add("compile");
 			assertFalse(((LLSDBoolean)body.get("is_script_running")).get());
+			assertEquals(new LLUUID(EXPERIENCE),((LLSDUUID)body.get("experience")).toLLUUID());
+			assertFalse(body.containsKey("experience_id"));
 			assertEquals(new LLUUID(ROOT),((LLSDUUID)body.get("task_id")).toLLUUID());
 			assertTrue(items.stream().anyMatch(i->i.id().equalsIgnoreCase(HUD)));
 			assertTrue(items.stream().anyMatch(i->i.id().equalsIgnoreCase(STATE)));
@@ -222,6 +257,74 @@ class ScriptMigrationIntegrationTest {
 				PrimTracking.string(((UpdateTaskInventory)p).binventorydata.vname.value).equals("HUD")));
 			assertFalse(Files.readString(journal).contains(DESCRIPTION));
 			assertTrue(s.sent.stream().noneMatch(p->p instanceof SetScriptRunning||p instanceof ScriptReset));
+		}
+	}
+	@Test void authorizedExperienceAndOptInPermissionsAreBoundToPreviewAndOnlyNewlyInstalledItems() throws Exception {
+		var s=fixture(); var before=List.copyOf(s.items); var children=List.copyOf(s.children); var m=manifest(s);
+		String preview=s.migrateScripts(m,InventoryHandoffTest.FOLDER,false,false,null,null,EXPERIENCE,0xe000,false);
+		String hash=Layout.JSON.fromJson(preview,com.google.gson.JsonObject.class).get("previewHash").getAsString();
+		assertNotEquals(digest(s,m),hash);
+		assertThrows(IllegalArgumentException.class,()->s.migrateScripts(m,InventoryHandoffTest.FOLDER,true,true,hash,
+			files.resolve("missing-confirm.jsonl"),EXPERIENCE,0xe000,false));
+		assertTrue(s.events.isEmpty());
+		var result=Layout.JSON.fromJson(s.migrateScripts(m,InventoryHandoffTest.FOLDER,true,true,hash,
+			files.resolve("public.jsonl"),EXPERIENCE,0xe000,true),ScriptMigration.Recovery.class);
+		assertTrue(result.complete()); assertEquals(EXPERIENCE.toLowerCase(Locale.ROOT),result.experience());
+		assertEquals(0xe000,result.nextOwnerBits()); assertTrue(s.authorizationReads>=3); assertEquals(4,s.associations);
+		for (var replacement:result.replacements()) {
+			assertTrue(replacement.compiledExperienceVerified()); assertTrue(replacement.installedExperienceVerified());
+			assertEquals(0x80000,replacement.nextOwnerBefore()); assertEquals(0x8e000,replacement.nextOwnerAfter());
+		}
+		assertEquals(2,s.events.stream().filter("permissions"::equals).count());
+		assertEquals(before.subList(2,5),s.items.subList(0,3)); assertEquals(children,s.children);
+		assertEquals(before.get(0).nextOwnerMask(),s.folder.backups.get(0).nextOwnerMask());
+		assertEquals(before.get(1).nextOwnerMask(),s.folder.backups.get(1).nextOwnerMask());
+		assertTrue(s.sent.stream().noneMatch(p->p instanceof SetScriptRunning||p instanceof ScriptReset));
+		assertFalse(Files.readString(files.resolve("public.jsonl")).contains(DESCRIPTION));
+	}
+	@Test void missingAuthorizationOrMismatchedAssociationStopsBeforeFurtherDestructiveSteps() throws Exception {
+		for (int scenario=0;scenario<3;scenario++) {
+			var s=fixture(); s.denyAuthorization=scenario==0; s.wrongCompiledExperience=scenario==1; s.wrongInstalledExperience=scenario==2;
+			var m=manifest(s); Path journal=files.resolve("association-"+scenario+".jsonl");
+			String hash=digest(s,m);
+			assertThrows(Exception.class,()->s.migrateScripts(m,InventoryHandoffTest.FOLDER,true,true,hash,journal));
+			if (scenario==0) { assertTrue(s.events.isEmpty()); assertFalse(Files.exists(journal)); }
+			else {
+				assertEquals(scenario==1?0:1,s.events.stream().filter("remove"::equals).count());
+				assertFalse(s.events.contains("permissions"));
+				var lines=Files.readAllLines(journal);
+				var last=Layout.JSON.fromJson(lines.get(lines.size()-1),ScriptMigration.Recovery.class);
+				assertFalse(last.complete()); assertTrue(last.phase().contains("experience-readback"));
+			}
+		}
+	}
+	@Test void cappedReplacementPermissionsLeaveJournalWithObservedItemAndNeverRetryOrAlterOtherItems() throws Exception {
+		var s=fixture(); s.capNextOwner=true; var m=manifest(s);
+		var p=Layout.JSON.fromJson(s.migrateScripts(m,InventoryHandoffTest.FOLDER,false,false,null,null,EXPERIENCE,0xe000,false),com.google.gson.JsonObject.class);
+		Path journal=files.resolve("capped.jsonl");
+		assertThrows(Exception.class,()->s.migrateScripts(m,InventoryHandoffTest.FOLDER,true,true,p.get("previewHash").getAsString(),journal,EXPERIENCE,0xe000,true));
+		assertEquals(1,s.events.stream().filter("permissions"::equals).count());
+		assertEquals(1,s.events.stream().filter("remove"::equals).count());
+		var lines=Files.readAllLines(journal);
+		var last=Layout.JSON.fromJson(lines.get(lines.size()-1),ScriptMigration.Recovery.class);
+		assertFalse(last.complete()); assertTrue(last.phase().contains("replacement-next-owner-pending"));
+		assertEquals(1,last.unverifiedCandidates().size()); assertEquals(0x80000,last.unverifiedCandidates().get(0).nextOwnerMask());
+		assertEquals(2,s.folder.backups.size()); assertTrue(s.items.stream().anyMatch(i->i.id().equalsIgnoreCase(STATE)));
+	}
+	@Test void authorizationWithdrawalAndMissingOrUnboundMetadataCannotRemoveOriginals() throws Exception {
+		for (int scenario=0;scenario<3;scenario++) {
+			var s=fixture(); s.withdrawAt=scenario==0?3:0; s.missingAssociation=scenario==1; s.unboundAssociation=scenario==2;
+			var m=manifest(s); Path journal=files.resolve("invalid-experience-"+scenario+".jsonl");
+			String hash=digest(s,m);
+			assertThrows(Exception.class,()->s.migrateScripts(m,InventoryHandoffTest.FOLDER,true,true,hash,journal));
+			assertEquals(1,s.compilations);
+			assertFalse(s.events.contains("remove")); assertFalse(s.events.contains("permissions"));
+			var lines=Files.readAllLines(journal);
+			var last=Layout.JSON.fromJson(lines.get(lines.size()-1),ScriptMigration.Recovery.class);
+			assertFalse(last.complete()); assertEquals(2,s.folder.backups.size());
+			assertTrue(s.items.stream().anyMatch(i->i.id().equalsIgnoreCase(HUD)));
+			assertTrue(s.items.stream().anyMatch(i->i.id().equalsIgnoreCase(STATE)));
+			if (scenario!=0) { assertNotNull(last.replacements().get(0).compiledAsset()); }
 		}
 	}
 }

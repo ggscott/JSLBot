@@ -382,6 +382,7 @@ class ExperienceTest {
 		assertFalse(Layout.JSON.toJson(Experience.publicInfo(info(EXP),EXP)).contains(PRIVATE));
 	}
 	@Test void privateCommandParametersAndInvalidPrivateInputsNeverReachLogOrFailureText() throws Exception {
+		assertEquals("hudScriptMigrate [private parameters omitted]",Prims.commandLogText("HUDSCRIPTMIGRATE manifest "+PRIVATE));
 		String command="  PRIMEXPERIENCETESTCREATE root "+ROOT+" file \"C:\\private\\built.lsl\" name "+NAME;
 		assertEquals("primExperienceTestCreate [private parameters omitted]",Prims.commandLogText(command));
 		assertEquals("primRead target "+ROOT,Prims.commandLogText("primRead target "+ROOT));
