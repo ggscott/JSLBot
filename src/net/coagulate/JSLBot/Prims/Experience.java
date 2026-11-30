@@ -13,6 +13,7 @@ public final class Experience {
 	                        boolean authorized,String status,List<PublicInfo> authorizedExperiences) {}
 	public record TargetPreflight(String associatedExperience,String status,String observation,
 	                              String authorizationStatus,List<String> authorizedExperiences) {}
+	public record MetadataObservation(String experience,String category) {}
 	public static String uuid(Atomic value,boolean allowZero) {
 		if (!(value instanceof LLSDUUID)&&!(value instanceof LLSDString)) {
 			throw new IllegalStateException("Experience UUID observation missing or invalid");
@@ -29,6 +30,18 @@ public final class Experience {
 	}
 	public static String association(LLSDMap response) {
 		check(response); return uuid(response.get("experience"),true);
+	}
+	public static MetadataObservation observeMetadata(LLSDMap response) {
+		if (response==null) { return new MetadataObservation(null,"metadata-response-missing"); }
+		if (!response.hasValidStructure()) { return new MetadataObservation(null,"metadata-field-invalid"); }
+		if (response.containsKey("error")||response.containsKey("errors")||
+		    response.hasUndefinedKey("error")||response.hasUndefinedKey("errors")) { return new MetadataObservation(null,"metadata-error"); }
+		if (response.hasUndefinedKey("experience")||response.hasInvalidUuidKey("experience")) {
+			return new MetadataObservation(null,"metadata-field-invalid");
+		}
+		if (!response.containsKey("experience")) { return new MetadataObservation(null,"metadata-field-missing"); }
+		try { return new MetadataObservation(association(response),"observed"); }
+		catch (RuntimeException failure) { return new MetadataObservation(null,"metadata-field-invalid"); }
 	}
 	public static Set<String> authorizedIds(LLSDMap response) {
 		check(response);

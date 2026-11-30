@@ -1333,12 +1333,9 @@ public class Prims extends Handler {
 				catch (IOException|RuntimeException|AssertionError failure) { requestFailed=true; }
 				requireExperienceInspectionTarget(connection,rootObject,targetObject,rootIdentity,targetIdentity);
 				if (requestFailed) { observation="metadata-request-failed"; }
-				else if (metadata==null) { observation="metadata-response-missing"; }
-				else if (metadata.containsKey("error")||metadata.containsKey("errors")) { observation="metadata-error"; }
-				else if (!metadata.containsKey("experience")) { observation="metadata-field-missing"; }
 				else {
-					try { observed=Experience.association(metadata); observation="observed"; }
-					catch (RuntimeException failure) { observation="metadata-field-invalid"; }
+					Experience.MetadataObservation classified=Experience.observeMetadata(metadata);
+					observed=classified.experience(); observation=classified.category();
 				}
 				List<String> authorized=null; String authorizationStatus;
 				try { authorized=List.copyOf(authorizedExperiences(connection)); authorizationStatus="observed"; }
@@ -1594,8 +1591,11 @@ public class Prims extends Handler {
 					guard(); List<TaskInventory.Item> result=inventory.refreshPrimFolderItems(new LLUUID(folder)); guard(); return result;
 				}
 				public boolean running(String item) { guard(); boolean value=scriptRunning(plan.target(),item); guard(); return value; }
-				public String association(String item) {
-					try { guard(); String value=associatedExperience(connection,plan.target(),item); guard(); return value; }
+				public Experience.MetadataObservation association(String item) {
+					try {
+						guard(); LLSDMap response=experienceRequest(connection.region(),"GetMetadata","",Experience.metadataRequest(plan.target(),item));
+						guard(); return Experience.observeMetadata(response);
+					}
 					catch (IOException|RuntimeException failure) { throw new RemainingScriptMigration.Failure("EXPERIENCE_OBSERVATION_UNKNOWN"); }
 				}
 				public void authorize(String experience) {
@@ -3451,6 +3451,7 @@ public class Prims extends Handler {
 		@Param(name="file",description="Private authorized preprocessed LSL source") String file,
 		@Param(name="sourceSha256",description="Reviewed SHA256 of the source bytes") String sourceSha256,
 		@Param(name="backupFolder",description="Explicit bot-owned backup folder UUID") String folder,
+		@Param(name="confirmUnbound",description="Explicitly accept successful empty/missing Experience metadata as unbound") String confirmUnbound,
 		@Param(name="execute",description="Explicit true to replace; default preview") String execute,
 		@Param(name="confirmReplace",description="Explicit true to remove the backed-up original") String confirmReplace,
 		@Param(name="confirmNextOwner",description="Explicit true to grant M/C/T to the new script only") String confirmNextOwner,
@@ -3458,7 +3459,7 @@ public class Prims extends Handler {
 		@Param(name="migrationFile",description="New private JSONL recovery journal") String journal) throws IOException {
 		try {
 			localFile(event);
-			RemainingScriptMigration.Plan plan=new RemainingScriptMigration.Plan(root,target,item,name,sourceSha256,folder);
+			RemainingScriptMigration.Plan plan=new RemainingScriptMigration.Plan(root,target,item,name,sourceSha256,folder,flag(confirmUnbound));
 			return migrateRemainingScript(plan,Files.readAllBytes(Path.of(file)),flag(execute),flag(confirmReplace),
 				flag(confirmNextOwner),preview,journal==null?null:Path.of(journal));
 		} catch (Exception failure) {

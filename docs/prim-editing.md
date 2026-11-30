@@ -672,9 +672,17 @@ hudRemainingScriptMigrate root <root-UUID> target <root-or-child-UUID> item <ori
 
 For root scripts, use the root UUID for `target` and the exact `UI` or
 `Attacher` name. Preview reads the selected prim/item, reports its observed
-Experience UUID (the all-zero UUID means explicitly observed unbound), and
-requires the original to be stopped and Copy-permitted. Missing or invalid
-Experience metadata is unknown and blocks replacement. For a bound Experience,
+Experience UUID, observation category and `confirmUnbound`, and requires the
+original to be stopped and Copy-permitted. Without opt-in, the all-zero UUID
+means explicitly observed unbound; missing or invalid metadata blocks replacement.
+For child `Floating text` only, if independent evidence confirms a successful
+missing response or missing field means unbound, add `confirmUnbound true` to
+**both** preview and execute. These
+two categories then use the zero UUID as an inferred unbound association, compile
+without an Experience key, and accept zero or those same missing categories in
+the replacement readbacks. Request failures, error responses and invalid fields
+always block. The confirmation and exact original observation category are
+bound into the preview hash; obtain a new preview if either changes. For a bound Experience,
 fresh creator/contributor authorization is required before compilation. Execute
 checks the preview again, verifies a new Copy backup in the chosen folder,
 compiles a private stopped replacement preserving the observed association,

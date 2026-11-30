@@ -25,6 +25,7 @@ import java.util.List;
  */
 public class LLSD extends Container {
 	final List<Container> contents=new ArrayList<>();
+	private int valueCount;
 	
 	/**
 	 * Build an LLSD object around an existing container.
@@ -34,6 +35,7 @@ public class LLSD extends Container {
 	 */
 	public LLSD(final Container c) {
 		contents.add(c);
+		valueCount=1;
 	}
 	
 	/**
@@ -57,6 +59,7 @@ public class LLSD extends Container {
 				final Node n=nl.item(node);
 				final String type=n.getNodeName();
 				boolean handled=false;
+				if ("array".equals(type)||"map".equals(type)||"undef".equals(type)) { valueCount++; }
 				if ("array".equals(type)) {
 					contents.add(new LLSDArray(n.getChildNodes()));
 					handled=true;
@@ -112,4 +115,5 @@ public class LLSD extends Container {
 		}
 		return contents.get(0);
 	}
+	public int valueCount() { return valueCount; }
 }

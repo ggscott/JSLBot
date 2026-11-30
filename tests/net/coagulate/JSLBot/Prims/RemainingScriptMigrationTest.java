@@ -39,13 +39,13 @@ class RemainingScriptMigrationTest {
 		public boolean running(String item) {
 			return item.equals(ITEM)?runningOriginal:runningStage||(finalRunning&&events.contains("install"));
 		}
-		public String association(String item) {
+		public Experience.MetadataObservation association(String item) {
 			if (item.equals(ITEM)) {
 				if (unknownOriginal) { throw new RemainingScriptMigration.Failure("EXPERIENCE_OBSERVATION_UNKNOWN"); }
-				if (++originalAssociationReads==changeOriginalAt) { return id(99); }
-				return originalExperience;
+				if (++originalAssociationReads==changeOriginalAt) { return new Experience.MetadataObservation(id(99),"observed"); }
+				return new Experience.MetadataObservation(originalExperience,"observed");
 			}
-			return wrongAssociation?id(99):compiledExperience;
+			return new Experience.MetadataObservation(wrongAssociation?id(99):compiledExperience,"observed");
 		}
 		public void authorize(String exp) {
 			authReads++; if (deny||authReads==denyAt) { throw new RemainingScriptMigration.Failure("EXPERIENCE_AUTHORIZATION_UNKNOWN_OR_DENIED"); }

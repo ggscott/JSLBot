@@ -5,6 +5,7 @@ import org.w3c.dom.NodeList;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 
@@ -15,6 +16,9 @@ import java.util.Set;
  */
 public class LLSDMap extends Container {
 	private final Map<String,Atomic> data=new HashMap<>();
+	private final Set<String> undefinedKeys=new HashSet<>();
+	private final Set<String> invalidUuidKeys=new HashSet<>();
+	private boolean validStructure=true;
 	
 	/**
 	 * Create an LLSD Map from a list of XML nodes.
@@ -22,12 +26,19 @@ public class LLSDMap extends Container {
 	 * @param nodes NodeList contents of this map
 	 */
 	public LLSDMap(@Nonnull final NodeList nodes) {
+		Set<String> seen=new HashSet<>();
 		for (int i=0;i<nodes.getLength();i+=2) {
+			if (!"key".equals(nodes.item(i).getNodeName())||i+1>=nodes.getLength()) { validStructure=false; }
 			final String key=nodes.item(i).getFirstChild().getNodeValue();
+			if (!seen.add(key)) { validStructure=false; }
+			if (nodes.item(i+1)!=null&&"uuid".equals(nodes.item(i+1).getNodeName())&&
+			    !nodes.item(i+1).getTextContent().matches("(?i)([0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")) {
+				invalidUuidKeys.add(key);
+			}
 			@Nullable final Atomic a=Atomic.create(nodes.item(i+1));
 			if (a!=null) {
 				data.put(key,a);
-			}
+			} else { undefinedKeys.add(key); }
 		}
 	}
 	
@@ -56,6 +67,10 @@ public class LLSDMap extends Container {
 	public boolean containsKey(final String key) {
 		return data.containsKey(key);
 	}
+
+	public boolean hasUndefinedKey(final String key) { return undefinedKeys.contains(key); }
+	public boolean hasInvalidUuidKey(final String key) { return invalidUuidKeys.contains(key); }
+	public boolean hasValidStructure() { return validStructure; }
 	
 	public Atomic get(final String key) {
 		return data.get(key);

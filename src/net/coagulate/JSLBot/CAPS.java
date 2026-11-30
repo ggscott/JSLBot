@@ -110,6 +110,11 @@ public final class CAPS extends Thread {
 	 */
 	@Nullable
 	public LLSDMap invokeXML(@Nullable final String url,@Nullable final LLSD content) throws IOException {
+		return invokeXML(url,content,false);
+	}
+
+	@Nullable
+	private LLSDMap invokeXML(@Nullable final String url,@Nullable final LLSD content,boolean singleValue) throws IOException {
 		if (url==null||url.isEmpty()) {
 			throw new IllegalArgumentException("Null or empty URL passed.");
 		}
@@ -137,7 +142,7 @@ public final class CAPS extends Thread {
 		try {
 			@Nonnull final Scanner s=new Scanner(connection.getInputStream()).useDelimiter("\\A");
 			final String read=s.next();
-			return (LLSDMap)new LLSD(read).getFirst();
+			return parseResponse(read,singleValue);
 		} catch (final IOException e) {
 			final InputStream errorStream=connection.getErrorStream();
 			if (errorStream==null) {
@@ -146,8 +151,15 @@ public final class CAPS extends Thread {
 				@Nonnull final Scanner errs=new Scanner(errorStream).useDelimiter("\\A");
 				throw new IOException(((LLSDMap)(new LLSD(errs.next()).getFirst())).get("error").toString(),e);
 			}
+
 			throw e;
 		}
+	}
+
+	static LLSDMap parseResponse(String read,boolean singleValue) throws IOException {
+		LLSD response=new LLSD(read);
+		if (singleValue&&response.valueCount()>1) { throw new IOException("Malformed metadata response"); }
+		return (LLSDMap)response.getFirst();
 	}
 	
 	@Nonnull
@@ -222,7 +234,7 @@ public final class CAPS extends Thread {
 		}
 		String cap=rawcap.toString();
 		if ("GetExperienceInfo".equals(capname)&&appendtocap.startsWith("id/")&&!cap.endsWith("/")) { cap+="/"; }
-		return invokeXML(cap+appendtocap,content);
+		return invokeXML(cap+appendtocap,content,"GetMetadata".equals(capname));
 	}
 
 	/** Upload script source only to a one-shot uploader negotiated by this region's capability. */
