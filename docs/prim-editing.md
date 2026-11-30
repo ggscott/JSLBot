@@ -611,6 +611,15 @@ Choose eight distinct names and submit each approved compilation separately;
 there is no automatic batch, retry or cleanup. The explicit nonzero Experience
 must match the original's freshly observed, authorized association.
 
+Each complete preview/create/compile/verification call participates in one
+operation-local read context: properties are batch-refreshed once per scope and
+unchanged child inventories are reused only against matching fresh full-property
+and successfully observed task-inventory serials. Unknown/changed serials require
+real reads; running-state replies are never cached. The changing root's inventory
+is always downloaded, and the required full final inventory/state audit forces
+downloads for every member. The context is cleared on success/failure; no cached
+success carries into another command. Scope safety checks remain mandatory.
+
 One `RezScript.Enabled=false` creates a new task item. Its assigned UUID,
 creator/owner, exact name/description, private observed permissions, and stopped
 state must be verified before source upload. The existing private stopped upload

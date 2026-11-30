@@ -39,8 +39,37 @@ class ExperienceTest {
 		LLSDMap authorization=list(EXP);
 		boolean missingMetadata,unbound,wrongAssociation,ambiguous,lostCreate,unsafePermissions,compileError,started,driftOriginal,hidden;
 		boolean runningOriginal,startAfterCompile,changeSession,malformedCompileResponse;
+		boolean requireReadContext;
+		int batchedInventoryReads,forcedInventoryReads,operationEntries;
+		final Set<Object> readContexts=Collections.newSetFromMap(new IdentityHashMap<>());
 		int authorizationReads,withdrawAt,metadataReads,creates;
 		Service(InventoryHandoffTest.Bot bot,Configuration config) { super(bot,config); }
+		Object readContext() {
+			try {
+				var field=Prims.class.getDeclaredField("readOperation"); field.setAccessible(true);
+				return ((ThreadLocal<?>)field.get(this)).get();
+			} catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+		}
+		Object contextField(Object context,String name) {
+			try { var field=context.getClass().getDeclaredField(name); field.setAccessible(true); return field.get(context); }
+			catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+		}
+		@Override protected <T> T operationReads(java.util.function.Supplier<T> action) {
+			operationEntries++; return super.operationReads(action);
+		}
+		@Override public List<TaskInventory.Item> taskList(String selector) {
+			if (requireReadContext) {
+				Object context=readContext(); assertNotNull(context,"Entire Experience command must enter operationReads before any inventory read");
+				assertEquals(ROOT.toLowerCase(Locale.ROOT),contextField(context,"mutableInventoryRoot"),"Changing root must never reuse inventory");
+				readContexts.add(context);
+				if (contextField(context,"batch")!=null) { batchedInventoryReads++; }
+				if (Boolean.TRUE.equals(contextField(context,"forceInventory"))) {
+					assertNotNull(contextField(context,"batch"),"Final inventory audit must also have fresh batched prim properties");
+					forcedInventoryReads++;
+				}
+			}
+			return super.taskList(selector);
+		}
 		@Override public boolean scriptRunning(String root,String item) {
 			if (item.equalsIgnoreCase(InventoryHandoffTest.FOLDER)) { return true; }
 			if (item.equalsIgnoreCase(ORIGINAL)) { return runningOriginal; }
@@ -144,6 +173,21 @@ class ExperienceTest {
 		assertTrue(s.metadataReads>=5); assertTrue(s.authorizationReads>=4); noOriginalWrites(s);
 		assertFalse(Layout.JSON.toJson(result).contains(PRIVATE)); assertFalse(Layout.JSON.toJson(result).contains("sha256"));
 		assertThrows(IOException.class,()->execute(s)); assertEquals(1,s.creates,"No repeat create under an existing test name");
+	}
+	@Test void previewAndExecutionUseSeparateWholeOperationContextsWithBatchedReadsAndFullFinalAudit() throws Exception {
+		Service s=fixture(); s.requireReadContext=true;
+		assertTrue(s.createExperienceTest(ROOT,ORIGINAL,EXP,NAME,null,false,false).contains("preview-new-private-stopped-test"));
+		assertNull(s.readContext()); assertEquals(0,s.forcedInventoryReads); assertEquals(1,s.operationEntries);
+		var result=Layout.JSON.fromJson(execute(s),Prims.ExperienceTestResult.class);
+		assertTrue(result.complete()); assertTrue(s.batchedInventoryReads>0); assertTrue(s.forcedInventoryReads>0);
+		assertEquals(2,s.operationEntries); assertEquals(2,s.readContexts.size(),"No cross-command inventory-success context");
+		assertNull(s.readContext()); noOriginalWrites(s);
+	}
+	@Test void failedCompilationClearsReadContextWithoutRetryOrStateChanges() throws Exception {
+		Service s=fixture(); s.requireReadContext=true; s.compileError=true;
+		assertThrows(IOException.class,()->execute(s));
+		assertEquals(1,s.operationEntries); assertTrue(s.batchedInventoryReads>0); assertNull(s.readContext());
+		assertEquals(1,s.creates); assertEquals(1,s.uploads); noOriginalWrites(s);
 	}
 	@Test void ambiguousLostCreationAndNonPrivateObservedPermissionsNeverUploadOrRetry() throws Exception {
 		for (int scenario=0;scenario<3;scenario++) {

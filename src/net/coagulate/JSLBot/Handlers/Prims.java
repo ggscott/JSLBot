@@ -1304,6 +1304,17 @@ public class Prims extends Handler {
 	                                   String phase,boolean complete,boolean stopped,boolean assetReadbackVerified,String errorCode) {}
 	public synchronized String createExperienceTest(String root,String reference,String experience,String name,String source,
 	                                                boolean execute,boolean confirmCreate) throws IOException {
+		try {
+			return operationReads(()->{
+				ReadOperation operation=readOperation.get(); String previousRoot=operation.mutableInventoryRoot;
+				try { return createExperienceTestInOperation(root,reference,experience,name,source,execute,confirmCreate); }
+				catch (IOException failure) { throw new java.io.UncheckedIOException(failure); }
+				finally { operation.mutableInventoryRoot=previousRoot; }
+			});
+		} catch (java.io.UncheckedIOException failure) { throw failure.getCause(); }
+	}
+	private String createExperienceTestInOperation(String root,String reference,String experience,String name,String source,
+	                                              boolean execute,boolean confirmCreate) throws IOException {
 		String created=null,phase="preflight";
 		try {
 			root=Reindex.id(root); reference=Reindex.id(reference); experience=Reindex.id(experience);
@@ -1311,7 +1322,8 @@ public class Prims extends Handler {
 				throw new IllegalArgumentException("Explicit nonzero Experience and unique JSLExpTest_ name required");
 			}
 			if (execute) { require(confirmCreate,"confirmCreate"); source(source); }
-			Connection connection=connection(); checkStoppedUploadTarget(connection,root,root);
+			Connection connection=connection(); ReadOperation operation=readOperation.get(); operation.mutableInventoryRoot=root;
+			checkStoppedUploadTarget(connection,root,root);
 			Experience.Preflight preflight=experiencePreflight(root,reference);
 			if (!preflight.authorized()||!preflight.associatedExperience().equals(experience)) {
 				throw new IllegalStateException("Requested Experience must match the authorized reference association");
@@ -1354,7 +1366,10 @@ public class Prims extends Handler {
 			    taskList(root).stream().filter(i->i.name().equals(name)).count()!=1||scriptRunning(root,created)) {
 				throw new IllegalStateException("Exact private stopped compiled item not verified");
 			}
-			Map<String,TaskInventory.Item> finalScope=new TreeMap<>(stoppedUploadScope(connection,root));
+			Map<String,TaskInventory.Item> finalScope; boolean previousForce=operation.forceInventory;
+			operation.forceInventory=true;
+			try { finalScope=new TreeMap<>(stoppedUploadScope(connection,root)); }
+			finally { operation.forceInventory=previousForce; }
 			TaskInventory.Item finalItem=finalScope.remove(key);
 			if (finalItem==null||!sameScriptItem(observed,finalItem)||!sameAsset(observed.asset(),finalItem.asset())) {
 				throw new IllegalStateException("Final test item changed");
