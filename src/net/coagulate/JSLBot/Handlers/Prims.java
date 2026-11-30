@@ -161,6 +161,10 @@ public class Prims extends Handler {
 	public static boolean needsWorker(String method) {
 		return !Set.of("primFindCommand","hudDiffCommand","hudCheckCommand","inventoryOffersCommand").contains(method);
 	}
+	public static String commandLogText(String message) {
+		String keyword=message.stripLeading().split("\\s+",2)[0];
+		return keyword.equalsIgnoreCase("primExperienceTestCreate")?"primExperienceTestCreate [private parameters omitted]":message;
+	}
 	public String submitCommand(CommandEvent event,java.util.function.Supplier<String> action,java.util.function.Consumer<String> reply) {
 		String id=UUID.randomUUID().toString().substring(0,8);
 		LLUUID session=bot.getSession();
@@ -1077,6 +1081,10 @@ public class Prims extends Handler {
 	}
 	private String uploadStoppedScript(String root,String target,String item,String source,
 	                                   boolean execute,boolean confirmReplace,boolean migrationPrivate) throws IOException {
+		return uploadStoppedScript(root,target,item,source,execute,confirmReplace,migrationPrivate,null);
+	}
+	private String uploadStoppedScript(String root,String target,String item,String source,
+	                                   boolean execute,boolean confirmReplace,boolean migrationPrivate,String experience) throws IOException {
 		source(source); root=Reindex.id(root); target=Reindex.id(target); item=Reindex.id(item);
 		if (!execute) { return "Preview: exact-item UpdateScriptTask is_script_running=false; source must already be stopped; root="+
 			root+" target="+target+" item="+item; }
@@ -1103,6 +1111,10 @@ public class Prims extends Handler {
 			LLSDMap request=new LLSDMap();
 			request.put("task_id",new LLSDUUID(new LLUUID(target))); request.put("item_id",new LLSDUUID(new LLUUID(item)));
 			request.put("target",new LLSDString("mono")); request.put("is_script_running",new LLSDBoolean(false));
+			if (experience!=null) {
+				requireAuthorizedExperience(connection,experience);
+				request.put("experience",new LLSDUUID(new LLUUID(experience)));
+			}
 			LLSDMap result=uploadTaskScript(connection.region(),request,source.getBytes(StandardCharsets.UTF_8));
 			phase="compile-response"; connected(connection);
 			if (result==null||!"complete".equals(result.get("state")==null?null:result.get("state").toString())||
@@ -1145,6 +1157,177 @@ public class Prims extends Handler {
 	}
 	private static boolean sameScriptItem(TaskInventory.Item a,TaskInventory.Item b) {
 		return ScriptMigration.sameItem(a,b);
+	}
+	protected LLSDMap experienceRequest(Regional region,String capability,String suffix,LLSDMap request) throws IOException {
+		try { return region.circuit().getCAPS().invokeCAPS(capability,suffix,request==null?null:new LLSD(request)); }
+		catch (IOException|RuntimeException|AssertionError e) { throw new IOException("Experience capability observation failed"); }
+	}
+	private Set<String> authorizedExperiences(Connection connection) throws IOException {
+		connected(connection);
+		Set<String> ids=Experience.authorizedIds(experienceRequest(connection.region(),"GetCreatorExperiences","",null));
+		connected(connection); return ids;
+	}
+	private void requireAuthorizedExperience(Connection connection,String experience) throws IOException {
+		if (experience.equals(Experience.ZERO)||!authorizedExperiences(connection).contains(experience)) {
+			throw new IllegalStateException("Experience is not in the agent's fresh creator/contributor compile list");
+		}
+	}
+	private String associatedExperience(Connection connection,String root,String item) throws IOException {
+		connected(connection);
+		String id=Experience.association(experienceRequest(connection.region(),"GetMetadata","",Experience.metadataRequest(root,item)));
+		connected(connection); return id;
+	}
+	private Experience.PublicInfo publicExperience(Connection connection,String id) throws IOException {
+		Experience.PublicInfo info=Experience.publicInfo(experienceRequest(connection.region(),"GetExperienceInfo",
+			"id/?page_size=1&public_id="+id,null),id);
+		connected(connection); return info;
+	}
+	private TaskInventory.Item experienceReference(Connection connection,String root,String item) {
+		connected(connection); ObjectData object=resolve(connection.region(),root); refreshForRead(connection,object);
+		if (object.primState.parentId()!=0||object.primState.attachmentState()!=0||object.primState.pcode()!=9||
+		    !object.fullProperties.owner().equalsIgnoreCase(connection.agent())||conflictingUpdateOwner(object,connection.agent())) {
+			throw new IllegalStateException("Experience inspection requires an exact owned standalone root");
+		}
+		TaskInventory.Item reference=requireScript(taskList(root),item);
+		if (!reference.parent().equalsIgnoreCase(root)||!reference.owner().equalsIgnoreCase(connection.agent())||reference.groupOwned()) {
+			throw new IllegalStateException("Exact owned reference task script unavailable");
+		}
+		connected(connection); return reference;
+	}
+	public synchronized Experience.Preflight experiencePreflight(String root,String item) throws IOException {
+		try {
+			root=Reindex.id(root); item=Reindex.id(item); Connection connection=connection();
+			TaskInventory.Item before=experienceReference(connection,root,item);
+			String associated=associatedExperience(connection,root,item); Set<String> ids=authorizedExperiences(connection);
+			Map<String,Experience.PublicInfo> infos=new LinkedHashMap<>();
+			for (String id:ids) { infos.put(id,publicExperience(connection,id)); }
+			String name=null;
+			if (!associated.equals(Experience.ZERO)) {
+				Experience.PublicInfo info=infos.containsKey(associated)?infos.get(associated):publicExperience(connection,associated);
+				name=info.name();
+			}
+			TaskInventory.Item after=experienceReference(connection,root,item);
+			if (!sameScriptItem(before,after)||!sameAsset(before.asset(),after.asset())) {
+				throw new IllegalStateException("Reference item changed during Experience inspection");
+			}
+			return new Experience.Preflight(root,item,associated,name,ids.contains(associated),
+				ids.isEmpty()?"no-authorized-experiences":associated.equals(Experience.ZERO)?"reference-unbound":
+					ids.contains(associated)?"reference-authorized":"reference-not-authorized",List.copyOf(infos.values()));
+		} catch (IOException|RuntimeException|AssertionError failure) {
+			throw new IOException("Experience preflight unknown: missing, invalid, failed or changed observation; no authorization inferred");
+		}
+	}
+	private TaskInventory.Item stagePrivateStoppedScript(Connection connection,String root,String name,String description) {
+		checkStoppedUploadTarget(connection,root,root);
+		List<TaskInventory.Item> inventory=taskList(root); Set<String> before=new HashSet<>();
+		for (TaskInventory.Item i:inventory) { before.add(Reindex.id(i.id())); }
+		if (inventory.stream().anyMatch(i->i.name().equals(name))) { throw new IllegalStateException("Staging name collision"); }
+		ObjectData object=resolve(connection.region(),root); FreshPrim identity=new FreshPrim(object);
+		guardedSend(connection,PrimPackets.newScript(connection.identity(),object.id.value,root,name,description,
+			(int)(System.currentTimeMillis()/1000)),()->{
+				connected(connection); identity.check(connection); checkStoppedUploadTarget(connection,root,root);
+				if (taskList(root).stream().anyMatch(i->i.name().equals(name))) { throw new IllegalStateException("Staging name collision before send"); }
+			});
+		long deadline=System.nanoTime()+refreshTimeoutMillis*1_000_000;
+		while (true) {
+			connected(connection); List<TaskInventory.Item> found=taskList(root).stream().filter(i->i.name().equals(name)).toList();
+			if (found.size()>1) { throw new ScriptMigration.ObservationFailure("Ambiguous staged task script",found); }
+			if (found.size()==1) {
+				TaskInventory.Item item=found.get(0);
+				try {
+					ScriptMigration.requirePrivateItem(item,connection.agent());
+					if (before.contains(Reindex.id(item.id()))||!item.parent().equalsIgnoreCase(root)||scriptRunning(root,item.id())) {
+						throw new IllegalStateException("New script not uniquely owned/Modify/stopped");
+					}
+				} catch (RuntimeException failure) {
+					throw new ScriptMigration.ObservationFailure("New script binding/stopped readback unavailable",found);
+				}
+				return item;
+			}
+			if (System.nanoTime()>=deadline) { throw new IllegalStateException("Stage creation response lost; inspect unique stage name, no retry"); }
+			sleep(100);
+		}
+	}
+	public record ExperienceTestResult(String root,String item,String name,String experienceId,String experienceName,
+	                                   String phase,boolean complete,boolean stopped,boolean assetReadbackVerified,String errorCode) {}
+	public synchronized String createExperienceTest(String root,String reference,String experience,String name,String source,
+	                                                boolean execute,boolean confirmCreate) throws IOException {
+		String created=null,phase="preflight";
+		try {
+			root=Reindex.id(root); reference=Reindex.id(reference); experience=Reindex.id(experience);
+			if (experience.equals(Experience.ZERO)||name==null||!name.matches("JSLExpTest_[A-Za-z0-9_-]{1,80}")) {
+				throw new IllegalArgumentException("Explicit nonzero Experience and unique JSLExpTest_ name required");
+			}
+			if (execute) { require(confirmCreate,"confirmCreate"); source(source); }
+			Connection connection=connection(); checkStoppedUploadTarget(connection,root,root);
+			Experience.Preflight preflight=experiencePreflight(root,reference);
+			if (!preflight.authorized()||!preflight.associatedExperience().equals(experience)) {
+				throw new IllegalStateException("Requested Experience must match the authorized reference association");
+			}
+			if (taskList(root).stream().anyMatch(i->i.name().equals(name))) { throw new IllegalStateException("Test name already exists"); }
+			Map<String,TaskInventory.Item> originals=stoppedUploadScope(connection,root);
+			if (!execute) { return Layout.JSON.toJson(new ExperienceTestResult(root,null,name,experience,preflight.associatedName(),
+				"preview-new-private-stopped-test",false,false,false,null)); }
+			phase="create-pending";
+			verifyUploadScope(originals,stoppedUploadScope(connection,root),null,null);
+			requireAuthorizedExperience(connection,experience);
+			if (!associatedExperience(connection,root,reference).equals(experience)) { throw new IllegalStateException("Reference association changed"); }
+			TaskInventory.Item staged=stagePrivateStoppedScript(connection,root,name,"JSLBot private stopped Experience compile test");
+			created=Reindex.id(staged.id()); String key=root+":"+created;
+			if (!staged.creator().equalsIgnoreCase(connection.agent())||!staged.description().equals("JSLBot private stopped Experience compile test")) {
+				throw new IllegalStateException("New test creation metadata not verified");
+			}
+			Map<String,TaskInventory.Item> afterCreate=new TreeMap<>(stoppedUploadScope(connection,root));
+			TaskInventory.Item scoped=afterCreate.remove(key);
+			if (scoped==null||!sameScriptItem(staged,scoped)) { throw new IllegalStateException("Exact new test item not observed"); }
+			verifyUploadScope(originals,afterCreate,null,null);
+			phase="compile-pending";
+			StoppedUploadRecovery compiled=Layout.JSON.fromJson(uploadStoppedScript(root,root,created,source,true,true,true,experience),
+				StoppedUploadRecovery.class);
+			phase="association-readback";
+			String exactRoot=root,exactItem=created,expectedExperience=experience;
+			await(()->{
+				try {
+					String association=associatedExperience(connection,exactRoot,exactItem);
+					if (!association.equals(Experience.ZERO)&&!association.equals(expectedExperience)) {
+						throw new IllegalStateException("Conflicting Experience association");
+					}
+					return association.equals(expectedExperience);
+				}
+				catch (IOException e) { throw new IllegalStateException("Experience association readback unknown"); }
+			},refreshTimeoutMillis,"Experience association not verified; no retry");
+			TaskInventory.Item observed=requireScript(taskList(root),created);
+			ScriptMigration.requirePrivateItem(observed,connection.agent());
+			if (!sameScriptItem(staged,observed)||knownAsset(observed.asset())&&!sameAsset(compiled.compiledAsset(),observed.asset())||
+			    taskList(root).stream().filter(i->i.name().equals(name)).count()!=1||scriptRunning(root,created)) {
+				throw new IllegalStateException("Exact private stopped compiled item not verified");
+			}
+			Map<String,TaskInventory.Item> finalScope=new TreeMap<>(stoppedUploadScope(connection,root));
+			TaskInventory.Item finalItem=finalScope.remove(key);
+			if (finalItem==null||!sameScriptItem(observed,finalItem)||!sameAsset(observed.asset(),finalItem.asset())) {
+				throw new IllegalStateException("Final test item changed");
+			}
+			verifyUploadScope(originals,finalScope,null,null);
+			if (!associatedExperience(connection,root,created).equals(experience)||!associatedExperience(connection,root,reference).equals(experience)) {
+				throw new IllegalStateException("Final Experience association changed");
+			}
+			requireAuthorizedExperience(connection,experience); checkStoppedUploadTarget(connection,root,root);
+			TaskInventory.Item last=requireScript(taskList(root),created);
+			if (!sameScriptItem(observed,last)||!sameAsset(observed.asset(),last.asset())||scriptRunning(root,created)) {
+				throw new IllegalStateException("Final exact item/stopped observation changed");
+			}
+			connected(connection);
+			return Layout.JSON.toJson(new ExperienceTestResult(root,created,name,experience,preflight.associatedName(),
+				"compiled-private-stopped-experience-verified",true,true,compiled.assetReadbackVerified(),null));
+		} catch (IOException|RuntimeException|AssertionError failure) {
+			// No source, paths, compiler diagnostics, description hashes or nested exception causes escape.
+			if (phase.equals("preflight")) { throw new IOException("Experience test preflight rejected; no writes sent; "+failure.getClass().getSimpleName()); }
+			boolean barrierViolation=failure instanceof StoppedUploadFailure upload&&upload.recovery.runningState().startsWith("RUNNING");
+			throw new IOException("Experience test outcome unknown; inspect the unique test name/exact item; never blindly retry, delete or start. "+
+				(barrierViolation?"Simulator reported running despite false; callbacks may have executed. ":"")+
+				Layout.JSON.toJson(new ExperienceTestResult(root,created,name,experience,null,phase,false,false,false,
+					barrierViolation?"STARTUP_BARRIER_VIOLATION":failure.getClass().getSimpleName())));
+		}
 	}
 	private void checkStoppedUploadTarget(Connection connection,String rootId,String targetId) {
 		connected(connection); ObjectData root=editable(connection.region(),rootId);
@@ -1275,31 +1458,7 @@ public class Prims extends Handler {
 				guardedSend(connection,packet,()->connected(connection));
 			}
 			public TaskInventory.Item stage(String name) {
-				checkStoppedUploadTarget(connection,root,root);
-				Set<String> before=new HashSet<>(); for (TaskInventory.Item i:taskList(root)) { before.add(Reindex.id(i.id())); }
-				if (taskList(root).stream().anyMatch(i->i.name().equals(name))) { throw new IllegalStateException("Staging name collision"); }
-				guardedSend(connection,PrimPackets.newScript(connection.identity(),resolve(connection.region(),root).id.value,root,name,
-					"JSLBot stopped migration staging",(int)(System.currentTimeMillis()/1000)),()->connected(connection));
-				long deadline=System.nanoTime()+refreshTimeoutMillis*1_000_000;
-				while (true) {
-					connected(connection); List<TaskInventory.Item> found=taskList(root).stream().filter(i->i.name().equals(name)).toList();
-					if (found.size()>1) { throw new ScriptMigration.ObservationFailure("Ambiguous staged task script",found); }
-					if (found.size()==1) {
-						TaskInventory.Item item=found.get(0);
-						try {
-							ScriptMigration.requirePrivateItem(item,connection.agent());
-							if (before.contains(Reindex.id(item.id()))||!item.script()||!item.owner().equalsIgnoreCase(connection.agent())||
-							    (item.ownerMask()&item.baseMask()&0x4000)==0||scriptRunning(root,item.id())) {
-								throw new IllegalStateException("New script not uniquely owned/Modify/stopped");
-							}
-						} catch (RuntimeException readbackFailure) {
-							throw new ScriptMigration.ObservationFailure("New script binding/stopped readback unavailable",found);
-						}
-						return item;
-					}
-					if (System.nanoTime()>=deadline) { throw new IllegalStateException("Stage creation response lost; inspect unique stage name, no retry"); }
-					sleep(100);
-				}
+				return stagePrivateStoppedScript(connection,root,name,"JSLBot stopped migration staging");
 			}
 			public String compile(String item,byte[] bytes) throws IOException {
 				StoppedUploadRecovery result;
@@ -2814,6 +2973,30 @@ public class Prims extends Handler {
 		@Param(name="execute",description="Explicit true to upload; otherwise preview") String execute,
 		@Param(name="confirmReplace",description="Explicit true replacement confirmation") String confirm) throws IOException {
 		localFile(event); return uploadStoppedScript(root,target,item,Files.readString(Path.of(file)),flag(execute),flag(confirm));
+	}
+	@CmdHelp(description="Read-only original task script Experience association and fresh creator/contributor compile authorization; no source")
+	public String primExperiencePreflightCommand(CommandEvent event,
+		@Param(name="root",description="Exact bot-owned standalone root UUID") String root,
+		@Param(name="item",description="Exact original reference task script UUID; Modify/Copy not required on script") String item) throws IOException {
+		return Layout.JSON.toJson(experiencePreflight(root,item));
+	}
+	@CmdHelp(description="Create/compile only a new unique private stopped Experience test; never replaces, starts or deletes originals")
+	public String primExperienceTestCreateCommand(CommandEvent event,
+		@Param(name="root",description="Exact bot-owned standalone root UUID") String root,
+		@Param(name="reference",description="Exact original task script whose authorized Experience must match") String reference,
+		@Param(name="experience",description="Explicit authorized nonzero public Experience UUID") String experience,
+		@Param(name="name",description="Unique JSLExpTest_ name followed by ASCII letters/digits/underscore/hyphen") String name,
+		@Param(name="file",description="Private local preprocessed LSL source; never echoed/persisted by command") String file,
+		@Param(name="execute",description="Explicit true to create and compile; default read-only preview") String execute,
+		@Param(name="confirmCreate",description="Explicit true confirmation; no replacement permission") String confirm) throws IOException {
+		try {
+			localFile(event); boolean run=flag(execute),confirmed=flag(confirm);
+			if (run) { require(confirmed,"confirmCreate"); }
+			return createExperienceTest(root,reference,experience,name,run?Files.readString(Path.of(file)):null,run,confirmed);
+		} catch (IOException|RuntimeException failure) {
+			if (failure instanceof IOException io&&io.getMessage()!=null&&io.getMessage().startsWith("Experience test outcome unknown;")) { throw io; }
+			throw new IOException("Private Experience test input/preflight failed; no source/path/diagnostics reported");
+		}
 	}
 	@CmdHelp(description="Preview-bound protected Copy backups and stopped source staging/replacement; never starts runtime scripts")
 	public String hudScriptMigrateCommand(CommandEvent event,

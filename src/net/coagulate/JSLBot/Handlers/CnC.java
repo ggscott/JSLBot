@@ -196,7 +196,7 @@ public class CnC extends Handler {
 		if (!prefixok) {
 			return;
 		}
-		log.info((source==null?"?":source.toUUIDString())+" <"+from+"> invokes command "+message);
+		log.info((source==null?"?":source.toUUIDString())+" <"+from+"> invokes command "+Prims.commandLogText(message));
 		@Nonnull final Map<String,String> params=new HashMap<>();
 		final String keyword=parseCommand(message,params);
 		@Nullable String response;

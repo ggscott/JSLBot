@@ -537,6 +537,74 @@ Failure returns root/prim/item, sanitized original/observed identities, acknowle
 
 **A Modify object does not make its no-Modify scripts editable.** The in-place command cannot migrate protected HUD/FX/State/etc. Use the separately confirmed `hudScriptMigrate` workflow below instead; no protected source is read or compiled in place and no old masks are changed.
 
+### Experience-bound private stopped compile tests
+
+This is **new test creation only**, not migration, replacement or permission repair.
+Use an exact original **task item UUID**, not its asset UUID or an agent inventory
+link, as the Experience reference:
+
+```text
+primExperiencePreflight root 61f41e66-87cd-1467-9b6f-c2bf4c904f7a item <original-root-task-script-UUID>
+primExperienceTestCreate root 61f41e66-87cd-1467-9b6f-c2bf4c904f7a reference <original-root-task-script-UUID> experience <authorized-public-Experience-UUID> name JSLExpTest_State_01
+primExperienceTestCreate root 61f41e66-87cd-1467-9b6f-c2bf4c904f7a reference <original-root-task-script-UUID> experience <authorized-public-Experience-UUID> name JSLExpTest_State_01 file "<private-preprocessed-LSL-path>" execute true confirmCreate true
+```
+
+Read-only preflight uses fresh owned standalone root/task metadata; **the reference
+script needs no Modify/Copy** and its source is never fetched. The viewer's
+[GetMetadata association request](https://github.com/secondlife/viewer/blob/cf5868712b8a6cad93f7bdca550206a318f6c7fa/indra/llmessage/llexperiencecache.cpp)
+POSTs `object-id`, `item-id`, and `fields: ["experience"]`. An explicit zero UUID
+means observed unbound; an absent/malformed field means unknown, never unbound.
+The [script editor's Experience selection](https://github.com/secondlife/viewer/blob/cf5868712b8a6cad93f7bdca550206a318f6c7fa/indra/newview/llpreviewscript.cpp)
+GETs `GetCreatorExperiences`, using its `experience_ids` as the authenticated
+agent's creator/contributor compile list. Membership, not script creator identity,
+group membership or Experience-use permission, supplies compile authorization.
+This does not infer a particular administrative role.
+
+Public names are resolved using `GetExperienceInfo` at
+`id/?page_size=1&public_id=<UUID>`, validating one exact non-invalid,
+non-disabled, non-suspended record. Only public UUID/name are returned, never
+`private_id`, descriptions or complete Experience records. `status` is
+`reference-authorized`, `reference-not-authorized`, `reference-unbound`, or
+`no-authorized-experiences` for an affirmative empty authorized list. Missing
+capabilities, transport failures, malformed responses, or changed observations
+report **unknown** instead of an empty list or assumed permission.
+
+Creation preview reads the complete helper-confirmed script scope but neither
+reads the source file nor writes anything. Execute requires both flags, an
+unattached bot-owned Modify root/linkset, the unique running root capture helper,
+and all other scripts already stopped. Names must match
+`JSLExpTest_[A-Za-z0-9_-]{1,80}` and not exist in **any** root inventory item.
+Choose eight distinct names and submit each approved compilation separately;
+there is no automatic batch, retry or cleanup. The explicit nonzero Experience
+must match the original's freshly observed, authorized association.
+
+One `RezScript.Enabled=false` creates a new task item. Its assigned UUID,
+creator/owner, exact name/description, private observed permissions, and stopped
+state must be verified before source upload. The existing private stopped upload
+barrier is reused. Authorization is queried again immediately before upload.
+**The official [UpdateScriptTask upload body](https://github.com/secondlife/viewer/blob/cf5868712b8a6cad93f7bdca550206a318f6c7fa/indra/newview/llviewerassetupload.cpp)
+uses `experience`, not `experience_id`**, alongside `task_id`, `item_id`,
+`target: "mono"` and `is_script_running: false`. No unbound fallback is sent.
+
+Success requires the compiler's complete/compiled/nonzero-asset acknowledgement,
+independent fresh `GetMetadata` association readbacks on the exact new item,
+unchanged private item identity, stopped-state replies, and unchanged
+original/helper identities and runtime states. Hidden task assets remain
+explicitly `assetReadbackVerified: false`; association and stopped state must
+still be independently verified. No original/helper source or permissions are
+written; no script is replaced, removed, reset, started or run by this command.
+If the simulator ignores the false flag, the reported startup barrier violation
+means callbacks **may already have run**; the command does not silently stop it.
+
+Failures identify a safe phase and the new item UUID when uniquely observed.
+Ambiguity/timeout means unknown and leaves the item for inspection, never automatic
+retry/removal. Command parameters are omitted from JSLBot's invocation log;
+source, file paths, description/configuration hashes, raw compiler diagnostics
+and nested exception causes are excluded from this command's results/errors.
+The source is supplied only from the local console/API and necessarily reaches
+the trusted simulator compiler. Do not enable external console recording or raw
+transport logging. Existing upload/migration commands keep their behavior.
+
 ### Protected Copy-original replacement
 
 ```text

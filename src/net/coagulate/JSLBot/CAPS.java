@@ -220,7 +220,8 @@ public final class CAPS extends Thread {
 			//for (String cap:capabilities.keys()) { System.out.println("KNOWN CAP: "+cap); }
 			throw new IOException("Unknown CAPS "+capname);
 		}
-		final String cap=rawcap.toString();
+		String cap=rawcap.toString();
+		if ("GetExperienceInfo".equals(capname)&&appendtocap.startsWith("id/")&&!cap.endsWith("/")) { cap+="/"; }
 		return invokeXML(cap+appendtocap,content);
 	}
 
