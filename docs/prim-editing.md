@@ -160,6 +160,9 @@ The typed API is `inspectInventory(item)`. Existing `inventoryItem`,
 
 Use this path to inspect possible copies after an ambiguous take-copy; inspection
 does not prove a candidate belongs to that transaction and does not repeat DeRez.
+Fallback diagnostics distinguish missing arrival, multiple new candidates,
+changed folder baselines and foreign transaction evidence. Candidate UUIDs are
+for inspection only, not proof of attribution.
 Single-packet DeRez requests use `PacketCount=1`, `PacketNumber=0` (zero-based).
 
 ## Receive and explicitly wear an editable working copy
@@ -469,6 +472,15 @@ hudApply baseline "C:\hud\expanded.json" layout "C:\hud\layout.json" execute tru
 
 Direct geometry/name/description patches can use `primSet target <UUID> file "C:\hud\patch.json" execute true`. Face/text patches need the measured `baseline` parameter, or `hudApply`. Separate shape changes from face edits and recapture first, because shape changes can change the face count. `primSet` also accepts compact inline `patch` JSON for authorized non-file callers.
 
+Direct `primSet` preview resolves the target and checks any patch UUID against it
+without writing; it therefore requires a connected bot and an unambiguous target.
+UUID comparisons accept either letter case. After a successful `hudApply`, its
+`snapshot` field is the verified final capture; save that JSON object as the next
+baseline instead of invoking another capture solely to save it. For typed Java
+callers, serialize `apply(...).snapshot()` with `Layout.JSON` to a new file.
+The capture reflects verification before any paused scripts are resumed; runtime
+changes afterward may require a new capture.
+
 Structural apply additionally requires `confirmTopology true`; removals require `confirmDelete true`. It rejects structure changes on worn attachments: construct an explicitly rezzed editable copy. New layout prim positions/rotations are root-relative; `primRez` specifications are world-space. Stable mode uses consecutive requested link postconditions, not assumed packet-assigned numbers; reindex mode uses consecutive logical plan IDs.
 
 **Protected append is blocked by default before any script pause, rez or topology send.** `hudApply` preview retains the declarative diff but exposes nonempty `executionBlockers` for additions to a multi-prim baseline or multiple sequential additions. `execute`, `confirmTopology` and `pauseScripts` cannot override this block. The separate, explicit reindex mode below permits changed indices, not protected append. `hudDiff` is only a declarative comparison, not proof that its topology is executable. Position-only updates are unaffected.
@@ -524,6 +536,13 @@ primDelete target <exact-created-UUID-from-prior-journal> folder <owned-trash-fo
 `primDelete` verifies disappearance; a deletion timeout is not authorization to repeat deletion or rez. Keep earlier journals/recovery records containing original running states, obtain a fresh authenticated HUD baseline, then use a **new** migration journal for an independently authorized run. These steps never restart runtime scripts, change the helper, upload anything or relax topology/permission guards.
 
 Take/trash/return a rezzed unparented root with `primDerez target ... destination take|trash|return folder <folder-UUID> execute true confirmDelete true`. `primDelete` is the trash variant. Take/trash require an explicit destination folder; return does not. `objectReturn` now delegates to the guarded module and also requires both confirmations. No destructive default remains on that legacy path.
+
+Take validates a bot-owned Objects/custom folder and its baseline before sending.
+Success requires both root disappearance and a uniquely attributable inventory
+arrival, returning the new item UUID, transaction and binding evidence. If the
+root disappears but arrival cannot be verified, inspect the folder and any
+reported candidates; do not repeat Take automatically. Trash and return retain
+their disappearance-only verification.
 
 ## Task inventory and scripts
 

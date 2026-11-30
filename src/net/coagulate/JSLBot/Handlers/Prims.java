@@ -2220,12 +2220,73 @@ public class Prims extends Handler {
 			default->throw new IllegalArgumentException("Destination must be take, trash or return"); };
 		if (code!=9) { Layout.uuid(folder); }
 		if (!execute) { return "Preview: "+destination+" prim "+selector; }
+		if (code==4) {
+			try { return takePrim(selector,folder,confirmDelete); }
+			catch (IOException e) { throw new IllegalStateException(e.getMessage(),e); }
+		}
 		require(confirmDelete,"confirmDelete"); Regional region=bot.getRegional(); ObjectData p=editable(region,selector);
 		if (p.primState.parentId()!=0) { throw new IllegalArgumentException("Derez requires an unparented rezzed root; delink explicitly first"); }
 		String uuid=p.fullid.toUUIDString();
 		sendChecked(region,PrimPackets.derez(identity(),p.id.value,code,folder),p,uuid);
 		await(()->region.getObject(new LLUUID(uuid))==null,15000,"Derez not verified; inspect before retrying");
 		return "Derez disappearance verified";
+	}
+	private String takePrim(String selector,String folder,boolean confirmDelete) throws IOException {
+		require(confirmDelete,"confirmDelete");
+		Connection connection=connection(); Inventory inventory=inventory(); LLUUID destination=new LLUUID(folder);
+		inventory.requireOwnedFolder(destination);
+		ObjectData root=editable(connection.region(),selector);
+		if (root.primState.parentId()!=0) { throw new IllegalArgumentException("Derez requires an unparented rezzed root; delink explicitly first"); }
+		String uuid=root.fullid.toUUIDString(); int local=root.id.value;
+		String name=root.fullProperties.name(),description=root.fullProperties.description();
+		DeRezObject packet=(DeRezObject)PrimPackets.derez(connection.identity(),local,4,folder);
+		String transaction=packet.bagentblock.vtransactionid.toUUIDString();
+		boolean attempted=false,disappeared=false;
+		try (Inventory.CopyReceipt receipt=inventory.beginCopy(packet.bagentblock.vtransactionid,destination,name,description)) {
+			attempted=true;
+			Runnable check=()->{
+				inventory.requireOwnedFolder(destination);
+				if (connection.region().getObject(new LLUUID(uuid))!=root||root.id.value!=local||
+				    root.primState==null||root.primState.parentId()!=0||root.fullProperties==null||
+				    !name.equals(root.fullProperties.name())||!description.equals(root.fullProperties.description())) {
+					throw new IllegalStateException("Take root identity or parent changed");
+				}
+				requireEditable(connection.region(),root);
+				receipt.markSent();
+			};
+			guardedSend(connection,packet,check,check);
+			await(()->{ connected(connection); return connection.region().getObject(new LLUUID(uuid))==null; },
+			      15000,"Take disappearance not verified");
+			disappeared=true;
+			TaskInventory.Item item=awaitInventoryReceipt(connection,inventory,receipt,destination);
+			connected(connection);
+			if (!item.equals(receipt.item())||!item.equals(inventory.primItem(new LLUUID(item.id())))) {
+				throw new IOException("Take item evidence changed during verification");
+			}
+			Map<String,Object> result=new LinkedHashMap<>();
+			result.put("status","root-disappeared-item-observed"); result.put("transaction",transaction);
+			result.put("binding",receipt.binding()); result.put("original",uuid); result.put("item",item.id());
+			result.put("folder",item.parent()); result.put("name",item.name()); result.put("description",item.description());
+			result.put("type",item.type()); result.put("inventoryType",item.inventoryType());
+			return Layout.JSON.toJson(result);
+		} catch (IOException|RuntimeException e) {
+			if (!attempted) { throw e; }
+			throw new IOException((disappeared?"Take root disappearance verified but inventory arrival unverified":
+				"Take outcome unknown; root disappearance not verified")+"; transaction="+transaction+" root="+uuid+
+				" local="+Integer.toUnsignedString(local)+"; never auto-retry: "+e.getMessage(),e);
+		}
+	}
+	private TaskInventory.Item awaitInventoryReceipt(Connection connection,Inventory inventory,Inventory.CopyReceipt receipt,
+	                                                LLUUID destination) throws IOException {
+		long deadline=System.nanoTime()+handoffTimeoutMillis*1_000_000;
+		TaskInventory.Item item=receipt.item();
+		while (item==null&&System.nanoTime()<deadline) {
+			connected(connection);
+			try { Thread.sleep(25); }
+			catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IOException("Inventory arrival wait interrupted",e); }
+			item=receipt.item();
+		}
+		return item==null?receipt.fallback(inventory.refreshAgentFolderItems(destination)):item;
 	}
 	private static boolean conflictingUpdateOwner(ObjectData object,String agent) {
 		// ObjectUpdate's sound/particle OwnerID can be unspecified; full ObjectProperties proves ownership.
@@ -2262,15 +2323,7 @@ public class Prims extends Handler {
 				if (root.id.value!=local||!root.fullid.toUUIDString().equalsIgnoreCase(uuid)) { throw new IllegalStateException("Take-copy root identity changed"); }
 				receipt.markSent();
 			});
-			long deadline=System.nanoTime()+handoffTimeoutMillis*1_000_000;
-			TaskInventory.Item item=receipt.item();
-			while (item==null&&System.nanoTime()<deadline) {
-				connected(connection);
-				try { Thread.sleep(25); }
-				catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IOException("Take-copy wait interrupted",e); }
-				item=receipt.item();
-			}
-			if (item==null) { item=receipt.fallback(inventory.refreshAgentFolderItems(destination)); }
+			TaskInventory.Item item=awaitInventoryReceipt(connection,inventory,receipt,destination);
 			connected(connection);
 			if (resolve(connection.region(),uuid)!=root||root.id.value!=local) { throw new IOException("Original root identity not preserved"); }
 			refresh(connection.region(),List.of(root)); ownedStandalone(connection,root,0x8000);
@@ -2720,23 +2773,30 @@ public class Prims extends Handler {
 			if (c.link()!=++plannedCount) { throw new IllegalArgumentException("New links must be consecutive"); }
 		}
 		String trashFolder=plannedRemovals.isEmpty()?null:((Inventory)bot.getHandler("Inventory")).folderForType(14).toUUIDString();
-		Layout.Snapshot current=captureHUD(baseline.root(),baseline.runtimeState());
-		checkBaseline(baseline,current);
-		requireAppendSupported(current,additions);
-		Regional region=bot.getRegional();
-		if (topology&&current.attachmentPoint()!=0) { throw new IllegalArgumentException("Structural apply requires a rezzed editable copy"); }
-		for (Layout.Change change: changes) {
-			if (change.action().equals("update")) {
-				ObjectData p=editable(region,change.uuid());
-				if (change.edit().shape()!=null&&change.edit().faces()!=null&&!change.edit().faces().isEmpty()) {
-					throw new IllegalArgumentException("Change shape first and recapture face count before editing appearance");
+		Layout.Snapshot current=operationReads(()->{
+			Layout.Snapshot preflight=captureHUD(baseline.root(),baseline.runtimeState());
+			checkBaseline(baseline,preflight);
+			requireAppendSupported(preflight,additions);
+			Regional region=bot.getRegional();
+			if (topology&&preflight.attachmentPoint()!=0) { throw new IllegalArgumentException("Structural apply requires a rezzed editable copy"); }
+			batchedReads(preflight,true,()->{
+				for (Layout.Change change: changes) {
+					if (change.action().equals("update")) {
+						ObjectData p=editable(region,change.uuid());
+						if (change.edit().shape()!=null&&change.edit().faces()!=null&&!change.edit().faces().isEmpty()) {
+							throw new IllegalArgumentException("Change shape first and recapture face count before editing appearance");
+						}
+						PrimPackets.edit(identity(),p.id.value,change.edit(),p.primState,preflight.byLink(change.link()).faceCount());
+						if (change.edit().text()!=null) { textMessage(preflight.root(),change.edit(),"00000000-0000-0000-0000-000000000000"); }
+					} else if (change.action().equals("add")) {
+						PrimPackets.rez(identity(),change.edit().position(),change.edit().rotation(),change.edit().scale(),change.edit().shape());
+					}
 				}
-				PrimPackets.edit(identity(),p.id.value,change.edit(),p.primState,current.byLink(change.link()).faceCount());
-				if (change.edit().text()!=null) { textMessage(current.root(),change.edit(),"00000000-0000-0000-0000-000000000000"); }
-			} else if (change.action().equals("add")) {
-				PrimPackets.rez(identity(),change.edit().position(),change.edit().rotation(),change.edit().scale(),change.edit().shape());
-			}
-		}
+				return null;
+			});
+			return preflight;
+		});
+		Regional region=bot.getRegional();
 		List<Paused> paused=new ArrayList<>();
 		Map<Integer,String> created=new TreeMap<>();
 		Set<String> removed=new HashSet<>();
@@ -2897,10 +2957,14 @@ public class Prims extends Handler {
 		if (edit.text()!=null||edit.faces()!=null&&!edit.faces().isEmpty()) {
 			throw new IllegalArgumentException("Face/text edits require a measured baseline via hudApply or primSet baseline");
 		}
+		Regional region=connection().region(); ObjectData target=resolve(region,selector);
+		if (edit.uuid()!=null&&!target.fullid.equals(new LLUUID(edit.uuid()))) {
+			throw new IllegalArgumentException("Patch target UUID mismatch");
+		}
 		if (!execute) { return "Preview: "+Layout.JSON.toJson(edit); }
-		Regional region=bot.getRegional(); ObjectData p=editable(region,selector);
+		ObjectData p=editable(region,selector);
 		String uuid=p.fullid.toUUIDString();
-		if (edit.uuid()!=null&&!uuid.equals(edit.uuid())) { throw new IllegalArgumentException("Patch target UUID mismatch"); }
+		if (p!=target||edit.uuid()!=null&&!p.fullid.equals(new LLUUID(edit.uuid()))) { throw new IllegalArgumentException("Patch target UUID mismatch"); }
 		for (Message packet: PrimPackets.edit(identity(),p.id.value,edit,p.primState,0)) { sendChecked(region,packet,p,uuid); }
 		refresh(region,List.of(p)); PrimTracking.State state=p.primState;
 		if (edit.name()!=null&&!edit.name().equals(p.name)||edit.description()!=null&&!edit.description().equals(p.description)||
@@ -3249,7 +3313,16 @@ public class Prims extends Handler {
 		if (baseline!=null) {
 			Layout.Snapshot snapshot=baseline(event,baseline);
 			if (!"update".equals(edit.action())) { throw new IllegalArgumentException("primSet accepts update only"); }
-			if (target!=null&&!target.equals(edit.uuid())) { throw new IllegalArgumentException("With baseline, target must equal patch UUID"); }
+			if (target!=null&&(edit.uuid()==null||!new LLUUID(Layout.uuid(target)).equals(new LLUUID(edit.uuid())))) {
+				throw new IllegalArgumentException("With baseline, target must equal patch UUID");
+			}
+			if (edit.uuid()!=null) {
+				String measured=snapshot.byLink(edit.link()).uuid();
+				if (new LLUUID(measured).equals(new LLUUID(edit.uuid()))) {
+					edit=new Layout.Edit(edit.action(),edit.link(),measured,edit.name(),edit.description(),edit.position(),
+					                     edit.rotation(),edit.scale(),edit.shape(),edit.faces(),edit.text());
+				}
+			}
 			return Layout.JSON.toJson(apply(snapshot,new Layout.Document(1,snapshot.root(),List.of(edit)),
 			                               new Options(flag(execute),false,false,flag(pause))));
 		}

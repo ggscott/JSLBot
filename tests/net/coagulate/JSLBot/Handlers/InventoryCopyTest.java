@@ -121,7 +121,8 @@ class InventoryCopyTest {
 		var f=fixture();
 		try(var receipt=f.receipt()) {
 			f.bulk(bulk(ITEM,TX)); assertThrows(IOException.class,()->f.bulk(bulk(OTHER,TX)));
-			assertThrows(IOException.class,receipt::item);
+			String failure=assertThrows(IOException.class,receipt::item).getMessage();
+			assertTrue(failure.contains("Ambiguous transaction items")); assertTrue(failure.contains(ITEM)); assertTrue(failure.contains(OTHER));
 		}
 		final Fixture rejected=fixture();
 		try(var receipt=rejected.receipt()) {
@@ -146,6 +147,29 @@ class InventoryCopyTest {
 				assertEquals(2,f.store.folderReads);
 				assertThrows(IOException.class,()->f.store.refreshPrimFolderItems(new LLUUID(FOLDER)),"Backup exclusivity remains strict");
 			}
+		}
+	}
+	@Test void fallbackDiagnosticsDistinguishAbsentMultipleAndForeignTransactions() throws Exception {
+		for (int scenario=0;scenario<3;scenario++) {
+			var f=fixture();
+			try (var receipt=f.receipt()) {
+				if (scenario==2) { f.bulk(bulk(ITEM,new LLUUID(OTHER))); }
+				f.store.items=scenario==0?List.of():scenario==1?List.of(item(ITEM),item(OTHER)):List.of(item(ITEM));
+				String error=assertThrows(IOException.class,()->receipt.fallback(f.store.refreshAgentFolderItems(new LLUUID(FOLDER)))).getMessage();
+				assertTrue(error.contains(scenario==0?"arrival absent":scenario==1?"Multiple new folder candidates":"Foreign transaction"));
+				if (scenario!=0) { assertTrue(error.contains(ITEM)); }
+				if (scenario==1) { assertTrue(error.contains(OTHER)); }
+				if (scenario==2) { assertTrue(error.contains(OTHER)); }
+			}
+		}
+	}
+	@Test void lateForeignTransactionForCorrelatedItemCannotBecomeSuccess() throws Exception {
+		var f=fixture();
+		try (var receipt=f.receipt()) {
+			f.bulk(bulk(ITEM,TX)); assertNotNull(receipt.item());
+			f.bulk(bulk(ITEM,new LLUUID(OTHER)));
+			String error=assertThrows(IOException.class,receipt::item).getMessage();
+			assertTrue(error.contains("Conflicting foreign transaction")); assertTrue(error.contains(ITEM)); assertTrue(error.contains(OTHER));
 		}
 	}
 	static LLSDMap xmlItem() {

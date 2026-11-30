@@ -8,8 +8,10 @@ import net.coagulate.JSLBot.Packets.Messages.*;
 import net.coagulate.JSLBot.Packets.Types.*;
 import net.coagulate.JSLBot.Prims.Layout;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import java.io.*;
 import java.nio.*;
+import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicReference;
@@ -51,17 +53,21 @@ class HudReadTest {
 		boolean geometry=true,properties=true;
 		boolean familyReply,helperReply;
 		String owner=OWNER;
+		String label="LSCS";
+		int selections,denyAtSelection=Integer.MAX_VALUE;
 		String creator="55555555-5555-5555-5555-555555555555";
 		TestPrims(OfflineBot bot,Configuration config) { super(bot,config); client=bot; }
 		@Override protected void send(Regional region,Message message) {
 			sent.add(message);
 			if (message instanceof RequestMultipleObjects&&geometry) { update(); }
 			if (message instanceof ObjectSelect&&properties) {
+				selections++;
 				ObjectProperties reply=new ObjectProperties();
 				var data=new ObjectProperties_bObjectData();
 				data.vobjectid=new LLUUID(ROOT); data.vownerid=new LLUUID(owner);
 				data.vcreatorid=new LLUUID(creator);
-				data.vownermask=new U32(581632); data.vname=new Variable1("LSCS"); data.vdescription=new Variable1("current HUD");
+				data.vownermask=new U32(selections>=denyAtSelection?0:581632);
+				data.vname=new Variable1(label); data.vdescription=new Variable1("current HUD");
 				reply.bobjectdata=List.of(data);
 				((net.coagulate.JSLBot.Handlers.Objects)client.getHandler("Objects")).objectPropertiesUDPImmediate(
 					new UDPEvent(client,region,reply,"ObjectProperties"));
@@ -80,11 +86,14 @@ class HudReadTest {
 				for (int face=0;face<6;face++) {
 					faces.add(new Layout.Face(face,ROOT.toLowerCase(Locale.ROOT),new Layout.Vec(1,1,1),1.0,0.0,false,1.0,1.0,0.0,0.0,0.0));
 				}
-				var probe=new net.coagulate.JSLBot.Prims.Capture.Probe(1,ROOT.toLowerCase(Locale.ROOT),"LSCS","current HUD",
+				var probe=new net.coagulate.JSLBot.Prims.Capture.Probe(1,ROOT.toLowerCase(Locale.ROOT),label,"current HUD",
 					state.position(),state.rotation(),state.scale(),6,faces,state.text());
 				helperMessage("JSLPRIM|"+token+"|meta|"+Layout.JSON.toJson(
 					new net.coagulate.JSLBot.Prims.Capture.Meta(ROOT.toLowerCase(Locale.ROOT),WEARER.toLowerCase(Locale.ROOT),38,1)));
 				helperMessage("JSLPRIM|"+token+"|data|1|0|1|"+Layout.JSON.toJson(probe));
+			}
+			if (message instanceof ObjectName rename) {
+				label=net.coagulate.JSLBot.Prims.PrimTracking.string(rename.bobjectdata.get(0).vname.value);
 			}
 		}
 		void helperMessage(String text) {
@@ -117,6 +126,39 @@ class HudReadTest {
 		ObjectData avatar=bot.region.getObject(7); avatar.fullid=new LLUUID(WEARER); avatar.agent=true;
 		prims.update();
 		return new Fixture(bot,prims);
+	}
+	@Test void layoutApplyReusesCapturedPreflightButStillRefreshesBeforeWritingAndReturnsFinalSnapshot() throws Exception {
+		var f=fixture(); f.prims.owner=WEARER; f.prims.helperReply=true;
+		Layout.Snapshot baseline=f.prims.captureHUD(ROOT,"expanded"); f.prims.sent.clear();
+		var edit=new Layout.Edit("update",1,baseline.root(),"Updated",null,null,null,null,null,null,null);
+		var result=f.prims.apply(baseline,new Layout.Document(1,baseline.root(),List.of(edit)),
+			new Prims.Options(true,false,false,false));
+		assertEquals("Updated",result.snapshot().byLink(1).name());
+		assertEquals(5,f.prims.sent.stream().filter(message->message instanceof RequestMultipleObjects).count());
+		assertEquals(2,f.prims.sent.stream().filter(message->message instanceof ScriptDialogReply).count());
+		assertEquals(1,f.prims.sent.stream().filter(message->message instanceof ObjectName).count());
+	}
+	@Test void layoutApplyRechecksModifyPermissionAfterCapturedPreflightBeforeWriting() throws Exception {
+		var f=fixture(); f.prims.owner=WEARER; f.prims.helperReply=true;
+		Layout.Snapshot baseline=f.prims.captureHUD(ROOT,"expanded"); f.prims.sent.clear(); f.prims.selections=0;
+		f.prims.denyAtSelection=3;
+		var edit=new Layout.Edit("update",1,baseline.root(),"Updated",null,null,null,null,null,null,null);
+		assertThrows(IllegalStateException.class,()->f.prims.apply(baseline,
+			new Layout.Document(1,baseline.root(),List.of(edit)),new Prims.Options(true,false,false,false)));
+		assertEquals(3,f.prims.selections);
+		assertFalse(f.prims.sent.stream().anyMatch(message->message instanceof ObjectName));
+	}
+	@Test void baselinePrimSetPreviewAcceptsCaseVariantsButRejectsDifferentTargets(@TempDir Path directory) throws Exception {
+		var f=fixture(); f.prims.owner=WEARER; f.prims.helperReply=true;
+		Layout.Snapshot baseline=f.prims.captureHUD(ROOT,"expanded"); f.prims.sent.clear();
+		Path file=directory.resolve("baseline.json"); Files.writeString(file,Layout.JSON.toJson(baseline));
+		var edit=new Layout.Edit("update",1,ROOT,"Updated",null,null,null,null,null,null,null);
+		var event=f.event(); event.localConsole(true);
+		String result=f.prims.primSetCommand(event,ROOT,null,Layout.JSON.toJson(edit),file.toString(),null,null);
+		assertTrue(com.google.gson.JsonParser.parseString(result).getAsJsonObject().get("preview").getAsBoolean());
+		assertThrows(IllegalArgumentException.class,()->f.prims.primSetCommand(event,OWNER,null,
+			Layout.JSON.toJson(edit),file.toString(),null,null));
+		assertTrue(f.prims.sent.isEmpty());
 	}
 	@Test void repeatedSelectedReadsAcceptNewFullRepliesAndPreserveForeignOwnership() throws Exception {
 		Fixture f=fixture();

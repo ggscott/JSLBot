@@ -607,7 +607,8 @@ public class Inventory extends Handler implements Runnable {
 		private final String transaction,name,description,agent,session;
 		private final LLUUID folder;
 		private final Regional region;
-		private final Set<String> prior,priorFolder,foreign=new HashSet<>();
+		private final Set<String> prior,priorFolder;
+		private final Map<String,Set<String>> foreign=new HashMap<>();
 		private final Map<String,TaskInventory.Item> arrived=new HashMap<>();
 		private boolean sent;
 		private String failure,binding="transaction";
@@ -623,33 +624,40 @@ public class Inventory extends Handler implements Runnable {
 				bot.getUUID()!=null&&agent.equalsIgnoreCase(bot.getUUID().toUUIDString());
 		}
 		public synchronized void markSent() {
-			if (!current()) { throw new IllegalStateException("Connection changed before take-copy"); }
+			if (!current()) { throw new IllegalStateException("Connection changed before inventory receipt"); }
 			sent=true;
 		}
 		private void validate(TaskInventory.Item item) throws IOException {
 			if (prior.contains(item.id().toLowerCase(Locale.ROOT))||!item.parent().equalsIgnoreCase(folder.toUUIDString())||
 			    !item.owner().equalsIgnoreCase(agent)||item.groupOwned()||item.type()!=6||item.inventoryType()!=6||
 			    !item.name().equals(name)||!item.description().equals(description)) {
-				throw new IOException("Take-copy item identity/owner/folder/type/name binding unavailable");
+				throw new IOException("Inventory item identity/owner/folder/type/name binding unavailable; candidate="+item.id());
 			}
 		}
 		private synchronized void observe(String tx,TaskInventory.Item item) throws IOException {
 			if (!sent||!current()) { return; }
 			if (!transaction.equalsIgnoreCase(tx)) {
 				if (!tx.equals("00000000-0000-0000-0000-000000000000")&&item.parent().equalsIgnoreCase(folder.toUUIDString())) {
-					foreign.add(item.id().toLowerCase(Locale.ROOT));
+					foreign.computeIfAbsent(item.id().toLowerCase(Locale.ROOT),ignored->new TreeSet<>()).add(tx.toLowerCase(Locale.ROOT));
 				}
 				return;
 			}
 			try {
 				validate(item);
 				TaskInventory.Item previous=arrived.putIfAbsent(item.id().toLowerCase(Locale.ROOT),item);
-				if (arrived.size()>1||previous!=null&&!previous.equals(item)) { throw new IOException("Ambiguous take-copy transaction items"); }
+				if (arrived.size()>1||previous!=null&&!previous.equals(item)) {
+					throw new IOException("Ambiguous transaction items; candidates="+new TreeSet<>(arrived.keySet()));
+				}
 			} catch (IOException e) { failure=e.getMessage(); throw e; }
 		}
 		public synchronized TaskInventory.Item item() throws IOException {
-			if (!current()) { throw new IOException("Connection changed during take-copy"); }
+			if (!current()) { throw new IOException("Connection changed during inventory receipt"); }
 			if (failure!=null) { throw new IOException(failure); }
+			for (String id:arrived.keySet()) {
+				if (foreign.containsKey(id)) {
+					throw new IOException("Conflicting foreign transaction(s) for candidate "+id+": "+foreign.get(id));
+				}
+			}
 			return arrived.isEmpty()?null:arrived.values().iterator().next();
 		}
 		public synchronized TaskInventory.Item fallback(List<TaskInventory.Item> items) throws IOException {
@@ -659,8 +667,17 @@ public class Inventory extends Handler implements Runnable {
 				String id=item.id().toLowerCase(Locale.ROOT); now.add(id);
 				if (!prior.contains(id)) { added.add(item); }
 			}
-			if (!now.containsAll(priorFolder)||added.size()!=1||foreign.contains(added.get(0).id().toLowerCase(Locale.ROOT))) {
-				throw new IOException("Take-copy outcome unknown: folder arrival missing/ambiguous or has another transaction");
+			List<String> candidates=added.stream().map(value->value.id().toLowerCase(Locale.ROOT)).sorted().toList();
+			if (!now.containsAll(priorFolder)) { throw new IOException("Folder baseline changed; candidates="+candidates); }
+			if (added.isEmpty()) { throw new IOException("Folder arrival absent; candidates=[]"); }
+			if (added.size()>1) {
+				Map<String,Set<String>> conflicts=new TreeMap<>();
+				for (String id:candidates) { if (foreign.containsKey(id)) { conflicts.put(id,foreign.get(id)); } }
+				throw new IOException("Multiple new folder candidates; candidates="+candidates+"; foreign transactions="+conflicts);
+			}
+			String id=candidates.get(0);
+			if (foreign.containsKey(id)) {
+				throw new IOException("Foreign transaction(s) for candidate "+id+": "+foreign.get(id));
 			}
 			validate(added.get(0)); binding="exclusive-folder-arrival";
 			arrived.put(added.get(0).id().toLowerCase(Locale.ROOT),added.get(0)); return added.get(0);
@@ -712,7 +729,9 @@ public class Inventory extends Handler implements Runnable {
 			}
 			publishInventoryItems(transaction,items);
 		} catch (IOException e) {
-			if (receipt!=null&&receipt.current()) { synchronized(receipt) { receipt.failure="Invalid/rejected take-copy EventQueue response"; } }
+			if (receipt!=null&&receipt.current()) {
+				synchronized(receipt) { if (receipt.failure==null) { receipt.failure="Invalid/rejected inventory EventQueue response"; } }
+			}
 			throw e;
 		}
 	}
@@ -755,7 +774,9 @@ public class Inventory extends Handler implements Runnable {
 		if (region!=bot.getRegional()||bot.getUUID()==null||!bot.getUUID().equals(agent)) { return; }
 		CopyReceipt receipt=copyReceipts.get(transaction.toUUIDString().toLowerCase(Locale.ROOT));
 		if (!approved) {
-			if (receipt!=null&&receipt.current()) { synchronized(receipt) { receipt.failure="Simulator rejected take-copy inventory creation"; } }
+			if (receipt!=null&&receipt.current()) {
+				synchronized(receipt) { if (receipt.failure==null) { receipt.failure="Simulator rejected inventory creation"; } }
+			}
 			return;
 		}
 		try {
@@ -763,7 +784,9 @@ public class Inventory extends Handler implements Runnable {
 			for (Block block:blocks) { items.add(inventoryMetadata(block)); }
 			publishInventoryItems(transaction.toUUIDString(),items);
 		} catch (IOException e) {
-			if (receipt!=null&&receipt.current()) { synchronized(receipt) { receipt.failure="Invalid take-copy inventory response"; } }
+			if (receipt!=null&&receipt.current()) {
+				synchronized(receipt) { if (receipt.failure==null) { receipt.failure="Invalid inventory response"; } }
+			}
 			throw e;
 		}
 	}

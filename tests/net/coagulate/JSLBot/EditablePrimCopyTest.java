@@ -183,6 +183,41 @@ class EditablePrimCopyTest {
 		assertNotNull(f.bot.region.getObject(new LLUUID(ROOT)));
 		assertEquals(2,f.service.sent.stream().filter(m->m instanceof RequestMultipleObjects).count());
 	}
+	@Test void takeValidatesFolderBeforeSendingAndReturnsTheObservedItemAfterDisappearance() throws Exception {
+		var invalid=fixture(1);
+		assertThrows(IllegalArgumentException.class,()->invalid.service.derezPrim(ROOT,"take",HudReadTest.OWNER,true,true));
+		assertTrue(mutations(invalid.service).isEmpty());
+		var f=fixture(1); f.service.removeOriginal=true;
+		var result=com.google.gson.JsonParser.parseString(f.service.derezPrim(ROOT,"take",FOLDER,true,true)).getAsJsonObject();
+		assertEquals("root-disappeared-item-observed",result.get("status").getAsString());
+		assertEquals(ITEM,result.get("item").getAsString().toLowerCase(Locale.ROOT));
+		assertEquals("transaction",result.get("binding").getAsString());
+		assertNull(f.bot.region.getObject(new LLUUID(ROOT)));
+		assertEquals(1,mutations(f.service).size());
+		var packet=assertInstanceOf(DeRezObject.class,mutations(f.service).get(0));
+		assertEquals(4,packet.bagentblock.vdestination.value);
+		assertEquals(packet.bagentblock.vtransactionid.toUUIDString(),result.get("transaction").getAsString());
+	}
+	@Test void takeDisappearanceWithoutArrivalFailsClosedWithoutRetry() throws Exception {
+		var f=fixture(1); f.service.removeOriginal=true; f.service.reply=false;
+		String error=assertThrows(IllegalStateException.class,()->f.service.derezPrim(ROOT,"take",FOLDER,true,true)).getMessage();
+		assertTrue(error.contains("disappearance verified but inventory arrival unverified"));
+		assertTrue(error.contains("arrival absent")); assertTrue(error.contains("never auto-retry"));
+		assertEquals(1,mutations(f.service).size());
+	}
+	@Test void directPrimSetAcceptsUuidCaseAndRejectsMismatchesInPreviewAndBeforeWriting() throws Exception {
+		var f=fixture(1);
+		var edit=new Layout.Edit("update",1,ROOT.toLowerCase(Locale.ROOT),"HUD",null,null,null,null,null,null,null);
+		assertTrue(f.service.setPrim(ROOT,edit,false).startsWith("Preview")); assertTrue(mutations(f.service).isEmpty());
+		assertEquals("Prim properties read back and verified",f.service.setPrim(ROOT,edit,true));
+		assertEquals(1,mutations(f.service).size()); assertInstanceOf(ObjectName.class,mutations(f.service).get(0));
+		f.service.sent.clear();
+		var wrong=new Layout.Edit("update",1,HudReadTest.OWNER,"HUD",null,null,null,null,null,null,null);
+		assertThrows(IllegalArgumentException.class,()->f.service.setPrim(ROOT,wrong,false));
+		assertThrows(IllegalArgumentException.class,()->f.service.setPrim(ROOT,wrong,true));
+		assertTrue(mutations(f.service).isEmpty());
+		assertTrue(f.service.setPrim("local:101",edit,false).startsWith("Preview"));
+	}
 	@Test void lostCopyResponseMissingOriginalAndSessionDriftRemainUnknownWithExactlyOneCopyRequest() throws Exception {
 		for(int scenario=0;scenario<3;scenario++) {
 			var f=fixture(1); if(scenario==0) { f.service.reply=false; } else if(scenario==1) { f.service.removeOriginal=true; } else { f.service.changeSession=true; }
