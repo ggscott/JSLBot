@@ -657,6 +657,43 @@ transport logging. Existing standalone upload commands keep their behavior.
 
 ### Protected Copy-original replacement
 
+#### Fast root-only replacement using existing backups
+
+`hudScriptMigrateFast` is an opt-in alternative; the thorough command below is unchanged.
+It requires the original thorough migration's private JSONL journal and its existing
+owned backup folder. The last journal record must bind each selected original to
+one backup whose fresh folder metadata still matches. Hidden asset IDs cannot
+independently establish identical source. The fast preview reads the root and backup
+folder and checks Experience authorization; it binds the manifest, folder, complete
+prior-journal bytes, Experience and requested permissions to the returned hash.
+
+```text
+hudScriptMigrateFast manifest "<private-manifest-path>" backupFolder <existing-backup-folder-UUID> priorJournal "<prior-private-journal-path>" experience <authorized-experience-UUID> nextOwner modify,copy,transfer
+hudScriptMigrateFast manifest "<private-manifest-path>" backupFolder <existing-backup-folder-UUID> priorJournal "<prior-private-journal-path>" experience <authorized-experience-UUID> nextOwner modify,copy,transfer execute true confirmReplace true confirmNextOwner true previewHash <fast-preview-SHA256> migrationFile "<new-private-journal-path>"
+```
+
+Omit `nextOwner` and `confirmNextOwner` for the private default. Granting script
+permissions can expose their source and embedded configuration. The command stages
+one private stopped script, uploads it with the freshly authorized Experience,
+checks compilation and association, removes its backed-up original, then installs
+the exact name and optional next-owner bits in one metadata update. It verifies
+the root task inventory after each mutation and once at the end; it never starts
+or resets scripts. Delayed readback may cause bounded read-only polling, never
+retransmission of a mutation. It does **not** audit linkset geometry, child inventories,
+unrelated scripts or whether originals are stopped. Stop the runtime scripts
+beforehand and avoid concurrent edits. Simulator timing is not guaranteed.
+
+The new journal records pending operations and completed item IDs without source,
+descriptions, paths or compiler diagnostics. On failure inspect the exact root,
+stage and journal before any recovery; a pending operation may have succeeded.
+There is no automatic retry or rollback. After resolving any uncertain item,
+create a new manifest containing only still-original remaining items and obtain
+a new preview and journal. Never blindly repeat the original manifest. The prior
+backup journal and folder remain unchanged. A successful script permission
+readback does not establish recipient rights on the containing inventory object.
+
+#### Thorough replacement
+
 ```text
 hudScriptMigrate manifest "<private-manifest-path>" backupParent <owned-agent-folder-UUID> experience <authorized-experience-UUID> nextOwner modify,copy,transfer
 hudScriptMigrate manifest "<private-manifest-path>" backupParent <owned-agent-folder-UUID> experience <authorized-experience-UUID> nextOwner modify,copy,transfer execute true confirmReplace true confirmNextOwner true previewHash <preview-returned-SHA256> migrationFile "<new-private-journal-path>"

@@ -45,6 +45,9 @@ class ScriptMigrationIntegrationTest {
 		int permissionDrift;
 		int stagedStateReads;
 		int associations,authorizationReads,withdrawAt;
+		int rootReads,childReads;
+		boolean fast,delayReadbacks;
+		List<TaskInventory.Item> delayed;
 		boolean wrongCompiledExperience,wrongInstalledExperience,denyAuthorization,capNextOwner,missingAssociation,unboundAssociation;
 		TaskInventory.Item broaden(TaskInventory.Item item,boolean nextOwner) {
 			return new TaskInventory.Item(item.id(),item.parent(),item.asset(),item.creator(),item.owner(),item.group(),
@@ -72,6 +75,10 @@ class ScriptMigrationIntegrationTest {
 		@Override public Capture.Meta probeHelper(String root) { return new Capture.Meta(ROOT,HudReadTest.WEARER,0,2); }
 		@Override public Layout.Snapshot captureHUD(String selector,String runtime) { captures++; return baseline; }
 		@Override public List<TaskInventory.Item> taskList(String selector) {
+			if (selector.equalsIgnoreCase(ROOT)) { rootReads++; } else { childReads++; }
+			if (selector.equalsIgnoreCase(ROOT)&&delayed!=null) {
+				List<TaskInventory.Item> value=delayed; delayed=null; return value;
+			}
 			return selector.equalsIgnoreCase(ROOT)?List.copyOf(items):List.copyOf(children);
 		}
 		@Override public boolean scriptRunning(String target,String id) {
@@ -105,13 +112,17 @@ class ScriptMigrationIntegrationTest {
 				if (!lostCopy) { folder.backups.add(copy(original,UUID.randomUUID().toString(),folder.folder,original.name(),original.description(),original.asset())); }
 			} else if (packet instanceof RezScript rez) {
 				sent.add(packet); events.add("stage");
+				if (fast&&delayReadbacks) { delayed=List.copyOf(items); }
 				assertEquals(2,folder.backups.size(),"Every protected original must be backed up first");
 				assertEquals(0,rez.bupdateblock.venabled.value,"Never run default script state_entry");
 				assertEquals(42,rez.bupdateblock.vobjectlocalid.value);
 				var created=HelperInstallTest.script(UUID.randomUUID().toString(),PrimTracking.string(rez.binventoryblock.vname.value),0xe000);
+				if (fast) { created=copy(created,created.id(),created.parent(),created.name(),PrimTracking.string(rez.binventoryblock.vdescription.value),created.asset()); }
 				items.add(permissionDrift==1?broaden(created,false):created);
 			} else if (packet instanceof RemoveTaskInventory remove) {
-				sent.add(packet); events.add("remove"); assertEquals(2,compilations,"Every source must compile before any removal");
+				sent.add(packet); events.add("remove");
+				if (!fast) { assertEquals(2,compilations,"Every source must compile before any removal"); }
+				if (fast&&delayReadbacks) { delayed=List.copyOf(items); }
 				assertTrue(items.removeIf(i->new LLUUID(i.id()).equals(remove.binventorydata.vitemid)));
 			} else if (packet instanceof UpdateTaskInventory update) {
 				sent.add(packet);
@@ -137,8 +148,14 @@ class ScriptMigrationIntegrationTest {
 				}
 				events.add("rename");
 				assertTrue(items.stream().noneMatch(i->i.name().equals(name)),"Old exact name must be removed before binding");
-				items.set(index,copy(old,old.id(),old.parent(),name,desc,old.asset()));
-				assertEquals(PrimPackets.crc(items.get(index)),update.binventorydata.vcrc.value);
+				if (fast&&delayReadbacks) { delayed=List.copyOf(items); }
+				if (fast) {
+					int next=capNextOwner?old.nextOwnerMask():update.binventorydata.vnextownermask.value;
+					items.set(index,new TaskInventory.Item(old.id(),old.parent(),old.asset(),old.creator(),old.owner(),old.group(),
+						old.baseMask(),old.ownerMask(),old.groupMask(),old.everyoneMask(),next,old.groupOwned(),
+						old.type(),old.inventoryType(),old.flags(),old.saleType(),old.salePrice(),name,desc,old.creationDate()));
+				} else { items.set(index,copy(old,old.id(),old.parent(),name,desc,old.asset())); }
+				if (!capNextOwner) { assertEquals(PrimPackets.crc(items.get(index)),update.binventorydata.vcrc.value); }
 				if (permissionDrift==3) { items.set(index,broaden(items.get(index),true)); }
 			} else { super.send(region,packet); }
 		}
@@ -148,8 +165,10 @@ class ScriptMigrationIntegrationTest {
 			assertEquals(new LLUUID(EXPERIENCE),((LLSDUUID)body.get("experience")).toLLUUID());
 			assertFalse(body.containsKey("experience_id"));
 			assertEquals(new LLUUID(ROOT),((LLSDUUID)body.get("task_id")).toLLUUID());
-			assertTrue(items.stream().anyMatch(i->i.id().equalsIgnoreCase(HUD)));
-			assertTrue(items.stream().anyMatch(i->i.id().equalsIgnoreCase(STATE)));
+			if (!fast) {
+				assertTrue(items.stream().anyMatch(i->i.id().equalsIgnoreCase(HUD)));
+				assertTrue(items.stream().anyMatch(i->i.id().equalsIgnoreCase(STATE)));
+			}
 			String id=((LLSDUUID)body.get("item_id")).toLLUUID().toUUIDString();
 			int index=-1;
 			for (int n=0;n<items.size();n++) { if (items.get(n).id().equalsIgnoreCase(id)) { index=n; } }
@@ -204,6 +223,109 @@ class ScriptMigrationIntegrationTest {
 		String preview=s.migrateScripts(m,InventoryHandoffTest.FOLDER,false,false,null,null);
 		assertTrue(s.events.isEmpty(),"Preview sends no inventory/script mutations");
 		return Layout.JSON.fromJson(preview,com.google.gson.JsonObject.class).get("previewHash").getAsString();
+	}
+	Path fastBackups(Service s,Prims.ScriptManifest m,String suffix) throws Exception {
+		Path prior=files.resolve("prior-"+suffix+".jsonl"); s.failSecondCompile=true;
+		assertThrows(Exception.class,()->s.migrateScripts(m,InventoryHandoffTest.FOLDER,true,true,digest(s,m),prior));
+		s.items.removeIf(i->i.name().startsWith("!!migration_"));
+		s.failSecondCompile=false; s.fast=true; s.compilations=0; s.rootReads=0; s.childReads=0; s.associations=0;
+		s.authorizationReads=0; s.events.clear(); s.sent.clear(); return prior;
+	}
+	String fastPreview(Service s,Prims.ScriptManifest m,Path prior,int bits) throws Exception {
+		String preview=s.migrateScriptsFast(m,s.folder.folder,prior,false,false,null,null,EXPERIENCE,bits,false);
+		assertFalse(preview.contains(SOURCE)); assertFalse(preview.contains(DESCRIPTION));
+		return Layout.JSON.fromJson(preview,com.google.gson.JsonObject.class).get("previewHash").getAsString();
+	}
+	@Test void fastMigrationUsesOnlyRootReadsAndInstallsEachBeforeTheNextCompile() throws Exception {
+		var s=fixture(); var m=manifest(s); Path prior=fastBackups(s,m,"success");
+		var children=List.copyOf(s.children); int captures=s.captures; String hash=fastPreview(s,m,prior,0xe000);
+		s.rootReads=0; s.childReads=0; s.events.clear();
+		Path journal=files.resolve("fast-success.jsonl");
+		String json=s.migrateScriptsFast(m,s.folder.folder,prior,true,true,hash,journal,EXPERIENCE,0xe000,true);
+		var result=Layout.JSON.fromJson(json,FastScriptMigration.Recovery.class);
+		assertTrue(result.complete()); assertEquals(2,result.installed().size()); assertEquals(12,s.rootReads);
+		assertEquals(0,s.childReads); assertEquals(captures,s.captures); assertEquals(children,s.children);
+		assertEquals(List.of("stage","compile","remove","rename","stage","compile","remove","rename"),s.events);
+		assertEquals(2,s.associations); assertTrue(s.authorizationReads>=3);
+		assertTrue(result.installed().stream().allMatch(i->(i.nextOwnerMask()&0xe000)==0xe000));
+		assertTrue(s.sent.stream().noneMatch(p->p instanceof SetScriptRunning||p instanceof ScriptReset||p instanceof ObjectLink||
+			p instanceof MoveTaskInventory||p instanceof CreateInventoryFolder));
+		assertFalse(json.contains(SOURCE)); assertFalse(Files.readString(journal).contains(DESCRIPTION));
+	}
+	@Test void fastMigrationStopsOnAssociationOrCappedPermissionsWithoutRetry() throws Exception {
+		for (boolean cap:new boolean[]{false,true}) {
+			var s=fixture(); var m=manifest(s); Path prior=fastBackups(s,m,"failure-"+cap);
+			String hash=fastPreview(s,m,prior,0xe000); s.events.clear();
+			s.wrongCompiledExperience=!cap; s.capNextOwner=cap;
+			Path journal=files.resolve("fast-failure-"+cap+".jsonl");
+			var error=assertThrows(Exception.class,()->s.migrateScriptsFast(m,s.folder.folder,prior,true,true,hash,journal,EXPERIENCE,0xe000,true));
+			assertFalse(error.getMessage().contains(SOURCE)); assertFalse(error.getMessage().contains(DESCRIPTION));
+			assertEquals(1,s.events.stream().filter("stage"::equals).count());
+			assertEquals(cap?1:0,s.events.stream().filter("remove"::equals).count());
+			assertTrue(s.items.stream().anyMatch(i->i.id().equalsIgnoreCase(STATE)));
+			String last=Files.readAllLines(journal).get(Files.readAllLines(journal).size()-1);
+			assertTrue(last.contains(cap?"install-pending":"experience-readback"));
+			if (cap) {
+				var recovery=Layout.JSON.fromJson(last,FastScriptMigration.Recovery.class);
+				assertEquals("NEXT_OWNER_BITS_NOT_READ_BACK",recovery.errorCode());
+				assertEquals(0xe000,recovery.missingNextOwnerBits());
+			}
+		}
+	}
+	@Test void fastStartupViolationStopsBeforeOriginalRemovalAndReportsPossibleCallbacks() throws Exception {
+		var s=fixture(); var m=manifest(s); Path prior=fastBackups(s,m,"running");
+		String hash=fastPreview(s,m,prior,0); s.startStage=true;
+		Path journal=files.resolve("fast-running.jsonl");
+		var error=assertThrows(Exception.class,()->s.migrateScriptsFast(m,s.folder.folder,prior,true,true,hash,journal,EXPERIENCE,0,false));
+		assertTrue(error.getMessage().contains("STAGE_RUNNING_CALLBACKS_MAY_HAVE_EXECUTED"));
+		assertTrue(s.items.stream().anyMatch(i->i.id().equalsIgnoreCase(HUD)));
+		assertFalse(s.events.contains("remove"));
+	}
+	@Test void fastModeRetriesOnlyStaleReadbacksNotMutations() throws Exception {
+		var s=fixture(); var m=manifest(s); Path prior=fastBackups(s,m,"delayed");
+		String hash=fastPreview(s,m,prior,0); s.delayReadbacks=true; s.rootReads=0; s.events.clear();
+		var result=Layout.JSON.fromJson(s.migrateScriptsFast(m,s.folder.folder,prior,true,true,hash,
+			files.resolve("delayed.jsonl"),EXPERIENCE,0,false),FastScriptMigration.Recovery.class);
+		assertTrue(result.complete()); assertEquals(18,s.rootReads);
+		assertEquals(List.of("stage","compile","remove","rename","stage","compile","remove","rename"),s.events);
+	}
+	@Test void fastPreviewRejectsChangedOrUnboundBackups() throws Exception {
+		var s=fixture(); var m=manifest(s); Path prior=fastBackups(s,m,"backup");
+		s.folder.backups.remove(0);
+		assertThrows(Exception.class,()->fastPreview(s,m,prior,0));
+		assertTrue(s.events.isEmpty());
+	}
+	@Test void fastGuardsRejectMissingConfirmationAndUnauthorizedOrNonprivateStages() throws Exception {
+		for (boolean withdrawn:new boolean[]{false,true}) {
+			var s=fixture(); var m=manifest(s); Path prior=fastBackups(s,m,"guard-"+withdrawn);
+			String hash=fastPreview(s,m,prior,0xe000); s.events.clear();
+			assertThrows(Exception.class,()->s.migrateScriptsFast(m,s.folder.folder,prior,true,true,hash,
+				files.resolve("unconfirmed-"+withdrawn+".jsonl"),EXPERIENCE,0xe000,false));
+			assertTrue(s.events.isEmpty());
+			s.authorizationReads=0; s.withdrawAt=withdrawn?2:0; s.permissionDrift=withdrawn?0:1;
+			Path journal=files.resolve("guard-"+withdrawn+".jsonl");
+			assertThrows(Exception.class,()->s.migrateScriptsFast(m,s.folder.folder,prior,true,true,hash,journal,EXPERIENCE,0xe000,true));
+			assertEquals(List.of("stage"),s.events);
+			assertTrue(s.items.stream().anyMatch(i->i.id().equalsIgnoreCase(HUD)));
+			assertTrue(s.items.stream().anyMatch(i->i.id().equalsIgnoreCase(STATE)));
+			assertFalse(Files.readString(journal).contains(SOURCE));
+		}
+	}
+	@Test void fastPartialFailureCanResumeOnlyRemainingOriginalAfterInspection() throws Exception {
+		var s=fixture(); var m=manifest(s); Path prior=fastBackups(s,m,"partial");
+		String hash=fastPreview(s,m,prior,0); s.failSecondCompile=true;
+		Path journal=files.resolve("partial.jsonl");
+		assertThrows(Exception.class,()->s.migrateScriptsFast(m,s.folder.folder,prior,true,true,hash,journal,EXPERIENCE,0,false));
+		assertFalse(s.items.stream().anyMatch(i->i.id().equalsIgnoreCase(HUD)));
+		assertTrue(s.items.stream().anyMatch(i->i.id().equalsIgnoreCase(STATE)));
+		assertEquals(2,s.events.stream().filter("stage"::equals).count());
+		s.items.removeIf(i->i.name().startsWith("!!migration_")); s.failSecondCompile=false; s.compilations=0; s.events.clear();
+		var remaining=new Prims.ScriptManifest(m.version(),m.root(),m.baseline(),m.baselineSha256(),List.of(m.scripts().get(1)));
+		String remainingHash=fastPreview(s,remaining,prior,0);
+		var result=Layout.JSON.fromJson(s.migrateScriptsFast(remaining,s.folder.folder,prior,true,true,remainingHash,
+			files.resolve("remaining.jsonl"),EXPERIENCE,0,false),FastScriptMigration.Recovery.class);
+		assertTrue(result.complete()); assertEquals(1,result.installed().size()); assertEquals("LSHUD_State",result.installed().get(0).name());
+		assertEquals(List.of("stage","compile","remove","rename"),s.events);
 	}
 	@Test void actualBackendCopiesProtectedItemsCompilesEveryNewItemAndRenamesWithoutStartingOrChangingUnmentionedScripts() throws Exception {
 		var s=fixture(); var unchanged=List.copyOf(s.items.subList(2,s.items.size())); var children=List.copyOf(s.children);

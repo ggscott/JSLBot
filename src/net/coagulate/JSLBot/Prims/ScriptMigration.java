@@ -86,7 +86,7 @@ public final class ScriptMigration {
 	public static boolean sameItem(TaskInventory.Item a,TaskInventory.Item b) {
 		return a.id().equalsIgnoreCase(b.id())&&a.parent().equalsIgnoreCase(b.parent())&&sameProperties(a,b)&&a.creationDate()==b.creationDate();
 	}
-	private static boolean sameProperties(TaskInventory.Item a,TaskInventory.Item b) {
+	public static boolean sameProperties(TaskInventory.Item a,TaskInventory.Item b) {
 		return a.owner().equalsIgnoreCase(b.owner())&&a.creator().equalsIgnoreCase(b.creator())&&a.group().equalsIgnoreCase(b.group())&&
 			a.name().equals(b.name())&&a.description().equals(b.description())&&a.baseMask()==b.baseMask()&&a.ownerMask()==b.ownerMask()&&
 			a.groupMask()==b.groupMask()&&a.everyoneMask()==b.everyoneMask()&&a.nextOwnerMask()==b.nextOwnerMask()&&

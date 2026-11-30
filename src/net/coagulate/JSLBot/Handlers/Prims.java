@@ -167,6 +167,7 @@ public class Prims extends Handler {
 		String keyword=message.stripLeading().split("\\s+",2)[0];
 		if (keyword.equalsIgnoreCase("primExperienceTestCreate")) { return "primExperienceTestCreate [private parameters omitted]"; }
 		if (keyword.equalsIgnoreCase("hudScriptMigrate")) { return "hudScriptMigrate [private parameters omitted]"; }
+		if (keyword.equalsIgnoreCase("hudScriptMigrateFast")) { return "hudScriptMigrateFast [private parameters omitted]"; }
 		return message;
 	}
 	public String submitCommand(CommandEvent event,java.util.function.Supplier<String> action,java.util.function.Consumer<String> reply) {
@@ -1486,6 +1487,110 @@ public class Prims extends Handler {
 	}
 	public record ScriptSource(String name,String item,String file,String sha256) {}
 	public record ScriptManifest(int version,String root,String baseline,String baselineSha256,List<ScriptSource> scripts) {}
+	public synchronized String migrateScriptsFast(ScriptManifest manifest,String backupFolder,Path priorJournal,
+	                                             boolean execute,boolean confirmReplace,String previewHash,Path migrationFile,
+	                                             String experience,int nextOwnerBits,boolean confirmNextOwner) throws Exception {
+		if (manifest.version()!=1||manifest.scripts()==null||priorJournal==null) { throw new IllegalArgumentException("Manifest and prior journal required"); }
+		String root=Reindex.id(manifest.root()),folder=Reindex.id(backupFolder),selectedExperience=Reindex.id(experience);
+		byte[] baselineBytes=Files.readAllBytes(Path.of(manifest.baseline()));
+		if (!ScriptMigration.hash(baselineBytes).equals(manifest.baselineSha256())) { throw new IllegalArgumentException("Baseline hash mismatch"); }
+		Layout.Snapshot baseline=Layout.parse(new String(baselineBytes,StandardCharsets.UTF_8),Layout.Snapshot.class);
+		if (!baseline.root().equalsIgnoreCase(root)||baseline.attachmentPoint()!=0||baseline.wearer()!=null||
+		    !baseline.runtimeState().equals("reindexed-awaiting-script-migration")) {
+			throw new IllegalArgumentException("Measured standalone reindexed baseline required");
+		}
+		Map<String,byte[]> sources=new HashMap<>(); List<ScriptMigration.Entry> entries=new ArrayList<>();
+		for (ScriptSource input:manifest.scripts()) {
+			if (!input.file().toLowerCase(Locale.ROOT).endsWith(".lsl")) { throw new IllegalArgumentException("Only preprocessed LSL accepted"); }
+			byte[] bytes=Files.readAllBytes(Path.of(input.file()));
+			source(StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString());
+			if (!ScriptMigration.hash(bytes).equals(input.sha256())) { throw new IllegalArgumentException("Source hash mismatch"); }
+			sources.put(Reindex.id(input.item()),bytes); entries.add(new ScriptMigration.Entry(input.name(),input.item(),input.sha256()));
+		}
+		ScriptMigration.Plan plan=new ScriptMigration.Plan(root,manifest.baselineSha256(),entries,selectedExperience,nextOwnerBits);
+		byte[] priorBytes=Files.readAllBytes(priorJournal);
+		String[] lines=new String(priorBytes,StandardCharsets.UTF_8).strip().split("\\R");
+		ScriptMigration.Recovery prior=Layout.parse(lines[lines.length-1],ScriptMigration.Recovery.class);
+		String priorHash=ScriptMigration.hash(priorBytes),digest=FastScriptMigration.previewHash(plan,folder,priorHash);
+		if (execute) {
+			require(confirmReplace,"confirmReplace");
+			if (nextOwnerBits!=0) { require(confirmNextOwner,"confirmNextOwner"); }
+			if (!digest.equals(previewHash)||migrationFile==null||Files.exists(migrationFile)) {
+				throw new IllegalArgumentException("Matching fast preview and new migration journal required");
+			}
+		}
+		Connection connection=connection(); Inventory inventory=inventory();
+		ReadOperation previous=readOperation.get(),operation=new ReadOperation(connection); operation.mutableInventoryRoot=root;
+		readOperation.set(operation);
+		try {
+			FastScriptMigration.Backend backend=new FastScriptMigration.Backend() {
+				private ObjectData object;
+				private FreshPrim identity;
+				public String agent() { return connection.agent(); }
+				public void prepare() {
+					connected(connection); object=resolve(connection.region(),root);
+					refresh(connection.region(),List.of(object)); requireStoppedUploadTarget(connection,object,object,true);
+					if (object.primState.pcode()!=9||conflictingUpdateOwner(object,connection.agent())) {
+						throw new IllegalStateException("Root identity or ownership conflicts with fresh update");
+					}
+					identity=new FreshPrim(object); operation.batch=readBatch(connection,List.of(object));
+				}
+				private void guard() {
+					connected(connection); identity.check(connection); requireStoppedUploadTarget(connection,object,object,true);
+					if (object.primState.pcode()!=9||conflictingUpdateOwner(object,connection.agent())) {
+						throw new IllegalStateException("Root identity or ownership changed");
+					}
+				}
+				public List<TaskInventory.Item> rootItems() { guard(); return taskList(root); }
+				public List<TaskInventory.Item> backupItems(String id) throws IOException {
+					guard(); return inventory.refreshPrimFolderItems(new LLUUID(id));
+				}
+				public void create(String name) {
+					guardedSend(connection,PrimPackets.newScript(connection.identity(),object.id.value,root,name,
+						"JSLBot stopped migration staging",(int)(System.currentTimeMillis()/1000)),this::guard);
+				}
+				public boolean running(String item) { guard(); return scriptRunning(root,item); }
+				public String compile(String item,byte[] bytes,String selected) throws IOException {
+					guard(); requireAuthorizedExperience(connection,selected); guard();
+					LLSDMap request=new LLSDMap(); request.put("task_id",new LLSDUUID(new LLUUID(root)));
+					request.put("item_id",new LLSDUUID(new LLUUID(item))); request.put("target",new LLSDString("mono"));
+					request.put("is_script_running",new LLSDBoolean(false)); request.put("experience",new LLSDUUID(new LLUUID(selected)));
+					LLSDMap result=uploadTaskScript(connection.region(),request,bytes); guard();
+					if (result==null||!"complete".equals(result.get("state")==null?null:result.get("state").toString())||
+					    !(result.get("compiled") instanceof LLSDBoolean compiled)||!compiled.get()||
+					    !(result.get("new_asset") instanceof LLSDUUID asset)) {
+						throw new IOException("Compilation was not confirmed");
+					}
+					String value=Reindex.id(asset.toLLUUID().toUUIDString());
+					if (value.equals(Experience.ZERO)) { throw new IOException("Compiled asset missing"); }
+					return value;
+				}
+				public String association(String item) throws IOException { guard(); return associatedExperience(connection,root,item); }
+				public void remove(String item) {
+					RemoveTaskInventory packet=new RemoveTaskInventory(bot);
+					packet.binventorydata.vlocalid=object.id; packet.binventorydata.vitemid=new LLUUID(item);
+					guardedSend(connection,packet,this::guard);
+				}
+				public void install(TaskInventory.Item item,String asset,String name,String description,int bits) {
+					TaskInventory.Item intended=new TaskInventory.Item(item.id(),item.parent(),asset,item.creator(),item.owner(),item.group(),
+						item.baseMask(),item.ownerMask(),item.groupMask(),item.everyoneMask(),item.nextOwnerMask()|bits,item.groupOwned(),
+						item.type(),item.inventoryType(),item.flags(),item.saleType(),item.salePrice(),name,description,item.creationDate());
+					guardedSend(connection,PrimPackets.taskMetadata(connection.identity(),object.id.value,intended),this::guard);
+				}
+				public void journal(FastScriptMigration.Recovery state,boolean create) { Prims.journal(migrationFile,state,create); }
+			};
+			requireAuthorizedExperience(connection,selectedExperience);
+			if (!execute) {
+				backend.prepare();
+				FastScriptMigration.validateBackups(plan,folder,prior,backend.rootItems(),backend.backupItems(folder),connection.agent());
+				return Layout.JSON.toJson(Map.of("preview",true,"previewHash",digest,"root",root,"backupFolder",folder,
+					"experience",selectedExperience,"nextOwnerBits",nextOwnerBits,"items",
+					entries.stream().map(e->Map.of("name",e.name(),"item",e.item())).toList(),
+					"warning","Root-only fast mode does not audit geometry, other prims or running originals; hidden assets cannot independently prove source equivalence."));
+			}
+			return Layout.JSON.toJson(FastScriptMigration.run(plan,folder,priorHash,previewHash,prior,sources,backend,refreshTimeoutMillis));
+		} finally { if (previous==null) { readOperation.remove(); } else { readOperation.set(previous); } }
+	}
 	public synchronized String migrateScripts(ScriptManifest manifest,String backupParent,boolean execute,
 	                                         boolean confirmReplace,String previewHash,Path migrationFile,
 	                                         String experience,int nextOwnerBits,boolean confirmNextOwner) throws Exception {
@@ -3149,6 +3254,28 @@ public class Prims extends Handler {
 		localFile(event); return migrateScripts(Layout.parse(Files.readString(Path.of(file)),ScriptManifest.class),parent,
 			flag(execute),flag(confirm),preview,journal==null?null:Path.of(journal),experience,
 			nextOwner==null?0:InventoryHandoff.recipientBits(nextOwner),flag(confirmNextOwner));
+	}
+	@CmdHelp(description="Fast root-only stopped replacements using verified prior backups; no linkset or running-original audit")
+	public String hudScriptMigrateFastCommand(CommandEvent event,
+		@Param(name="manifest",description="Private local reviewed source/hash/baseline manifest") String file,
+		@Param(name="backupFolder",description="Existing owned backup folder UUID") String folder,
+		@Param(name="priorJournal",description="Private local JSONL journal from backup-producing migration") String prior,
+		@Param(name="experience",description="Explicit authorized nonzero Experience UUID") String experience,
+		@Param(name="nextOwner",description="Optional replacement-only modify,copy,transfer bits") String nextOwner,
+		@Param(name="confirmNextOwner",description="Explicit true to grant replacement permissions") String confirmNextOwner,
+		@Param(name="execute",description="Explicit true to replace; default preview") String execute,
+		@Param(name="confirmReplace",description="Explicit true to remove verified originals") String confirm,
+		@Param(name="previewHash",description="Matching reviewed fast preview hash") String preview,
+		@Param(name="migrationFile",description="New private JSONL recovery journal") String journal) throws Exception {
+		try {
+			localFile(event);
+			return migrateScriptsFast(Layout.parse(Files.readString(Path.of(file)),ScriptManifest.class),folder,Path.of(prior),
+				flag(execute),flag(confirm),preview,journal==null?null:Path.of(journal),experience,
+				nextOwner==null?0:InventoryHandoff.recipientBits(nextOwner),flag(confirmNextOwner));
+		} catch (IOException|RuntimeException failure) {
+			if (failure instanceof IOException io&&io.getMessage()!=null&&io.getMessage().startsWith("Fast migration ")) { throw io; }
+			throw new IOException("Fast migration input/preflight rejected; no private paths, source or diagnostics reported");
+		}
 	}
 	@CmdHelp(description="Explicitly create/install/compile the interrogation helper; never performed by hudCapture")
 	public String primHelperInstallCommand(CommandEvent event,@Param(name="target",description="HUD root selector") String target,
