@@ -3,11 +3,15 @@ package net.coagulate.JSLBot;
 import net.coagulate.JSLBot.Handlers.Prims;
 import net.coagulate.JSLBot.LLSD.*;
 import net.coagulate.JSLBot.Packets.Message;
+import net.coagulate.JSLBot.Packets.Packet;
 import net.coagulate.JSLBot.Packets.Messages.*;
 import net.coagulate.JSLBot.Packets.Types.*;
 import net.coagulate.JSLBot.Prims.*;
 import org.junit.jupiter.api.Test;
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
+import java.net.*;
+import java.nio.ByteBuffer;
 import java.util.*;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -127,6 +131,108 @@ class ExperienceTest {
 			result.put("new_asset",new LLSDUUID(new LLUUID(ASSET))); return result;
 		}
 	}
+	static class WireService extends Prims implements AutoCloseable {
+		final Service model;
+		final DatagramSocket receiver,sender;
+		final List<Message> wire=new ArrayList<>();
+		final List<Long> wireTimes=new ArrayList<>();
+		final List<Packet.Transmission> observed=new ArrayList<>();
+		boolean creating,loseGuardProperties,nestedStateRead,failGuard;
+		String lateChange;
+		int guardInventoryReads;
+		WireService(Service model) throws Exception {
+			super(model.client,wireConfig()); this.model=model;
+			receiver=new DatagramSocket(0,InetAddress.getLoopbackAddress()); receiver.setSoTimeout(2000);
+			sender=new DatagramSocket();
+			Circuit circuit=new Circuit(model.client,"127.0.0.1",receiver.getLocalPort(),1L,null);
+			field(circuit,Circuit.class,"socket",sender);
+			field(circuit,Circuit.class,"address",new InetSocketAddress(InetAddress.getLoopbackAddress(),receiver.getLocalPort()));
+			field(model.client.region,Regional.class,"circuit",circuit);
+		}
+		static Configuration wireConfig() throws Exception {
+			Configuration config=HudReadTest.config(); config.put("spacingMillis","100"); config.put("refreshTimeoutMillis","90"); return config;
+		}
+		static void field(Object object,Class<?> type,String name,Object value) throws Exception {
+			var field=type.getDeclaredField(name); field.setAccessible(true); field.set(object,value);
+		}
+		Object local(String name) throws Exception {
+			var field=Prims.class.getDeclaredField(name); field.setAccessible(true); return ((ThreadLocal<?>)field.get(this)).get();
+		}
+		@Override protected void send(Regional region,Message message) {
+			boolean previous=creating;
+			try {
+				if (message instanceof RezScript) {
+					creating=true;
+					try {
+						var field=Prims.class.getDeclaredField("sendObserver"); field.setAccessible(true);
+						@SuppressWarnings("unchecked") var observer=(ThreadLocal<java.util.function.Consumer<Packet.Transmission>>)field.get(this);
+						observer.set(observed::add);
+					} catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+				}
+				super.send(region,message);
+				DatagramPacket datagram=new DatagramPacket(new byte[8192],8192);
+				receiver.receive(datagram);
+				Message received=Packet.decode(ByteBuffer.wrap(datagram.getData(),0,datagram.getLength())).message();
+				assertEquals(message.getClass(),received.getClass()); wire.add(received); wireTimes.add(System.nanoTime());
+				if (creating&&loseGuardProperties&&message instanceof ObjectSelect) { loseGuardProperties=false; return; }
+				if (message instanceof GetScriptRunning query) {
+					model.sent.add(message);
+					ScriptRunningReply reply=new ScriptRunningReply(); reply.bscript.vobjectid=query.bscript.vobjectid;
+					reply.bscript.vitemid=query.bscript.vitemid;
+					reply.bscript.vrunning=PrimPackets.bool(model.scriptRunning(ROOT,query.bscript.vitemid.toUUIDString()));
+					scriptRunningReplyUDPImmediate(new UDPEvent(model.client,region,reply,"ScriptRunningReply"));
+				} else { model.send(region,message); }
+			} catch (IOException e) { throw new AssertionError(e); }
+			finally {
+				creating=previous;
+				if (message instanceof RezScript) {
+					try {
+						var field=Prims.class.getDeclaredField("sendObserver"); field.setAccessible(true);
+						((ThreadLocal<?>)field.get(this)).remove();
+					} catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+				}
+			}
+		}
+		@Override public List<TaskInventory.Item> taskList(String root) {
+			RequestTaskInventory request=new RequestTaskInventory();
+			request.bagentdata.vagentid=model.client.getUUID(); request.bagentdata.vsessionid=model.client.getSession();
+			request.binventorydata.vlocalid=new U32(42); send(model.client.region,request);
+			if (creating) {
+				guardInventoryReads++;
+				if (nestedStateRead) { assertFalse(scriptRunning(ROOT,ORIGINAL)); }
+				if (failGuard) { throw new StackOverflowError(SOURCE+" "+PRIVATE); }
+				if ("collision".equals(lateChange)) { model.items.add(HelperInstallTest.script(NEW,NAME,0x7fffffff)); }
+				if ("session".equals(lateChange)) { model.client.session=LLUUID.random(); }
+				if ("identity".equals(lateChange)) { model.client.region.getObject(42).fullid=new LLUUID(ASSET); }
+				if ("owner".equals(lateChange)) {
+					model.root(ROOT,42,0,HudReadTest.OWNER,null);
+					model.send(model.client.region,PrimPackets.select(new PrimPackets.Identity(
+						model.client.getUUID().toUUIDString(),model.client.getSession().toUUIDString()),42,true));
+				}
+			}
+			return model.taskList(root);
+		}
+		@Override public Capture.Meta probeHelper(String root) { return model.probeHelper(root); }
+		@Override protected LLSDMap experienceRequest(Regional region,String capability,String suffix,LLSDMap body) throws IOException {
+			return model.experienceRequest(region,capability,suffix,body);
+		}
+		@Override protected LLSDMap uploadTaskScript(Regional region,LLSDMap body,byte[] source) throws IOException {
+			return model.uploadTaskScript(region,body,source);
+		}
+		TaskInventory.Item stage() throws Exception {
+			var getConnection=Prims.class.getDeclaredMethod("connection"); getConnection.setAccessible(true);
+			Object connection=getConnection.invoke(this);
+			var stage=Prims.class.getDeclaredMethod("stagePrivateStoppedScript",connection.getClass(),String.class,String.class,String.class);
+			stage.setAccessible(true);
+			try { return (TaskInventory.Item)stage.invoke(this,connection,ROOT,NAME,"JSLBot private stopped Experience compile test"); }
+			catch (InvocationTargetException e) {
+				if (e.getCause() instanceof RuntimeException failure) { throw failure; }
+				if (e.getCause() instanceof java.lang.Error failure) { throw failure; }
+				throw e;
+			}
+		}
+		@Override public void close() { sender.close(); receiver.close(); }
+	}
 	Service fixture() throws Exception {
 		LLCATruster.doNotUse(); Configuration config=HudReadTest.config(); config.put("refreshTimeoutMillis","30");
 		var bot=new InventoryHandoffTest.Bot(config); var service=new Service(bot,config);
@@ -188,6 +294,50 @@ class ExperienceTest {
 		assertThrows(IOException.class,()->execute(s));
 		assertEquals(1,s.operationEntries); assertTrue(s.batchedInventoryReads>0); assertNull(s.readContext());
 		assertEquals(1,s.creates); assertEquals(1,s.uploads); noOriginalWrites(s);
+	}
+	@Test void productionStageGuardCanEmitRefreshRetriesInventoryAndNestedGuardedStateReadsWithoutRecursiveRezOrObserverLeak() throws Exception {
+		Service model=fixture(); var originals=List.copyOf(model.items);
+		try (WireService service=new WireService(model)) {
+			service.loseGuardProperties=true; service.nestedStateRead=true;
+			TaskInventory.Item item=service.stage();
+			assertEquals(NEW,item.id()); assertEquals(originals,model.items.subList(0,2)); noOriginalWrites(model);
+			assertEquals(1,service.guardInventoryReads); assertEquals(1,service.observed.size(),"Read packets cannot inherit the mutation observer");
+			assertEquals(1,service.wire.stream().filter(p->p instanceof RezScript).count());
+			var rez=(RezScript)service.wire.stream().filter(p->p instanceof RezScript).findFirst().orElseThrow();
+			assertEquals(0,rez.bupdateblock.venabled.value); assertEquals(0,rez.binventoryblock.vgroupmask.value);
+			assertEquals(0,rez.binventoryblock.veveryonemask.value); assertEquals(0x80000,rez.binventoryblock.vnextownermask.value);
+			int rezIndex=service.wire.indexOf(rez);
+			assertEquals(3,service.wire.subList(0,rezIndex).stream().filter(p->p instanceof RequestTaskInventory).count());
+			assertTrue(service.wire.subList(0,rezIndex).stream().filter(p->p instanceof ObjectSelect).count()>3,"Lost guard reply must retry");
+			for (int i=1;i<service.wireTimes.size();i++) {
+				assertTrue(service.wireTimes.get(i)-service.wireTimes.get(i-1)>=95_000_000,"Pacing includes mutation after guard reads");
+			}
+			assertNull(service.local("beforeSend")); assertNull(service.local("sendObserver"));
+		}
+	}
+	@Test void productionFinalGuardRejectsCollisionOwnershipIdentityOrSessionChangesWithoutSendingRez() throws Exception {
+		for (String change:List.of("collision","owner","identity","session")) {
+			Service model=fixture();
+			try (WireService service=new WireService(model)) {
+				service.lateChange=change;
+				assertThrows(RuntimeException.class,service::stage);
+				assertEquals(1,service.guardInventoryReads); assertEquals(0,model.creates); assertEquals(0,model.uploads);
+				assertTrue(service.wire.stream().noneMatch(p->p instanceof RezScript));
+				assertNull(service.local("beforeSend")); noOriginalWrites(model);
+			}
+		}
+	}
+	@Test void productionCreationGuardFailureReturnsSanitizedRecoveryInsteadOfNullDiagnosticOrBlindRetry() throws Exception {
+		Service model=fixture();
+		try (WireService service=new WireService(model)) {
+			service.failGuard=true;
+			IOException failure=assertThrows(IOException.class,()->service.createExperienceTest(ROOT,ORIGINAL,EXP,NAME,SOURCE,true,true));
+			assertTrue(failure.getMessage().contains("create-pending")); assertTrue(failure.getMessage().contains("StackOverflowError"));
+			assertTrue(failure.getMessage().contains("inspect the unique test name/exact item")); assertTrue(failure.getMessage().contains("never blindly retry"));
+			assertFalse(failure.getMessage().contains(SOURCE)); assertFalse(failure.getMessage().contains(PRIVATE)); assertNull(failure.getCause());
+			assertNull(service.local("beforeSend")); assertNull(service.local("readOperation"));
+			assertEquals(0,model.creates); assertEquals(0,model.uploads); noOriginalWrites(model);
+		}
 	}
 	@Test void ambiguousLostCreationAndNonPrivateObservedPermissionsNeverUploadOrRetry() throws Exception {
 		for (int scenario=0;scenario<3;scenario++) {

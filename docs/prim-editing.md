@@ -620,6 +620,14 @@ is always downloaded, and the required full final inventory/state audit forces
 downloads for every member. The context is cleared on success/failure; no cached
 success carries into another command. Scope safety checks remain mandatory.
 
+Packet-emitting pre-send validation temporarily suspends its outer guard and
+transmission observer; nested reads keep their own identity/connection checks.
+The outer mutation is revalidated after pacing, with pacing also applied after
+its guard reads and a final read-free ownership/identity/connection gate before
+new-script submission. A creation failure, including a validation stack overflow,
+returns sanitized phase/item recovery guidance, not a null diagnostic. Inspect
+the unique name/exact item and never blindly retry an uncertain creation.
+
 One `RezScript.Enabled=false` creates a new task item. Its assigned UUID,
 creator/owner, exact name/description, private observed permissions, and stopped
 state must be verified before source upload. The existing private stopped upload

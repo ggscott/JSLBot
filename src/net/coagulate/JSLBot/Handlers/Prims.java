@@ -107,7 +107,9 @@ public class Prims extends Handler {
 	}
 	private final Map<String,TextReply> textReplies=new ConcurrentHashMap<>();
 	private final ThreadLocal<String> operationSession=new ThreadLocal<>();
-	private final ThreadLocal<Runnable> beforeSend=new ThreadLocal<>();
+	// Only validation may emit packets; the post-pacing final check must be read-free.
+	private record SendGuard(Connection connection,Runnable validation,Runnable finalCheck) {}
+	private final ThreadLocal<SendGuard> beforeSend=new ThreadLocal<>();
 	private static final class RezGroupRequest {
 		final Connection connection;
 		volatile String group;
@@ -374,10 +376,25 @@ public class Prims extends Handler {
 	}
 	private Inventory inventory() { return (Inventory)bot.getHandler("Inventory"); }
 	private void guardedSend(Connection connection,Message message,Runnable validation) {
-		connected(connection); validation.run();
-		beforeSend.set(validation);
-		try { send(connection.region(),message); }
-		finally { beforeSend.remove(); }
+		guardedSend(connection,message,validation,()->connected(connection));
+	}
+	private void guardedSend(Connection connection,Message message,Runnable validation,Runnable finalCheck) {
+		SendGuard previous=beforeSend.get(),guard=new SendGuard(connection,validation,finalCheck);
+		try {
+			validateSend(guard);
+			beforeSend.set(guard);
+			send(connection.region(),message);
+		} finally { if (previous==null) { beforeSend.remove(); } else { beforeSend.set(previous); } }
+	}
+	private void validateSend(SendGuard guard) {
+		SendGuard previous=beforeSend.get();
+		var observer=sendObserver.get();
+		beforeSend.remove(); sendObserver.remove();
+		try { connected(guard.connection()); guard.validation().run(); connected(guard.connection()); }
+		finally {
+			if (previous==null) { beforeSend.remove(); } else { beforeSend.set(previous); }
+			if (observer==null) { sendObserver.remove(); } else { sendObserver.set(observer); }
+		}
 	}
 	public void improvedInstantMessageUDPImmediate(UDPEvent event) {
 		ImprovedInstantMessage message=(ImprovedInstantMessage)event.body();
@@ -1279,6 +1296,9 @@ public class Prims extends Handler {
 			(int)(System.currentTimeMillis()/1000)),()->{
 				connected(connection); identity.check(connection); checkStoppedUploadTarget(connection,root,root);
 				if (taskList(root).stream().anyMatch(i->i.name().equals(name))) { throw new IllegalStateException("Staging name collision before send"); }
+			},()->{
+				identity.check(connection);
+				requireStoppedUploadTarget(connection,object,object,true);
 			});
 		long deadline=System.nanoTime()+refreshTimeoutMillis*1_000_000;
 		while (true) {
@@ -1386,7 +1406,7 @@ public class Prims extends Handler {
 			connected(connection);
 			return Layout.JSON.toJson(new ExperienceTestResult(root,created,name,experience,preflight.associatedName(),
 				"compiled-private-stopped-experience-verified",true,true,compiled.assetReadbackVerified(),null));
-		} catch (IOException|RuntimeException|AssertionError failure) {
+		} catch (IOException|RuntimeException|AssertionError|StackOverflowError failure) {
 			// No source, paths, compiler diagnostics, description hashes or nested exception causes escape.
 			if (phase.equals("preflight")) { throw new IOException("Experience test preflight rejected; no writes sent; "+failure.getClass().getSimpleName()); }
 			boolean barrierViolation=failure instanceof StoppedUploadFailure upload&&upload.recovery.runningState().startsWith("RUNNING");
@@ -1399,10 +1419,14 @@ public class Prims extends Handler {
 	private void checkStoppedUploadTarget(Connection connection,String rootId,String targetId) {
 		connected(connection); ObjectData root=editable(connection.region(),rootId);
 		ObjectData target=rootId.equalsIgnoreCase(targetId)?root:editable(connection.region(),targetId);
+		requireStoppedUploadTarget(connection,root,target,rootId.equalsIgnoreCase(targetId));
+	}
+	private void requireStoppedUploadTarget(Connection connection,ObjectData root,ObjectData target,boolean isRoot) {
+		connected(connection); requireEditable(connection.region(),root); requireEditable(connection.region(),target);
 		if (root.primState.parentId()!=0||root.primState.attachmentState()!=0||
 		    !root.fullProperties.owner().equalsIgnoreCase(connection.agent())||
 		    !target.fullProperties.owner().equalsIgnoreCase(connection.agent())||
-		    target.primState.parentId()!=(rootId.equalsIgnoreCase(targetId)?0:root.id.value)||target.primState.attachmentState()!=0) {
+		    target.primState.parentId()!=(isRoot?0:root.id.value)||target.primState.attachmentState()!=0) {
 			throw new IllegalArgumentException("Stopped migration upload requires an exact bot-owned Modify prim in the named standalone root");
 		}
 		connected(connection);
@@ -2794,7 +2818,15 @@ public class Prims extends Handler {
 			if (operationSession.get()!=null&&!operationSession.get().equals(bot.getSession().toUUIDString())) {
 				throw new IllegalStateException("Login session changed; operation cancelled");
 			}
-			if (beforeSend.get()!=null) { beforeSend.get().run(); }
+			SendGuard guard=beforeSend.get();
+			if (guard!=null) { validateSend(guard); }
+			left=nextSend-System.nanoTime();
+			if (left>0) { sleep(Math.max(1,(left+999999)/1_000_000)); }
+			if (bot.getRegional()!=region) { throw new IllegalStateException("Region changed; edit cancelled"); }
+			if (operationSession.get()!=null&&!operationSession.get().equals(bot.getSession().toUUIDString())) {
+				throw new IllegalStateException("Login session changed; operation cancelled");
+			}
+			if (guard!=null) { connected(guard.connection()); guard.finalCheck().run(); connected(guard.connection()); }
 			region.circuit().send(message,true,sendObserver.get());
 			nextSend=System.nanoTime()+spacingMillis*1_000_000;
 		}
