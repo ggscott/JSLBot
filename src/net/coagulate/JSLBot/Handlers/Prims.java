@@ -23,6 +23,21 @@ import net.coagulate.JSLBot.LLSD.*;
 public class Prims extends Handler {
 	private record CaptureRequest(Regional region,Capture capture) {}
 	private final Map<String,CaptureRequest> captures=new ConcurrentHashMap<>();
+	private record BindingRequest(Regional region,BindingProbe probe) {}
+	private final Map<String,BindingRequest> bindingRequests=new ConcurrentHashMap<>();
+	private record BuildRecord(int schemaVersion,String registrationId,long buildRevision,String owner,String sourceItem,
+	                           String validation,List<Integer> noExtraParameterLinks,Layout.Snapshot snapshot) {}
+	private static final class WarmBuild {
+		final Connection connection;
+		final Path journal;
+		final int rootLocal;
+		BuildRecord record;
+		String journalHash;
+		WarmBuild(Connection connection,Path journal,int rootLocal,BuildRecord record) {
+			this.connection=connection; this.journal=journal; this.rootLocal=rootLocal; this.record=record;
+		}
+	}
+	private final Map<String,WarmBuild> warmBuilds=new ConcurrentHashMap<>();
 	private record ListenerWindow(Connection connection,Capture trace,long expires) {}
 	private final Map<String,ListenerWindow> listenerWindows=new ConcurrentHashMap<>();
 	private final Object sendLock=new Object();
@@ -133,6 +148,9 @@ public class Prims extends Handler {
 			this(preview,changes,snapshot,requiredConfirmations,List.of());
 		}
 	}
+	public record BatchReceipt(String status,int baseVersion,String baseRoot,long baseCapturedAt,String validation,
+	                           String reason,List<Layout.Change> changes,List<Integer> targetsVerified,
+	                           String readback,String runtimeWarning,Layout.Snapshot snapshot) {}
 	public record RezResult(boolean preview,String uuid,String result) {}
 	private record Paused(String prim,String item) {}
 	public Prims(JSLBot bot,Configuration config) {
@@ -153,7 +171,7 @@ public class Prims extends Handler {
 		if (value<min||value>max) { throw new IllegalArgumentException(key+" must be "+min+".."+max+" ms"); }
 		return value;
 	}
-	@Override public void loggedIn() { loginStarted=System.nanoTime(); manualSelections.clear(); inventoryOffers.clear(); listenerWindows.clear(); }
+	@Override public void loggedIn() { loginStarted=System.nanoTime(); manualSelections.clear(); inventoryOffers.clear(); listenerWindows.clear(); warmBuilds.clear(); }
 	@Override public void maintenance() {
 		if (bot.quitting()) {
 			int cancelled=commandWorker.shutdownNow().size();
@@ -434,6 +452,10 @@ public class Prims extends Handler {
 			"source prim/sender masks and packet submission do not prove recipient acceptance, delivery or editable contents.");
 	}
 	public synchronized String sendInventoryChecked(String item,String recipient,int expected,boolean execute,boolean confirmSend) throws IOException {
+		return sendInventoryChecked(item,recipient,expected,execute,confirmSend,ignored->{});
+	}
+	private String sendInventoryChecked(String item,String recipient,int expected,boolean execute,boolean confirmSend,
+	                                    java.util.function.Consumer<String> beforeSubmit) throws IOException {
 		String uuid=InventoryHandoff.id(item),target=InventoryHandoff.id(recipient); Connection connection=connection();
 		if (execute) { require(confirmSend,"confirmSend"); }
 		if (expected==0||(expected&~0xe000)!=0||target.equals(connection.agent())) {
@@ -453,6 +475,7 @@ public class Prims extends Handler {
 				"Fresh inventory permissions or exact item metadata changed before submission; no offer sent."));
 		}
 		ImprovedInstantMessage packet=InventoryHandoff.offer(connection.identity(),uuid,target,fresh.type(),fresh.name(),bot.getUsername());
+		beforeSubmit.accept(packet.bmessageblock.vid.toUUIDString());
 		guardedSend(connection,packet,()->{
 			connected(connection);
 			try {
@@ -914,6 +937,12 @@ public class Prims extends Handler {
 		helperChat(event.region(),Inventory.primUUID(chat,"SourceID"),message.toString(),type.get(),true);
 	}
 	private void helperChat(Regional region,String source,String message,int type,boolean xml) {
+		if (message.startsWith("JSLBIND|")) {
+			for (BindingRequest pending:bindingRequests.values()) {
+				pending.probe().receive(source,message,pending.region()==region,type);
+			}
+			return;
+		}
 		if (message.startsWith("JSLPRIMDIAG|")) {
 			ListenerWindow window=listenerWindow(Layout.uuid(source));
 			if (window!=null) { window.trace().receiveListenerSummary(source,message,window.connection().region()==region,type); }
@@ -2305,6 +2334,11 @@ public class Prims extends Handler {
 		}
 	}
 	public synchronized String takeCopy(String selector,String folder,boolean execute) throws IOException {
+		return takeCopy(selector,folder,execute,ignored->{},(item,binding)->{});
+	}
+	private String takeCopy(String selector,String folder,boolean execute,
+	                        java.util.function.Consumer<String> beforeSubmit,
+	                        java.util.function.BiConsumer<TaskInventory.Item,String> candidate) throws IOException {
 		String uuid=Reindex.id(selector); Layout.uuid(folder);
 		if (!execute) { return "Preview: non-destructive take-copy of "+uuid+" into explicit owned agent folder "+folder+"; execute true required"; }
 		Connection connection=connection(); Inventory inventory=inventory(); LLUUID destination=new LLUUID(folder);
@@ -2317,6 +2351,7 @@ public class Prims extends Handler {
 		boolean attempted=false;
 		try (Inventory.CopyReceipt receipt=inventory.beginCopy(packet.bagentblock.vtransactionid,destination,
 		                                                     root.fullProperties.name(),root.fullProperties.description())) {
+			beforeSubmit.accept(transaction);
 			attempted=true;
 			guardedSend(connection,packet,()->{
 				ownedStandalone(connection,root,0x8000);
@@ -2324,6 +2359,7 @@ public class Prims extends Handler {
 				receipt.markSent();
 			});
 			TaskInventory.Item item=awaitInventoryReceipt(connection,inventory,receipt,destination);
+			candidate.accept(item,receipt.binding());
 			connected(connection);
 			if (resolve(connection.region(),uuid)!=root||root.id.value!=local) { throw new IOException("Original root identity not preserved"); }
 			refresh(connection.region(),List.of(root)); ownedStandalone(connection,root,0x8000);
@@ -2441,6 +2477,28 @@ public class Prims extends Handler {
 		requireAppendSupported(baseline,Layout.diff(baseline,layout).stream().filter(c->c.action().equals("add")).count());
 		return withSession(()->applyInternal(baseline,layout,options));
 	}
+	public synchronized BatchReceipt applyBatch(Layout.Snapshot baseline,LayoutBatch.Document batch,
+	                                             boolean execute,boolean pauseScripts,boolean confirmRuntime) {
+		String warning="Scripts can redraw or override these properties; capture readback does not verify runtime behavior.";
+		Layout.Document combined=null;
+		try {
+			combined=LayoutBatch.compose(baseline,batch);
+			if (execute&&!confirmRuntime) { throw new IllegalArgumentException("confirmRuntime true is required"); }
+			ApplyResult result=apply(baseline,combined,new Options(execute,false,false,pauseScripts));
+			boolean verified=execute&&!result.changes().isEmpty();
+			if (verified) { LayoutBatch.verifyUnchanged(baseline,result.snapshot(),combined); }
+			return new BatchReceipt(!execute?"preview":verified?"verified":"no-changes",baseline.version(),baseline.root(),
+				baseline.capturedAt(),verified?"full-preflight-and-readback":"none",
+				"Persistent source lineage and fresh-rez link bindings are not established; cache reuse is disabled.",
+				result.changes(),verified?result.changes().stream().map(Layout.Change::link).toList():List.of(),
+				verified?"verified":!execute?"not-executed":"not-read",warning,result.snapshot());
+		} catch (IllegalArgumentException|IllegalStateException failure) {
+			BatchReceipt receipt=new BatchReceipt("failed",baseline.version(),baseline.root(),baseline.capturedAt(),
+				"full-walk-required",failure.getMessage(),combined==null?List.of():Layout.diff(baseline,combined),
+				List.of(),"unverified; partial changes may exist",warning,null);
+			throw new IllegalStateException(Layout.JSON.toJson(receipt),failure);
+		}
+	}
 	private static void journal(Path file,Object state,boolean create) {
 		String json=new com.google.gson.GsonBuilder().serializeNulls().create().toJson(state)+"\n";
 		try {
@@ -2449,6 +2507,358 @@ public class Prims extends Handler {
 		} catch (IOException e) {
 			throw new IllegalStateException("Cannot persist migration journal "+file+"; recovery state: "+Layout.JSON.toJson(state),e);
 		}
+	}
+	public record WarmPacket(int link,List<String> properties,String outcome) {}
+	public record WarmReceipt(String status,int schemaVersion,String registrationId,long baseRevision,long buildRevision,
+	                          String root,String sourceItem,String validation,List<Integer> attempted,List<Integer> verified,
+	                          List<Layout.Change> changes,List<WarmPacket> packets,String readback,String runtimeWarning,String reason) {}
+	private static final String WARM_WARNING="Scripts can redraw or override these properties; scoped readback does not verify runtime behavior.";
+	public synchronized WarmReceipt registerWarmBuild(String selector,String runtimeState,Path file) {
+		Connection connection=connection();
+		Layout.Snapshot snapshot=captureHUD(selector,runtimeState);
+		connected(connection);
+		ObjectData root=resolve(connection.region(),snapshot.root());
+		refresh(connection.region(),List.of(root)); requireEditable(connection.region(),root);
+		if (!root.fullProperties.owner().equalsIgnoreCase(connection.agent())) { throw new IllegalStateException("Warm build requires bot ownership"); }
+		String source=root.attachmentItemId==null?null:Layout.uuid(root.attachmentItemId);
+		List<Integer> simple=snapshot.prims().stream().filter(p->resolve(connection.region(),p.uuid()).noExtraParams)
+			.map(Layout.Prim::link).toList();
+		BuildRecord record=new BuildRecord(1,UUID.randomUUID().toString(),0,connection.agent(),source,
+			"full-capture; warm-instance-only; source-lineage-unverified",simple,snapshot);
+		WarmBuild warm=new WarmBuild(connection,file,root.id.value,record);
+		List<WarmEdits.Binding> bindings=warmBindings(warm);
+		WarmEdits.checkBindings(snapshot,bindings);
+		for (int link=1;link<=snapshot.primCount();link++) {
+			if (bindings.get(link-1).faceCount()!=snapshot.byLink(link).faceCount()) {
+				throw new IllegalStateException("Face count changed during registration; full capture required");
+			}
+		}
+		journal(file,record,true);
+		warm.journalHash=warmJournalHash(file);
+		warmBuilds.put(snapshot.root(),warm);
+		return new WarmReceipt("registered",1,record.registrationId(),0,0,snapshot.root(),source,"full-capture",List.of(),
+			List.of(),List.of(),List.of(),"not-applicable",WARM_WARNING,"Persisted record is not trusted after reconnect or restart; source lineage is unverified.");
+	}
+	private ObjectData warmRoot(WarmBuild warm,boolean fresh) {
+		Connection connection=warm.connection; connected(connection);
+		Layout.Snapshot snapshot=warm.record.snapshot();
+		ObjectData root=resolve(connection.region(),snapshot.root());
+		if (root.id.value!=warm.rootLocal) { throw new IllegalStateException("Root local identity changed; full capture required"); }
+		if (fresh) { refresh(connection.region(),List.of(root)); }
+		requireEditable(connection.region(),root);
+		if (!root.fullProperties.owner().equalsIgnoreCase(connection.agent())) { throw new IllegalStateException("Root ownership changed; full capture required"); }
+		ObjectData avatar=connection.region().getObject(new LLUUID(connection.agent()));
+		int parent=snapshot.wearer()==null?0:avatar==null?-1:avatar.id.value;
+		if (root.primState.parentId()!=parent||
+		    (snapshot.wearer()!=null&&!snapshot.wearer().equalsIgnoreCase(connection.agent()))||
+		    (snapshot.wearer()!=null&&attachmentPoint(root.primState.attachmentState())!=snapshot.attachmentPoint())||
+		    (snapshot.wearer()==null&&root.primState.attachmentState()!=0)||
+		    !Objects.equals(warm.record.sourceItem(),root.attachmentItemId==null?null:Layout.uuid(root.attachmentItemId))) {
+			throw new IllegalStateException("Root attachment or source identity changed; full capture required");
+		}
+		connected(connection); return root;
+	}
+	private List<WarmEdits.Binding> warmBindings(WarmBuild warm) {
+		Connection connection=warm.connection; warmRoot(warm,true);
+		String root=warm.record.snapshot().root(),token=UUID.randomUUID().toString();
+		BindingProbe probe=new BindingProbe(root,token);
+		BindingRequest request=new BindingRequest(connection.region(),probe);
+		if (bindingRequests.putIfAbsent(root,request)!=null) { throw new IllegalStateException("Binding request already active"); }
+		try {
+			send(connection.region(),PrimPackets.helperRequest(connection.identity(),"JSLPRIM|"+token+"|bindings|"+root));
+			List<WarmEdits.Binding> result=probe.await(helperTimeoutMillis);
+			warmRoot(warm,false); return result;
+		} finally { bindingRequests.remove(root,request); }
+	}
+	private static String warmJournalHash(Path file) {
+		try {
+			java.security.MessageDigest digest=java.security.MessageDigest.getInstance("SHA-256");
+			try (var stream=Files.newInputStream(file)) {
+				byte[] buffer=new byte[8192]; int read;
+				while ((read=stream.read(buffer))!=-1) { digest.update(buffer,0,read); }
+			}
+			return HexFormat.of().formatHex(digest.digest());
+		} catch (IOException|java.security.NoSuchAlgorithmException failure) {
+			throw new IllegalStateException("Cannot verify warm build journal",failure);
+		}
+	}
+	private static void checkWarmJournal(WarmBuild warm) {
+		if (!Objects.equals(warm.journalHash,warmJournalHash(warm.journal))) {
+			throw new IllegalStateException("Warm build journal changed; full registration required");
+		}
+	}
+	private void validateHandoffBuild(VersionedHandoff.Plan plan,WarmBuild warm,long revision) {
+		if (warmBuilds.get(plan.root())!=warm||!warm.record.registrationId().equals(plan.registrationId())||
+		    warm.record.buildRevision()!=revision) {
+			throw new IllegalStateException("Registered root, registration or build revision changed; full registration required");
+		}
+		checkWarmJournal(warm);
+		if (plan.recipient().equalsIgnoreCase(warm.connection.agent())) {
+			throw new IllegalArgumentException("Handoff recipient must be another avatar");
+		}
+		inventory().requireOwnedFolder(new LLUUID(plan.folder()));
+		ObjectData root=warmRoot(warm,true);
+		ownedStandalone(warm.connection,root,0x8000);
+		WarmEdits.checkBindings(warm.record.snapshot(),warmBindings(warm));
+		Layout.Snapshot actual=captureHUD(plan.root(),warm.record.snapshot().runtimeState());
+		connected(warm.connection); checkWarmJournal(warm);
+		checkBaseline(warm.record.snapshot(),actual);
+		for (Layout.Prim prim:warm.record.snapshot().prims()) {
+			Layout.Prim current=actual.byLink(prim.link());
+			if (!Objects.equals(prim.textureEntry(),current.textureEntry())||!Objects.equals(prim.mediaUrl(),current.mediaUrl())) {
+				throw new IllegalStateException("Raw texture or media state changed at link "+prim.link()+"; full registration required");
+			}
+		}
+	}
+	public synchronized VersionedHandoff.Receipt handoffWarmBuild(VersionedHandoff.Plan plan) {
+		WarmBuild warm=warmBuilds.get(plan.root());
+		if (warm==null) {
+			throw new IllegalStateException("No warm registration for the exact root; full registration required");
+		}
+		Path file=warm.journal.resolveSibling("handoff-"+plan.id()+".jsonl");
+		long[] validatedRevision={plan.baseRevision()};
+		VersionedHandoff.Port port=new VersionedHandoff.Port() {
+			public void validate(long revision) {
+				validateHandoffBuild(plan,warm,revision); validatedRevision[0]=revision;
+			}
+			public long rename(String name,long revision) {
+				Layout.Prim root=warm.record.snapshot().byLink(1);
+				Layout.Edit update=new Layout.Edit("update",1,root.uuid(),name,null,null,null,null,null,null,null);
+				Layout.Edit expect=new Layout.Edit("update",1,root.uuid(),root.name(),null,null,null,null,null,null,null);
+				WarmReceipt result=applyWarmBuild(plan.root(),new LayoutBatch.Document(1,plan.root(),
+					List.of(new LayoutBatch.Item(expect,update))),true,true);
+				if (result.baseRevision()!=revision) { throw new IllegalStateException("Revision changed during rename"); }
+				return result.buildRevision();
+			}
+			public VersionedHandoff.Copy copy(java.util.function.Consumer<String> beforeSubmit,
+			                                    java.util.function.BiConsumer<String,String> candidate) throws IOException {
+				String json=takeCopy(plan.root(),plan.folder(),true,tx->{
+					validateHandoffBuild(plan,warm,validatedRevision[0]); beforeSubmit.accept(tx);
+				},(item,binding)->candidate.accept(item.id(),binding));
+				com.google.gson.JsonObject data=com.google.gson.JsonParser.parseString(json).getAsJsonObject();
+				if (!"copy-item-observed-original-preserved".equals(data.get("status").getAsString())) {
+					throw new IllegalStateException("Copy receipt does not identify the requested root and folder: "+json);
+				}
+				return new VersionedHandoff.Copy(data.get("item").getAsString(),data.get("transaction").getAsString(),
+					data.get("binding").getAsString(),data.get("original").getAsString(),data.get("folder").getAsString());
+			}
+			public VersionedHandoff.OfferCheck inspect(String item) throws IOException {
+				CheckedInventoryOffer result=Layout.JSON.fromJson(sendInventoryChecked(item,plan.recipient(),plan.expectedBits(),false,false),
+					CheckedInventoryOffer.class);
+				return new VersionedHandoff.OfferCheck(result.eligible(),Layout.JSON.toJsonTree(result).getAsJsonObject());
+			}
+			public VersionedHandoff.Offer offer(String item,java.util.function.Consumer<String> beforeSubmit) throws IOException {
+				CheckedInventoryOffer result=Layout.JSON.fromJson(sendInventoryChecked(item,plan.recipient(),plan.expectedBits(),true,true,tx->{
+					validateHandoffBuild(plan,warm,validatedRevision[0]);
+					beforeSubmit.accept(tx);
+				}),CheckedInventoryOffer.class);
+				return new VersionedHandoff.Offer(result.status(),result.offerTransaction(),Layout.JSON.toJson(result));
+			}
+			public void journal(VersionedHandoff.Receipt receipt,boolean create) {
+				String line=new com.google.gson.GsonBuilder().serializeNulls().create().toJson(receipt)+"\n";
+				try (var channel=java.nio.channels.FileChannel.open(file,StandardOpenOption.WRITE,StandardOpenOption.SYNC,
+						create?StandardOpenOption.CREATE_NEW:StandardOpenOption.APPEND)) {
+					var bytes=StandardCharsets.UTF_8.encode(line);
+					while (bytes.hasRemaining()) { channel.write(bytes); }
+					channel.force(true);
+				} catch (IOException failure) {
+					throw new IllegalStateException("Cannot persist handoff journal "+file+"; recovery state: "+line,failure);
+				}
+			}
+			public VersionedHandoff.Receipt previous() {
+				if (!Files.exists(file)) { return null; }
+				try {
+					List<String> lines=Files.readAllLines(file,StandardCharsets.UTF_8);
+					if (lines.isEmpty()) { throw new IllegalStateException("Handoff journal is empty"); }
+					VersionedHandoff.Receipt receipt=Layout.JSON.fromJson(lines.get(lines.size()-1),VersionedHandoff.Receipt.class);
+					if (receipt==null||!plan.id().equals(receipt.handoffId())||receipt.lastStage()==null) {
+						throw new IllegalStateException("Handoff journal identity or stage is invalid");
+					}
+					return receipt;
+				} catch (IOException|com.google.gson.JsonParseException failure) {
+					throw new IllegalStateException("Cannot read prior handoff journal "+file+": "+failure.getMessage(),failure);
+				}
+			}
+		};
+		return VersionedHandoff.run(plan,port);
+	}
+	public synchronized WarmReceipt applyWarmBuild(String root,LayoutBatch.Document batch,boolean execute,boolean confirmRuntime) {
+		String id=Layout.uuid(root); WarmBuild warm=warmBuilds.get(id);
+		if (warm==null) {
+			throw new IllegalStateException(Layout.JSON.toJson(new WarmReceipt("failed",1,null,0,0,id,null,
+				"full-capture-required",List.of(),List.of(),List.of(),List.of(),"not-executed",WARM_WARNING,
+				"No warm registration for this root; full capture/registration required")));
+		}
+		long base=warm.record.buildRevision();
+		if (!execute) {
+			Layout.Document preview=LayoutBatch.compose(warm.record.snapshot(),new LayoutBatch.Document(batch.version(),batch.root(),
+				batch.items().stream().map(i->new LayoutBatch.Item(null,i.update())).toList()));
+			if (preview.edits().stream().anyMatch(e->e.shape()!=null)) {
+				throw new IllegalArgumentException("Shape edits require full capture and hudApply");
+			}
+			return new WarmReceipt("preview",1,warm.record.registrationId(),base,base,id,warm.record.sourceItem(),
+				"not-validated",List.of(),List.of(),List.of(),List.of(),"not-executed",WARM_WARNING,"Live bindings and expectations are checked only on execution.");
+		}
+		if (!confirmRuntime) {
+			throw new IllegalStateException(Layout.JSON.toJson(new WarmReceipt("failed",1,warm.record.registrationId(),base,base,id,
+				warm.record.sourceItem(),"not-validated",List.of(),List.of(),List.of(),List.of(),"not-executed",WARM_WARNING,
+				"confirmRuntime true is required")));
+		}
+		Map<Integer,FreshPrim> reads=new HashMap<>();
+		List<WarmPacket> packetAttempts=new ArrayList<>();
+		WarmEdits.Port port=new WarmEdits.Port() {
+			public List<WarmEdits.Binding> bindings() { return warmBindings(warm); }
+			public Layout.Prim read(Layout.Prim registered,WarmEdits.Binding binding) {
+				Connection c=warm.connection; ObjectData rootObject=warmRoot(warm,false);
+				ObjectData target=resolve(c.region(),registered.uuid()); refresh(c.region(),List.of(target)); requireEditable(c.region(),target);
+				if (!target.fullProperties.owner().equalsIgnoreCase(c.agent())||
+				    target.id.value!=(int)registered.localId()||
+				    target.primState.parentId()!=(registered.link()==1?rootObject.primState.parentId():rootObject.id.value)) {
+					throw new IllegalStateException("Target identity, parent or owner changed; full capture required");
+				}
+				if (!warm.record.noExtraParameterLinks().contains(registered.link())||!target.noExtraParams) {
+					throw new IllegalStateException("Target extra parameters cannot be fingerprinted; full capture and hudApply required");
+				}
+				PrimTracking.State state=target.primState;
+				Layout.Prim prim=new Layout.Prim(registered.link(),registered.uuid(),registered.localId(),
+					target.fullProperties.name(),target.fullProperties.description(),state.position(),state.rotation(),state.scale(),
+					state.shape(),binding.faceCount(),new TextureEntry(Base64.getDecoder().decode(state.textureEntry())).faces(binding.faceCount()),
+					state.text(),state.textureEntry(),state.mediaUrl());
+				reads.put(registered.link(),new FreshPrim(target)); connected(c); return prim;
+			}
+			public void write(Layout.Edit edit,Layout.Prim current) {
+				Connection c=warm.connection; FreshPrim read=reads.get(edit.link());
+				ObjectData object=read.object();
+				List<Layout.Edit> steps=warmEditSteps(edit);
+				int[] submitted={0}; Set<Integer> observed=new HashSet<>();
+				String[] expectedTexture={null};
+				Runnable check=()->{
+					warmRoot(warm,false); read.check(c); requireEditable(c.region(),object);
+					PrimTracking.State state=object.primState;
+					if (!object.noExtraParams||state.parentId()!=(edit.link()==1?warmRoot(warm,false).primState.parentId():warm.rootLocal)||
+					    !state.shape().equals(current.shape())||!object.fullProperties.owner().equalsIgnoreCase(c.agent())) {
+						throw new IllegalStateException("Target dependencies changed after scoped read; full capture required");
+					}
+					Layout.Prim now=new Layout.Prim(current.link(),current.uuid(),current.localId(),object.fullProperties.name(),
+						object.fullProperties.description(),state.position(),state.rotation(),state.scale(),state.shape(),current.faceCount(),
+						new TextureEntry(Base64.getDecoder().decode(state.textureEntry())).faces(current.faceCount()),state.text(),
+						state.textureEntry(),state.mediaUrl());
+					for (int i=0;i<steps.size();i++) {
+						Layout.Edit step=steps.get(i);
+						Layout.Edit before=WarmEdits.expectedFields(current,step);
+						if (i>=submitted[0]) {
+							if (!matchesGuard(now,before,false)) {
+								throw new IllegalStateException("Unsubmitted property changed at link "+edit.link());
+							}
+						} else if (matchesGuard(now,step,true)) { observed.add(i); }
+						else if (observed.contains(i)||!matchesGuard(now,before,false)) {
+							throw new IllegalStateException("Submitted property changed unexpectedly at link "+edit.link());
+						}
+						if (step.faces()!=null&&!step.faces().isEmpty()) {
+							boolean old=Objects.equals(state.textureEntry(),current.textureEntry());
+							boolean expected=expectedTexture[0]!=null&&Objects.equals(state.textureEntry(),expectedTexture[0]);
+							if (!Objects.equals(state.mediaUrl(),current.mediaUrl())||
+							    (i>=submitted[0]?!old:(!old&&!expected||observed.contains(i)&&!expected))) {
+								throw new IllegalStateException("Target texture dependencies changed after scoped read");
+							}
+						}
+					}
+				};
+				for (Layout.Edit step:steps) {
+					int attempt=packetAttempts.size();
+					packetAttempts.add(new WarmPacket(edit.link(),warmPacketProperties(step),"attempted-unconfirmed"));
+					if (step.text()!=null) {
+						SendGuard previous=beforeSend.get();
+						try { beforeSend.set(new SendGuard(c,check,check)); writeText(c.region(),id,step); }
+						finally { if (previous==null) { beforeSend.remove(); } else { beforeSend.set(previous); } }
+					} else {
+						List<Message> packets=PrimPackets.edit(c.identity(),object.id.value,step,object.primState,current.faceCount());
+						if (packets.size()!=1) { throw new IllegalStateException("Unexpected warm edit packet count"); }
+						Message packet=packets.get(0);
+						if (packet instanceof ObjectImage image) {
+							expectedTexture[0]=Base64.getEncoder().encodeToString(image.bobjectdata.get(0).vtextureentry.value);
+						}
+						guardedSend(c,packet,check,check);
+					}
+					packetAttempts.set(attempt,new WarmPacket(edit.link(),warmPacketProperties(step),"submitted-unverified"));
+					submitted[0]++;
+				}
+			}
+			public void verify(Layout.Prim actual,Layout.Edit edit) { verifyEdit(actual,edit); }
+		};
+		WarmEdits.Result result=null;
+		try {
+			checkWarmJournal(warm);
+			result=withSession(()->WarmEdits.apply(warm.record.snapshot(),batch,port));
+			long revision=base+(result.changes().isEmpty()?0:1);
+			BuildRecord next=new BuildRecord(1,warm.record.registrationId(),revision,warm.record.owner(),warm.record.sourceItem(),
+				"warm-scoped-targets-verified; other properties may be stale; source-lineage-unverified",
+				warm.record.noExtraParameterLinks(),result.snapshot());
+			checkWarmJournal(warm);
+			if (revision!=base) {
+				journal(warm.journal,next,false); warm.journalHash=warmJournalHash(warm.journal); warm.record=next;
+			}
+			return new WarmReceipt(result.changes().isEmpty()?"no-changes":"verified",1,next.registrationId(),base,revision,id,next.sourceItem(),
+				"warm-instance-bindings-and-scoped-targets",result.submitted(),result.verified(),result.changes(),
+				List.copyOf(packetAttempts),result.changes().isEmpty()?"no-write":"verified",WARM_WARNING,null);
+		} catch (WarmEdits.Failure failure) {
+			warmBuilds.remove(id,warm);
+			WarmReceipt receipt=new WarmReceipt("failed",1,warm.record.registrationId(),base,base,id,warm.record.sourceItem(),
+				"warm-invalidated-full-capture-required",failure.submitted(),failure.verified(),List.of(),
+				List.copyOf(packetAttempts),"unverified",WARM_WARNING,failure.getMessage());
+			throw new IllegalStateException(Layout.JSON.toJson(receipt),failure);
+		} catch (IllegalStateException failure) {
+			warmBuilds.remove(id,warm);
+			WarmReceipt receipt=new WarmReceipt("failed",1,warm.record.registrationId(),base,base,id,warm.record.sourceItem(),
+				"warm-invalidated-full-capture-required",result==null?List.of():result.submitted(),
+				result==null?List.of():result.verified(),result==null?List.of():result.changes(),
+				List.copyOf(packetAttempts),result==null?"unverified":"verified-but-record-not-persisted",WARM_WARNING,failure.getMessage());
+			throw new IllegalStateException(Layout.JSON.toJson(receipt),failure);
+		}
+	}
+	private static boolean matchesGuard(Layout.Prim prim,Layout.Edit edit,boolean written) {
+		try {
+			verifyEdit(prim,edit);
+			if (!written) {
+				return (edit.position()==null||edit.position().equals(prim.position()))&&
+					(edit.rotation()==null||edit.rotation().equals(prim.rotation()))&&
+					(edit.scale()==null||edit.scale().equals(prim.scale()))&&
+					(edit.text()==null||edit.text().equals(prim.text()));
+			}
+			return (edit.position()==null||near(edit.position(),prim.position(),.0001))&&
+				(edit.scale()==null||near(edit.scale(),prim.scale(),.0001))&&
+				(edit.rotation()==null||nearRotationComponents(edit.rotation(),prim.rotation(),.0001));
+		}
+		catch (IllegalStateException failure) { return false; }
+	}
+	private static boolean nearRotationComponents(Layout.Rotation a,Layout.Rotation b,double epsilon) {
+		double sign=a.x()*b.x()+a.y()*b.y()+a.z()*b.z()+a.w()*b.w()<0?-1:1;
+		return Math.abs(a.x()-sign*b.x())<epsilon&&Math.abs(a.y()-sign*b.y())<epsilon&&
+			Math.abs(a.z()-sign*b.z())<epsilon&&Math.abs(a.w()-sign*b.w())<epsilon;
+	}
+	private static List<String> warmPacketProperties(Layout.Edit edit) {
+		List<String> properties=new ArrayList<>();
+		if (edit.name()!=null) { properties.add("name"); }
+		if (edit.description()!=null) { properties.add("description"); }
+		if (edit.position()!=null) { properties.add("position"); }
+		if (edit.rotation()!=null) { properties.add("rotation"); }
+		if (edit.scale()!=null) { properties.add("scale"); }
+		if (edit.faces()!=null&&!edit.faces().isEmpty()) { properties.add("faces"); }
+		if (edit.text()!=null) { properties.add("text"); }
+		return List.copyOf(properties);
+	}
+	private static List<Layout.Edit> warmEditSteps(Layout.Edit edit) {
+		List<Layout.Edit> steps=new ArrayList<>();
+		if (edit.name()!=null) { steps.add(new Layout.Edit("update",edit.link(),edit.uuid(),edit.name(),null,null,null,null,null,null,null)); }
+		if (edit.description()!=null) { steps.add(new Layout.Edit("update",edit.link(),edit.uuid(),null,edit.description(),null,null,null,null,null,null)); }
+		if (edit.position()!=null||edit.rotation()!=null||edit.scale()!=null) {
+			steps.add(new Layout.Edit("update",edit.link(),edit.uuid(),null,null,edit.position(),edit.rotation(),edit.scale(),null,null,null));
+		}
+		if (edit.faces()!=null&&!edit.faces().isEmpty()) {
+			steps.add(new Layout.Edit("update",edit.link(),edit.uuid(),null,null,null,null,null,null,edit.faces(),null));
+		}
+		if (edit.text()!=null) { steps.add(new Layout.Edit("update",edit.link(),edit.uuid(),null,null,null,null,null,null,null,edit.text())); }
+		return List.copyOf(steps);
 	}
 	private ApplyResult applyReindexed(Layout.Snapshot baseline,List<Layout.Change> changes,Options options) {
 		return operationReads(()->applyReindexedReads(baseline,changes,options));
@@ -3300,6 +3710,53 @@ public class Prims extends Handler {
 		Layout.Document patch=Layout.parse(Files.readString(Path.of(layout)),Layout.Document.class);
 		return Layout.JSON.toJson(apply(before,patch,new Options(flag(execute),flag(topology),flag(delete),flag(pause),
 		                                                     flag(reindex),migration==null?null:Path.of(migration))));
+	}
+	@CmdHelp(description="Combine compatible update patches into one full-preflight/readback apply; default preview")
+	public String hudBatchApplyCommand(CommandEvent event,@Param(name="baseline",description="Measured snapshot file") String baseline,
+	                                   @Param(name="batch",description="Batch JSON file") String batch,
+	                                   @Param(name="execute",description="Explicit true to write") String execute,
+	                                   @Param(name="pauseScripts",description="Explicit true to pause runtime scripts") String pause,
+	                                   @Param(name="confirmRuntime",description="Acknowledge scripts may override edits") String confirm) throws IOException {
+		Layout.Snapshot before=baseline(event,baseline);
+		LayoutBatch.Document document=Layout.parse(Files.readString(Path.of(batch)),LayoutBatch.Document.class);
+		return Layout.JSON.toJson(applyBatch(before,document,flag(execute),flag(pause),flag(confirm)));
+	}
+	@CmdHelp(description="Capture and register a warm owned HUD; writes a new local build journal")
+	public String hudWarmRegisterCommand(CommandEvent event,@Param(name="target",description="Exact owned HUD root") String target,
+	                                     @Param(name="state",description="Runtime state label") String state,
+	                                     @Param(name="journal",description="New local JSONL build record") String journal) {
+		localFile(event);
+		return Layout.JSON.toJson(registerWarmBuild(target,state,Path.of(Objects.requireNonNull(journal,"journal is required"))));
+	}
+	@CmdHelp(description="Apply scoped edits to a currently registered warm HUD; default preview")
+	public String hudWarmApplyCommand(CommandEvent event,@Param(name="root",description="Registered live root UUID") String root,
+	                                  @Param(name="batch",description="Local batch JSON file") String batch,
+	                                  @Param(name="execute",description="Explicit true to write") String execute,
+	                                  @Param(name="confirmRuntime",description="Acknowledge scripts can override edits") String confirm) throws IOException {
+		localFile(event);
+		LayoutBatch.Document document=Layout.parse(Files.readString(Path.of(batch)),LayoutBatch.Document.class);
+		return Layout.JSON.toJson(applyWarmBuild(root,document,flag(execute),flag(confirm)));
+	}
+	@CmdHelp(description="Preview or execute a one-shot journaled versioned take-copy and checked offer")
+	public String hudWarmHandoffCommand(CommandEvent event,
+		@Param(name="id",description="New stable handoff UUID") String id,
+		@Param(name="root",description="Exact warm registered root UUID") String root,
+		@Param(name="registration",description="Warm registration UUID") String registration,
+		@Param(name="revision",description="Expected build revision") String revision,
+		@Param(name="folder",description="Owned destination folder UUID") String folder,
+		@Param(name="target",description="Recipient avatar UUID") String target,
+		@Param(name="permissions",description="Required recipient modify,copy,transfer bits") String permissions,
+		@Param(name="rename",description="Optional explicitly requested working-root name") String rename,
+		@Param(name="execute",description="Explicit true to execute") String execute,
+		@Param(name="confirmCopy",description="Explicit true to take one copy") String confirmCopy,
+		@Param(name="confirmSend",description="Explicit true to submit one checked offer") String confirmSend,
+		@Param(name="confirmRename",description="Explicit true to rename the working root") String confirmRename,
+		@Param(name="confirmRuntime",description="Acknowledge scripts may override renamed properties") String confirmRuntime) {
+		localFile(event);
+		var plan=new VersionedHandoff.Plan(id,root,registration,Long.parseLong(Objects.requireNonNull(revision,"revision required")),
+			folder,target,InventoryHandoff.recipientBits(permissions),rename,flag(execute),flag(confirmCopy),flag(confirmSend),
+			flag(confirmRename),flag(confirmRuntime));
+		return Layout.JSON.toJson(handoffWarmBuild(plan));
 	}
 	@CmdHelp(description="Preview/set prim properties from an update patch; face/text changes require baseline")
 	public String primSetCommand(CommandEvent event,@Param(name="target",description="Prim selector") String target,

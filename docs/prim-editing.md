@@ -141,6 +141,40 @@ Typed prim APIs are `addNextOwner(root, bits, execute, confirmPermissions)` and
 No new credentials or configuration are introduced; keep `Inventory`, `Objects`,
 `Prims` and normal command authorization enabled.
 
+### One-shot versioned warm-build handoff
+
+For a currently registered **rezzed, unattached** owned root, use a new UUID
+for each handoff. The registration UUID and build revision come from the warm
+registration/apply receipt; the build revision is not the JSON schema version.
+
+```text
+hudWarmHandoff id <new-handoff-UUID> root <root-UUID> registration <registration-UUID> revision <build-revision> folder <owned-folder-UUID> target <recipient-UUID> permissions modify,copy,transfer
+hudWarmHandoff id <new-handoff-UUID> root <root-UUID> registration <registration-UUID> revision <build-revision> folder <owned-folder-UUID> target <recipient-UUID> permissions modify,copy,transfer execute true confirmCopy true confirmSend true
+```
+
+The default is preview; it does not create a journal or perform live checks.
+Execution requires both confirmations, revalidates the exact warm registration
+and full recorded layout, takes one non-destructive copy, checks the actual
+copied item's current permissions and submits at most one checked offer.
+It does not rename anything by default. To rename the **working root** before
+copying, explicitly supply `rename "new name" confirmRename true confirmRuntime
+true`; this is an actual working-copy edit and may advance the build revision.
+Scripts can redraw or override prim properties.
+
+The append-only `handoff-<handoff-UUID>.jsonl` beside the warm build journal
+records intent and transaction IDs before copy and offer submission, plus any
+observed item and permission evidence. Reusing the ID in that journal directory
+never retries; it reports the last journaled state. This is not a global ID
+registry across different journal directories. Timeouts and lost acknowledgements are uncertain:
+inspect the reported item/transactions and reconcile manually before deciding
+on any new handoff ID. If the copied item is observed only through the
+exclusive-folder-arrival fallback rather than the copy transaction, the wrapper
+stops before offering. A receipt proves source-revision provenance and a
+transaction-correlated inventory copy, not that complete copied asset contents
+match the recorded layout, that scripts are editable, or that the recipient
+accepted or received the offer. Cold-start/fresh-rez records require a new
+registration; they are not trusted as warm bindings.
+
 ### Inspect inventory candidates without edit permission
 
 ```text
@@ -471,6 +505,50 @@ hudApply baseline "C:\hud\expanded.json" layout "C:\hud\layout.json" execute tru
 ```
 
 Direct geometry/name/description patches can use `primSet target <UUID> file "C:\hud\patch.json" execute true`. Face/text patches need the measured `baseline` parameter, or `hudApply`. Separate shape changes from face edits and recapture first, because shape changes can change the face count. `primSet` also accepts compact inline `patch` JSON for authorized non-file callers.
+
+`hudBatchApply baseline "C:\hud\expanded.json" batch "C:\hud\batch.json"` previews a
+batch; add `execute true confirmRuntime true` to execute. The batch is
+`{"version":1,"root":"<captured root UUID>","items":[{"expect":<optional update patch>,"update":<update patch>}]}`.
+Each patch uses the same link/UUID and fields as a layout update. Expectations compare
+against the supplied baseline, not preceding batch items. Compatible patches on the
+same link are combined; conflicting field values are rejected. This lets several
+iterations share one full preflight and one full readback rather than applying each
+separately. Requested fields are verified using `hudApply`; unrequested measured
+properties are also checked for drift. Scripts may redraw or override edits, including
+after readback or resumption: confirmation acknowledges this, not runtime correctness.
+
+The JSON receipt reports the baseline, changes, verified targets, readback and
+validation mode. Preview and no-change results are not fresh validation. Failures
+include a JSON receipt in the exception; inspect before retrying because partial writes
+may exist. Structural changes must use `hudApply`. This full-walk path does not use a
+build cache or fresh-rez rebinding: current snapshots do not establish inventory asset lineage
+or prove a new link-number mapping. A different root/UUID or stale baseline requires a
+new full capture. Inventory copy and checked-offer confirmations remain separate.
+
+For repeated updates on the **same connected instance**, `hudWarmRegister target
+<root-UUID> journal "C:\hud\build.jsonl"` performs a full capture and creates a new
+local append-only build record. The root helper must explicitly be updated to a
+version supporting the `bindings` request; registration does not install or modify it.
+`hudWarmApply root <root-UUID> batch "C:\hud\batch.json"` previews; add `execute true
+confirmRuntime true` to execute. The batch format is the same as `hudBatchApply`.
+Execution reads a fresh compact UUID/link/face-count map, refreshes the root and only
+the targets, checks requested old values and any explicit expectations, then verifies
+the targets and a second map. It does not enumerate task inventories. Shape and
+topology edits, and targets with extra parameters that cannot be fingerprinted,
+require the full `hudApply` path. No scripts are paused; the required
+confirmation acknowledges that scripts may override edits.
+
+The journal distinguishes schema version from build revision. Its snapshot is a
+composite after scoped edits, not a fresh whole-HUD capture; its source item is present
+only when actually observed and does not establish source-asset lineage. Journals
+are not loaded as live authority: reconnect, restart, region or root identity changes,
+binding drift, failed validation, and uncertain writes require a new full registration.
+Concurrent external edits are not atomic with the checks and must be avoided. Receipts
+record attempted and verified links and per-packet properties. `attempted-unconfirmed`
+may mean no packet was sent; `submitted-unverified` is not simulator acceptance.
+For multi-packet edits the guards accept only the old or requested values for a
+previously submitted field, and reject a return to the old value once the requested
+value has been observed. On any failure inspect before retrying.
 
 Direct `primSet` preview resolves the target and checks any patch UUID against it
 without writing; it therefore requires a connected bot and an unambiguous target.

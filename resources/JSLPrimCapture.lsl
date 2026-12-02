@@ -171,7 +171,7 @@ default {
             return;
         }
         string action = llList2String(fields, 2);
-        if (action != "probe" && action != "capture" && action != "text") {
+        if (action != "probe" && action != "capture" && action != "text" && action != "bindings") {
             if (diagnostic) rejectedAction = boundedIncrement(rejectedAction);
             requestDiagnostic(token, "reject_action", correlate);
             return;
@@ -180,6 +180,24 @@ default {
         requestDiagnostic(token, "accepted", correlate);
         if (action == "probe") {
             sendMetadata(token, "meta");
+            return;
+        }
+        if (action == "bindings") {
+            integer n = llGetNumberOfPrims();
+            list bindings = [];
+            integer i;
+            for (i = 1; i <= n; ++i) {
+                integer queryLink = i;
+                if (llGetLinkNumber() == 0) queryLink = LINK_THIS;
+                bindings += [(string)linkKey(i) + ":" + (string)llGetLinkNumberOfSides(queryLink)];
+            }
+            string data = llDumpList2String(bindings, ",");
+            integer size = 500;
+            integer parts = (llStringLength(data) + size - 1) / size;
+            for (i = 0; i < parts; ++i) {
+                privateReply("JSLBIND|" + token + "|" + (string)i + "|" + (string)parts + "|" +
+                    llGetSubString(data, i * size, (i + 1) * size - 1));
+            }
             return;
         }
         if (action == "text") {
