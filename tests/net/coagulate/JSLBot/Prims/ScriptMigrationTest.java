@@ -29,9 +29,9 @@ class ScriptMigrationTest {
 		List<TaskInventory.Item> folder=new ArrayList<>();
 		List<ScriptMigration.Recovery> journal=new ArrayList<>();
 		List<String> events=new ArrayList<>();
-		int copies,stages,compiles,removes,renames,scopeReads;
+		int copies,stages,compiles,removes,renames,scopeReads,geometryReads,expectedCount=2,failGeometryAt;
 		boolean noCopy,lostBackup,ambiguousBackup,changedPermissions,compileFail,lostStage,removeLost,renameLost,scopeDrift,journalFail;
-		boolean backupAssetDrift;
+		boolean backupAssetDrift,geometryDrift,driftDuringCompile,driftDuringRename,failFinalScope;
 		int initialPrivacy=-1,privacyDrift;
 		TaskInventory.Item asset(TaskInventory.Item i,String asset) {
 			return new TaskInventory.Item(i.id(),i.parent(),asset,i.creator(),i.owner(),i.group(),i.baseMask(),i.ownerMask(),
@@ -57,7 +57,14 @@ class ScriptMigrationTest {
 			}
 			return new TreeMap<>(scope);
 		}
-		public void geometry() { events.add("geometry-unchanged"); }
+		public Map<String,TaskInventory.Item> finalScope() {
+			if (failFinalScope) { throw new IllegalStateException("Final startup barrier changed"); }
+			return scope();
+		}
+		public void geometry() {
+			geometryReads++; events.add("geometry-unchanged");
+			if (geometryDrift||geometryReads==failGeometryAt) { throw new IllegalStateException("Geometry changed"); }
+		}
 		public void createFolder(String parent,String folder,String name) { events.add("create-folder"); }
 		public List<TaskInventory.Item> folder(String id) { return List.copyOf(folder); }
 		public void copy(String original,String folderId) {
@@ -70,7 +77,7 @@ class ScriptMigrationTest {
 			if (ambiguousBackup) { folder.add(ScriptMigrationTest.copy(old,id(8000+copies),folderId,old.name(),old.description(),old.ownerMask())); }
 		}
 		public TaskInventory.Item stage(String name) throws IOException {
-			events.add("stage-stopped"); assertEquals(2,copies); assertEquals(0,removes); stages++;
+			events.add("stage-stopped"); assertEquals(expectedCount,copies); assertEquals(0,removes); stages++;
 			TaskInventory.Item staged=privacy(item(id(9000+stages),id(1),name,0xe000,"staging"),initialPrivacy);
 			scope.put(key(staged.id()),staged);
 			if (lostStage) { throw new IOException("stage response lost"); }
@@ -78,6 +85,7 @@ class ScriptMigrationTest {
 		}
 		public String compile(String item,byte[] source) throws IOException {
 			events.add("compile-stopped"); compiles++; assertEquals(0,removes);
+			if (driftDuringCompile) { geometryDrift=true; }
 			if (backupAssetDrift) { folder.set(0,asset(folder.get(0),id(19000))); }
 			if (compileFail) { throw new IOException("private-source-text configuration-secret"); }
 			if (privacyDrift==1) { scope.put(key(item),privacy(scope.get(key(item)),0)); }
@@ -96,12 +104,13 @@ class ScriptMigrationTest {
 			return scope.get(key(item.id()));
 		}
 		public void remove(String item) {
-			events.add("remove-backed-original"); assertEquals(2,copies); assertEquals(2,compiles); removes++;
+			events.add("remove-backed-original"); assertEquals(expectedCount,copies); assertEquals(expectedCount,compiles); removes++;
 			if (!removeLost) { scope.remove(key(item)); }
 		}
 		public void rename(TaskInventory.Item staged,String asset,String name,String description) {
 			events.add("install-stopped"); renames++;
 			if (!renameLost) { scope.put(key(staged.id()),ScriptMigrationTest.copy(staged,staged.id(),staged.parent(),name,description,staged.ownerMask())); }
+			if (driftDuringRename) { geometryDrift=true; }
 			if (privacyDrift==2) { scope.put(key(staged.id()),privacy(scope.get(key(staged.id())),2)); }
 		}
 		public void journal(ScriptMigration.Recovery state,boolean create) throws IOException {
@@ -122,6 +131,7 @@ class ScriptMigrationTest {
 	@Test void copyProtectedOriginalsCompileAllStagesThenInstallStoppedAndPreserveEveryUnmentionedItem() throws Exception {
 		Sim sim=new Sim(); var result=run(sim);
 		assertTrue(result.complete()); assertEquals(2,sim.copies); assertEquals(2,sim.compiles); assertEquals(2,sim.removes);
+		assertEquals(6,sim.geometryReads,"Two-script batch formerly required eight complete captures");
 		assertEquals(18,sim.scopeReads,"Previously 22: reuse the same freshly verified copy/install scope, never across a mutation");
 		assertTrue(sim.events.lastIndexOf("compile-stopped")<sim.events.indexOf("remove-backed-original"));
 		for (var c:result.replacements()) {
@@ -135,6 +145,40 @@ class ScriptMigrationTest {
 		String json=Layout.JSON.toJson(result);
 		assertFalse(json.contains("configuration-secret")); assertFalse(json.contains("approved source"));
 		assertFalse(result.limitations().isEmpty(),"Zero asset identities must be explicitly unknown");
+	}
+	@Test void singleScriptUsesFourCompleteGeometryChecksInsteadOfFive() throws Exception {
+		Sim sim=new Sim(); sim.expectedCount=1;
+		var two=plan(); var one=new ScriptMigration.Plan(two.root(),two.baselineSha256(),List.of(two.entries().get(0)),two.experience(),0);
+		byte[] source="approved source".getBytes(StandardCharsets.UTF_8);
+		assertTrue(ScriptMigration.run(one,id(3),ScriptMigration.previewHash(one,id(3)),
+			Map.of(id(1001),source),sim,10).complete());
+		assertEquals(4,sim.geometryReads); assertEquals(1,sim.removes);
+	}
+	@Test void geometryDriftDuringStagingStopsBeforeRemovalAndKeepsBackupsAndJournal() {
+		Sim sim=new Sim(); sim.driftDuringCompile=true;
+		assertThrows(IOException.class,()->run(sim));
+		assertEquals(2,sim.compiles); assertEquals(0,sim.removes); assertEquals(2,sim.geometryReads);
+		assertEquals(2,sim.folder.size()); assertTrue(sim.scope.keySet().containsAll(sim.original.keySet()));
+		assertFalse(sim.journal.get(sim.journal.size()-1).complete());
+	}
+	@Test void geometryDriftAfterAnInstallStopsBeforeTheNextRemoval() {
+		Sim sim=new Sim(); sim.driftDuringRename=true;
+		assertThrows(IOException.class,()->run(sim));
+		assertEquals(1,sim.removes); assertEquals(1,sim.renames); assertEquals(3,sim.geometryReads);
+		assertTrue(sim.scope.containsKey(sim.key(id(1002)))); assertEquals(2,sim.folder.size());
+		assertFalse(sim.journal.get(sim.journal.size()-1).complete());
+	}
+	@Test void finalStartupBarrierFailureCannotReportCompletion() {
+		Sim sim=new Sim(); sim.failFinalScope=true;
+		assertThrows(IOException.class,()->run(sim));
+		assertEquals(2,sim.removes); assertEquals(2,sim.renames); assertEquals(2,sim.folder.size());
+		assertFalse(sim.journal.get(sim.journal.size()-1).complete());
+	}
+	@Test void finalLayoutFailureCannotReportCompletion() {
+		Sim sim=new Sim(); sim.failGeometryAt=6;
+		assertThrows(IOException.class,()->run(sim));
+		assertEquals(6,sim.geometryReads); assertEquals(2,sim.removes); assertEquals(2,sim.folder.size());
+		assertFalse(sim.journal.get(sim.journal.size()-1).complete());
 	}
 	@Test void noCopyOrWrongPreviewCannotCreateFolderOrMutateAnyTaskItem() {
 		Sim sim=new Sim(); sim.noCopy=true;

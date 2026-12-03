@@ -41,6 +41,7 @@ class HelperInstallTest {
 				if (createReply) { items.add(script(SCRIPT,"JSLPrimCapture",newMask)); }
 				if (changeSessionOnCreate) { client.session=LLUUID.random(); }
 			} else if (message instanceof GetScriptRunning query) {
+				scriptQuerySent(query);
 				sent.add(message);
 				if (!stateReply) { return; }
 				Regional from=replyRegion==null?region:replyRegion;

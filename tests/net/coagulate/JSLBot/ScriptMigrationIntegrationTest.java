@@ -44,9 +44,9 @@ class ScriptMigrationIntegrationTest {
 		String runningItem;
 		int permissionDrift;
 		int stagedStateReads;
-		int associations,authorizationReads,withdrawAt;
+		int associations,authorizationReads,withdrawAt,failCaptureAt;
 		int rootReads,childReads;
-		boolean fast,delayReadbacks;
+		boolean fast,delayReadbacks,violateStartupAfterLastInstall,driftAfterCompileScope;
 		List<TaskInventory.Item> delayed;
 		boolean wrongCompiledExperience,wrongInstalledExperience,denyAuthorization,capNextOwner,missingAssociation,unboundAssociation;
 		TaskInventory.Item broaden(TaskInventory.Item item,boolean nextOwner) {
@@ -73,7 +73,14 @@ class ScriptMigrationIntegrationTest {
 				(installed&&wrongInstalledExperience||!installed&&wrongCompiledExperience)?ROOT:EXPERIENCE);
 		}
 		@Override public Capture.Meta probeHelper(String root) { return new Capture.Meta(ROOT,HudReadTest.WEARER,0,2); }
-		@Override public Layout.Snapshot captureHUD(String selector,String runtime) { captures++; return baseline; }
+		@Override public Layout.Snapshot captureHUD(String selector,String runtime) {
+			captures++;
+			if (captures==failCaptureAt) { throw new IllegalStateException("Synthetic layout drift"); }
+			if (violateStartupAfterLastInstall&&captures==5) {
+				runningItem=items.stream().filter(item->item.name().equals("HUD")).findFirst().orElseThrow().id();
+			}
+			return baseline;
+		}
 		@Override public List<TaskInventory.Item> taskList(String selector) {
 			if (selector.equalsIgnoreCase(ROOT)) { rootReads++; } else { childReads++; }
 			if (selector.equalsIgnoreCase(ROOT)&&delayed!=null) {
@@ -89,6 +96,17 @@ class ScriptMigrationIntegrationTest {
 				}
 			}
 			return id.equalsIgnoreCase(HELPER)||id.equalsIgnoreCase(runningItem);
+		}
+		@Override protected Map<String,Boolean> scriptRunningBatch(Map<String,TaskInventory.Item> scripts) {
+			Map<String,Boolean> states=super.scriptRunningBatch(scripts);
+			if (driftAfterCompileScope&&events.contains("stage")&&!events.contains("compile")) {
+				driftAfterCompileScope=false;
+				int index=0;
+				while (!items.get(index).id().equalsIgnoreCase(HELPER)) { index++; }
+				var helper=items.get(index);
+				items.set(index,copy(helper,helper.id(),helper.parent(),helper.name(),"changed helper",helper.asset()));
+			}
+			return states;
 		}
 		@Override protected void send(Regional region,Message packet) {
 			if (packet instanceof RequestMultipleObjects refresh) {
@@ -330,15 +348,49 @@ class ScriptMigrationIntegrationTest {
 	@Test void actualBackendCopiesProtectedItemsCompilesEveryNewItemAndRenamesWithoutStartingOrChangingUnmentionedScripts() throws Exception {
 		var s=fixture(); var unchanged=List.copyOf(s.items.subList(2,s.items.size())); var children=List.copyOf(s.children);
 		var m=manifest(s); Path journal=files.resolve("success.jsonl");
-		var result=Layout.JSON.fromJson(s.migrateScripts(m,InventoryHandoffTest.FOLDER,true,true,digest(s,m),journal),ScriptMigration.Recovery.class);
+		String json=s.migrateScripts(m,InventoryHandoffTest.FOLDER,true,true,digest(s,m),journal);
+		var result=Layout.parse(json,ScriptMigration.Recovery.class);
+		var legacy=Layout.JSON.fromJson(json,com.google.gson.JsonObject.class); legacy.remove("performance");
+		assertNull(Layout.parse(Layout.JSON.toJson(legacy),ScriptMigration.Recovery.class).performance());
 		assertTrue(result.complete()); assertEquals(2,result.replacements().size()); assertEquals(unchanged,s.items.subList(0,3));
 		assertTrue(result.replacements().stream().allMatch(ScriptMigration.Replacement::assetReadbackVerified));
-		assertEquals(children,s.children); assertEquals(2,s.folder.backups.size()); assertTrue(s.captures>0);
+		assertEquals(children,s.children); assertEquals(2,s.folder.backups.size());
+		assertEquals(6,s.captures,"Two-script batch formerly required eight complete captures");
+		assertNotNull(result.performance());
+		assertEquals(6L,result.performance().requests().get("fullCaptures"));
+		assertEquals(22L,result.performance().requests().get("scopeReads"),
+			"Reuse the outer verified scope instead of two redundant nested scope reads");
+		assertTrue(result.performance().stageElapsedMillis().containsKey("preflight"));
 		assertEquals(List.of("folder","copy","copy","stage","compile","stage","compile","remove","rename","remove","rename"),s.events);
 		assertTrue(s.items.stream().anyMatch(i->i.name().equals("HUD")&&i.description().equals(DESCRIPTION)&&!i.id().equalsIgnoreCase(HUD)));
 		assertTrue(s.sent.stream().noneMatch(p->p instanceof SetScriptRunning||p instanceof ScriptReset||p instanceof ObjectAdd||
 			p instanceof MultipleObjectUpdate||p instanceof ObjectLink));
 		assertFalse(Files.readString(journal).contains(DESCRIPTION)); assertFalse(Layout.JSON.toJson(result).contains(SOURCE));
+	}
+	@Test void stagingLayoutDriftStopsBeforeAnyOriginalRemovalWithBothBackupsRecoverable() throws Exception {
+		var s=fixture(); s.failCaptureAt=2; var m=manifest(s); Path journal=files.resolve("staging-layout-drift.jsonl");
+		assertThrows(Exception.class,()->s.migrateScripts(m,InventoryHandoffTest.FOLDER,true,true,digest(s,m),journal));
+		assertEquals(2,s.compilations); assertEquals(2,s.captures); assertFalse(s.events.contains("remove"));
+		assertEquals(2,s.folder.backups.size()); assertTrue(s.items.stream().anyMatch(i->i.id().equalsIgnoreCase(HUD)));
+		assertTrue(s.items.stream().anyMatch(i->i.id().equalsIgnoreCase(STATE)));
+		var lines=Files.readAllLines(journal);
+		var last=Layout.JSON.fromJson(lines.get(lines.size()-1),ScriptMigration.Recovery.class);
+		assertFalse(last.complete()); assertEquals(2,last.replacements().size());
+		assertEquals(2L,last.performance().requests().get("fullCaptures"));
+		assertTrue(last.replacements().stream().allMatch(item->item.staged()!=null&&item.compiledExperienceVerified()));
+	}
+	@Test void finalLayoutAndStartupFailuresRemainIncompleteAfterBothInstallations() throws Exception {
+		for (boolean startup:new boolean[]{false,true}) {
+			var s=fixture(); s.failCaptureAt=startup?0:6; s.violateStartupAfterLastInstall=startup;
+			var m=manifest(s); Path journal=files.resolve("final-barrier-"+startup+".jsonl");
+			assertThrows(Exception.class,()->s.migrateScripts(m,InventoryHandoffTest.FOLDER,true,true,digest(s,m),journal));
+			assertEquals(2,s.events.stream().filter("remove"::equals).count());
+			assertEquals(2,s.events.stream().filter("rename"::equals).count()); assertEquals(2,s.folder.backups.size());
+			var lines=Files.readAllLines(journal);
+			var last=Layout.JSON.fromJson(lines.get(lines.size()-1),ScriptMigration.Recovery.class);
+			assertFalse(last.complete()); assertEquals(2,last.replacements().size());
+			assertEquals(startup?5:6,s.captures);
+		}
 	}
 	@Test void secondCompileFailureOrHelperDriftKeepsOriginalsAndBackupsAndLeaksNoCompilerText() throws Exception {
 		for (boolean drift:new boolean[]{false,true}) {
@@ -349,6 +401,16 @@ class ScriptMigrationIntegrationTest {
 			assertEquals(2,s.folder.backups.size()); assertFalse(error.getMessage().contains(SOURCE)); assertNull(error.getCause());
 			assertFalse(Files.readString(journal).contains(DESCRIPTION));
 		}
+	}
+	@Test void driftAfterVerifiedCompileScopeStopsBeforeUploadAndPreservesBackups() throws Exception {
+		var s=fixture(); s.driftAfterCompileScope=true; var m=manifest(s); Path journal=files.resolve("presend-drift.jsonl");
+		assertThrows(Exception.class,()->s.migrateScripts(m,InventoryHandoffTest.FOLDER,true,true,digest(s,m),journal));
+		assertEquals(0,s.compilations); assertFalse(s.events.contains("remove")); assertEquals(2,s.folder.backups.size());
+		var lines=Files.readAllLines(journal);
+		var recovery=Layout.parse(lines.get(lines.size()-1),ScriptMigration.Recovery.class);
+		assertFalse(recovery.complete()); assertNotNull(recovery.compilationFailure());
+		assertEquals("upload-pending",recovery.compilationFailure().phase());
+		assertTrue(s.items.stream().anyMatch(i->i.id().equalsIgnoreCase(HUD)));
 	}
 	@Test void lostCopyResponseCannotStageCompileRemoveOrRetry() throws Exception {
 		var s=fixture(); s.lostCopy=true; var m=manifest(s);

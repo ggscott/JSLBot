@@ -41,10 +41,20 @@ public final class ScriptMigration {
 			super("Stopped compilation/readback failed"); this.observation=observation;
 		}
 	}
+	public record Performance(long elapsedMillis,Map<String,Long> stageElapsedMillis,long scopeMillis,
+	                          long captureMillis,Map<String,Long> requests) {}
 	public record Recovery(String phase,String root,String baselineSha256,String previewHash,String backupFolder,
 	                       Map<String,Identity> originalItems,List<Replacement> replacements,boolean complete,
 	                       List<String> limitations,String errorCode,List<Identity> unverifiedCandidates,
-	                       CompilationObservation compilationFailure,String experience,int nextOwnerBits) {}
+	                       CompilationObservation compilationFailure,String experience,int nextOwnerBits,Performance performance) {
+		public Recovery(String phase,String root,String baselineSha256,String previewHash,String backupFolder,
+		                Map<String,Identity> originalItems,List<Replacement> replacements,boolean complete,
+		                List<String> limitations,String errorCode,List<Identity> unverifiedCandidates,
+		                CompilationObservation compilationFailure,String experience,int nextOwnerBits) {
+			this(phase,root,baselineSha256,previewHash,backupFolder,originalItems,replacements,complete,limitations,
+				errorCode,unverifiedCandidates,compilationFailure,experience,nextOwnerBits,null);
+		}
+	}
 	public static final class ObservationFailure extends IllegalStateException {
 		private final List<Identity> candidates;
 		public ObservationFailure(String message,List<TaskInventory.Item> observed) {
@@ -61,6 +71,9 @@ public final class ScriptMigration {
 		void copy(String original,String folder) throws Exception;
 		TaskInventory.Item stage(String name) throws Exception;
 		String compile(String item,byte[] source) throws Exception;
+		default String compile(String item,byte[] source,Map<String,TaskInventory.Item> verifiedScope) throws Exception {
+			return compile(item,source);
+		}
 		String association(String item) throws Exception;
 		void remove(String item) throws Exception;
 		void rename(TaskInventory.Item item,String compiledAsset,String name,String description) throws Exception;
@@ -174,8 +187,9 @@ public final class ScriptMigration {
 				requirePrivateItem(staged,backend.agent());
 				expected.put(key,staged); changes.set(i,new Replacement(c.original(),c.name(),c.sourceSha256(),c.backup(),c.backupAsset(),identity(staged),null,false,false,false,false,null,null));
 				phase="compile-pending:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
-				verifyScope(expected,backend.scope());
-				String asset=Reindex.id(backend.compile(staged.id(),sources.get(c.original())));
+				Map<String,TaskInventory.Item> compileScope=backend.scope();
+				verifyScope(expected,compileScope);
+				String asset=Reindex.id(backend.compile(staged.id(),sources.get(c.original()),compileScope));
 				if (!visibleAsset(asset)) { throw new IllegalStateException("Missing simulator compiled asset acknowledgement"); }
 				staged=item(backend.scope(),plan.root(),staged.id());
 				requirePrivateItem(staged,backend.agent());
@@ -185,8 +199,9 @@ public final class ScriptMigration {
 				phase="compiled-experience-readback:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
 				if (!plan.experience().equals(Reindex.id(backend.association(staged.id())))) { throw new IllegalStateException("Compiled Experience association mismatch"); }
 				expected.put(key,staged); changes.set(i,new Replacement(c.original(),c.name(),c.sourceSha256(),c.backup(),c.backupAsset(),identity(staged),asset,visibleAsset(staged.asset()),false,true,false,null,null));
-				backend.geometry(); phase="staged-compiled-stopped:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
+				phase="staged-compiled-stopped:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
 			}
+			// Stages remain stopped; the first removal is gated by a fresh full geometry check.
 			for (int i=0;i<changes.size();i++) {
 				Replacement c=changes.get(i); verifyBackups(changes,backend.folder(folder));
 				verifyScope(expected,backend.scope()); backend.geometry();

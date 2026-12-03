@@ -42,16 +42,41 @@ public class Prims extends Handler {
 	}
 	private record ReadBatch(Connection connection,Map<String,FreshPrim> prims) {}
 	private record InventoryRead(FreshPrim prim,short serial,List<TaskInventory.Item> items) {}
+	private static final class MigrationMetrics {
+		final long start=System.nanoTime();
+		long phaseStart=start,scopeNanos,captureNanos;
+		String phase="preflight";
+		final Map<String,Long> phases=new TreeMap<>(),counts=new TreeMap<>();
+		void count(String name) { counts.merge(name,1L,Long::sum); }
+		void phase(String next) {
+			long now=System.nanoTime(); phases.merge(phase,now-phaseStart,Long::sum);
+			phase=next.split(":",2)[0]; phaseStart=now;
+		}
+		Map<String,Object> snapshot() {
+			long now=System.nanoTime();
+			Map<String,Long> elapsed=new TreeMap<>(phases);
+			elapsed.merge(phase,now-phaseStart,Long::sum);
+			elapsed.replaceAll((key,value)->value/1_000_000);
+			return Map.of("elapsedMillis",(now-start)/1_000_000,"stageElapsedMillis",elapsed,
+				"scopeMillis",scopeNanos/1_000_000,"captureMillis",captureNanos/1_000_000,
+				"requests",new TreeMap<>(counts));
+		}
+	}
 	private static final class ReadOperation {
 		final Connection connection;
 		final Map<String,InventoryRead> inventories=new HashMap<>();
 		ReadBatch batch,capturedBatch;
 		Layout.Snapshot captured;
 		String mutableInventoryRoot;
+		MigrationMetrics metrics;
 		boolean forceInventory;
 		ReadOperation(Connection connection) { this.connection=connection; }
 	}
 	private final ThreadLocal<ReadOperation> readOperation=new ThreadLocal<>();
+	private void countMigration(String name) {
+		ReadOperation operation=readOperation.get();
+		if (operation!=null&&operation.metrics!=null) { operation.metrics.count(name); }
+	}
 	private final long spacingMillis;
 	private final long captureTimeoutMillis;
 	private final long refreshTimeoutMillis,helperTimeoutMillis,discoveryTimeoutMillis;
@@ -93,8 +118,22 @@ public class Prims extends Handler {
 	private static final class ScriptReply {
 		final Connection connection;
 		final FreshPrim prim;
+		volatile boolean requested;
+		volatile long requestedAt,receivedAt;
 		volatile Boolean running;
+		volatile boolean conflicting;
 		ScriptReply(Connection connection,ObjectData object) { this.connection=connection; prim=new FreshPrim(object); }
+		synchronized void receive(boolean value) {
+			if (running!=null&&running!=value) { conflicting=true; }
+			else {
+				if (running==null) { receivedAt=System.nanoTime(); }
+				running=value;
+			}
+		}
+		void check(Connection connection) {
+			prim.check(connection);
+			if (conflicting) { throw new IllegalStateException("Conflicting script running replies; state is unknown"); }
+		}
 	}
 	private final Map<String,TaskRequest> taskRequests=new ConcurrentHashMap<>();
 	private final Map<Long,Download> downloads=new ConcurrentHashMap<>();
@@ -965,7 +1004,7 @@ public class Prims extends Handler {
 				xfer.bxferid.vdeleteoncompletion=PrimPackets.bool(true); xfer.bxferid.vusebigpackets=PrimPackets.bool(false);
 				xfer.bxferid.vvfiletype.value=-1;
 				requireTaskCurrent(pending);
-				send(region,xfer);
+				countMigration("taskInventoryTransfers"); send(region,xfer);
 				byte[] data=transfer.await(30000);
 				requireTaskCurrent(pending);
 				List<TaskInventory.Item> items=TaskInventory.parse(PrimTracking.string(data));
@@ -999,7 +1038,7 @@ public class Prims extends Handler {
 				request.bagentdata.vsessionid=new LLUUID(pending.connection.session());
 				request.binventorydata.vlocalid=new U32(pending.local);
 				pending.requested=true;
-				send(pending.connection.region(),request); sent++;
+				countMigration("taskInventoryHeaders"); send(pending.connection.region(),request); sent++;
 			}
 			long waitMillis=refreshTimeoutMillis/(TASK_HEADER_RETRIES+1)+
 				(round==TASK_HEADER_RETRIES?refreshTimeoutMillis%(TASK_HEADER_RETRIES+1):0);
@@ -1048,11 +1087,85 @@ public class Prims extends Handler {
 		try {
 			GetScriptRunning request=new GetScriptRunning(); request.bscript.vobjectid=object.fullid; request.bscript.vitemid=new LLUUID(item);
 			guardedSend(connection,request,()->{ connected(connection); pending.prim.check(connection); });
-			await(()->{ connected(connection); pending.prim.check(connection); return pending.running!=null; },refreshTimeoutMillis,
+			await(()->{ connected(connection); pending.check(connection); return pending.running!=null; },refreshTimeoutMillis,
 				"Script state unavailable for root="+object.fullid.toUUIDString()+", item="+item+
 				"; no matching UDP/EventQueue ScriptRunningReply; running state is unknown, not assumed stopped");
+			connected(connection); pending.check(connection);
 			return pending.running;
 		} finally { scriptReplies.remove(key,pending); }
+	}
+	private static final int SCRIPT_QUERY_WINDOW=8;
+	protected final void scriptQuerySent(GetScriptRunning request) {
+		ScriptReply pending=scriptReplies.get(request.bscript.vobjectid.toUUIDString()+":"+request.bscript.vitemid.toUUIDString());
+		if (pending==null) { throw new IllegalStateException("Script query is no longer active"); }
+		countMigration("scriptStateRequests");
+		pending.requestedAt=System.nanoTime();
+		pending.requested=true;
+	}
+	private void checkScriptWindow(Connection connection,List<Map.Entry<String,ScriptReply>> window) {
+		connected(connection);
+		long now=System.nanoTime();
+		for (var query:window) {
+			ScriptReply pending=query.getValue(); pending.check(connection);
+			if (pending.requested) {
+				long deadline=pending.requestedAt+refreshTimeoutMillis*1_000_000;
+				if (pending.running==null?now>=deadline:pending.receivedAt>deadline) {
+					throw new IllegalStateException("Script state unavailable or late; running state is unknown, not assumed stopped");
+				}
+			}
+		}
+	}
+	protected Map<String,Boolean> scriptRunningBatch(Map<String,TaskInventory.Item> scripts) {
+		safeWaitThread();
+		Connection connection=connection();
+		Map<String,ScriptReply> targets=new LinkedHashMap<>();
+		for (var entry:scripts.entrySet()) {
+			String[] ids=entry.getKey().split(":",-1);
+			if (ids.length!=2||!ids[1].equalsIgnoreCase(entry.getValue().id())) {
+				throw new IllegalArgumentException("Invalid script scope identity");
+			}
+			ObjectData object=resolve(connection.region(),ids[0]);
+			refreshForRead(connection,object); requireAttachmentOwner(connection.region(),object);
+			targets.put(entry.getKey(),new ScriptReply(connection,object));
+		}
+		Map<String,Boolean> states=new TreeMap<>();
+		List<Map.Entry<String,ScriptReply>> queries=new ArrayList<>(targets.entrySet());
+		for (int offset=0;offset<queries.size();offset+=SCRIPT_QUERY_WINDOW) {
+			List<Map.Entry<String,ScriptReply>> window=queries.subList(offset,Math.min(offset+SCRIPT_QUERY_WINDOW,queries.size()));
+			try {
+				for (var query:window) {
+					checkScriptWindow(connection,window);
+					String[] ids=query.getKey().split(":",-1);
+					String key=new LLUUID(ids[0]).toUUIDString()+":"+new LLUUID(ids[1]).toUUIDString();
+					if (scriptReplies.putIfAbsent(key,query.getValue())!=null) {
+						throw new IllegalStateException("Script query already active");
+					}
+					GetScriptRunning request=new GetScriptRunning();
+					request.bscript.vobjectid=new LLUUID(ids[0]); request.bscript.vitemid=new LLUUID(ids[1]);
+					guardedSend(connection,request,()->checkScriptWindow(connection,window),
+						()->checkScriptWindow(connection,window));
+				}
+				while (true) {
+					checkScriptWindow(connection,window);
+					boolean complete=true;
+					for (var query:window) {
+						if (query.getValue().running==null) { complete=false; }
+					}
+					if (complete) { break; }
+					sleep(1);
+				}
+				for (var query:window) { query.getValue().check(connection); states.put(query.getKey(),query.getValue().running); }
+			} finally {
+				for (var query:window) {
+					String[] ids=query.getKey().split(":",-1);
+					scriptReplies.remove(new LLUUID(ids[0]).toUUIDString()+":"+new LLUUID(ids[1]).toUUIDString(),query.getValue());
+				}
+			}
+		}
+		connected(connection);
+		for (ScriptReply target:targets.values()) { target.check(connection); }
+		connected(connection);
+		return states;
 	}
 	public void scriptRunningReplyUDPImmediate(UDPEvent event) {
 		ScriptRunningReply_bScript data=((ScriptRunningReply)event.body()).bscript;
@@ -1068,11 +1181,11 @@ public class Prims extends Handler {
 	}
 	private void scriptReply(Regional region,String object,String item,boolean running) {
 		ScriptReply pending=scriptReplies.get(new LLUUID(object).toUUIDString()+":"+new LLUUID(item).toUUIDString());
-		if (pending!=null&&pending.connection.region()==region&&bot.getRegional()==region&&bot.getSession()!=null&&
+		if (pending!=null&&pending.requested&&pending.connection.region()==region&&bot.getRegional()==region&&bot.getSession()!=null&&
 		    pending.connection.session().equalsIgnoreCase(bot.getSession().toUUIDString())&&bot.getUUID()!=null&&
 		    pending.connection.agent().equalsIgnoreCase(bot.getUUID().toUUIDString())&&
 		    region.getObject(new LLUUID(object))==pending.prim.object()&&pending.prim.object().id.value==pending.prim.local()) {
-			pending.running=running;
+			pending.receive(running);
 		}
 	}
 	public synchronized String setScriptRunning(String selector,String item,boolean running,boolean execute) {
@@ -1158,6 +1271,11 @@ public class Prims extends Handler {
 	}
 	private String uploadStoppedScript(String root,String target,String item,String source,
 	                                   boolean execute,boolean confirmReplace,boolean migrationPrivate,String experience) throws IOException {
+		return uploadStoppedScript(root,target,item,source,execute,confirmReplace,migrationPrivate,experience,null);
+	}
+	private String uploadStoppedScript(String root,String target,String item,String source,
+	                                   boolean execute,boolean confirmReplace,boolean migrationPrivate,String experience,
+	                                   Map<String,TaskInventory.Item> verifiedScope) throws IOException {
 		source(source); root=Reindex.id(root); target=Reindex.id(target); item=Reindex.id(item);
 		if (!execute) { return "Preview: exact-item UpdateScriptTask is_script_running=false; source must already be stopped; root="+
 			root+" target="+target+" item="+item; }
@@ -1170,7 +1288,7 @@ public class Prims extends Handler {
 			throw new IllegalArgumentException("Owned task script Modify permission unavailable; no upload sent");
 		}
 		if (scriptRunning(target,item)) { throw new IllegalStateException("Source script is running; explicitly stop and verify it before replacement; no upload sent"); }
-		Map<String,TaskInventory.Item> scope=stoppedUploadScope(connection,root);
+		Map<String,TaskInventory.Item> scope=verifiedScope==null?stoppedUploadScope(connection,root):verifiedScope;
 		String phase="upload-pending",asset=null; boolean assetReadbackVerified=false;
 		TaskInventory.Item observed=null;
 		try {
@@ -1500,14 +1618,23 @@ public class Prims extends Handler {
 		connected(connection);
 	}
 	private Map<String,TaskInventory.Item> stoppedUploadScope(Connection connection,String rootId) {
-		ObjectData root=resolve(connection.region(),rootId);
-		List<ObjectData> members=connection.region().getObjects().stream().map(connection.region()::getObject)
-			.filter(p->p==root||p.primState!=null&&p.primState.parentId()==root.id.value).toList();
-		Capture.Meta meta=probeHelper(rootId);
-		if (meta.count()!=members.size()||meta.attachmentPoint()!=0||!meta.root().equalsIgnoreCase(rootId)) {
-			throw new IllegalStateException("Complete standalone script scope unavailable; no safe startup barrier");
+		ReadOperation operation=readOperation.get();
+		MigrationMetrics metrics=operation==null?null:operation.metrics;
+		long started=System.nanoTime();
+		if (metrics!=null) { metrics.count("scopeReads"); }
+		try {
+			ObjectData root=resolve(connection.region(),rootId);
+			List<ObjectData> members=connection.region().getObjects().stream().map(connection.region()::getObject)
+				.filter(p->p==root||p.primState!=null&&p.primState.parentId()==root.id.value).toList();
+			countMigration("scopeHelperProbes");
+			Capture.Meta meta=probeHelper(rootId);
+			if (meta.count()!=members.size()||meta.attachmentPoint()!=0||!meta.root().equalsIgnoreCase(rootId)) {
+				throw new IllegalStateException("Complete standalone script scope unavailable; no safe startup barrier");
+			}
+			return batchedReads(connection,members,null,()->stoppedUploadMembers(connection,rootId,members));
+		} finally {
+			if (metrics!=null) { metrics.scopeNanos+=System.nanoTime()-started; }
 		}
-		return batchedReads(connection,members,null,()->stoppedUploadMembers(connection,rootId,members));
 	}
 	private Map<String,TaskInventory.Item> stoppedUploadMembers(Connection connection,String rootId,List<ObjectData> members) {
 		Map<String,TaskInventory.Item> result=new TreeMap<>(); int helpers=0;
@@ -1519,12 +1646,17 @@ public class Prims extends Handler {
 				if (result.put(key,script)!=null) { throw new IllegalStateException("Duplicate script identity in stopped-upload scope"); }
 				boolean helper=uuid.equals(rootId)&&script.name().equals("JSLPrimCapture");
 				if (helper) { helpers++; }
-				if (scriptRunning(uuid,script.id())!=helper) {
-					throw new IllegalStateException("Startup barrier requires only root capture helper running; offending script "+key);
-				}
 			}
 		}
 		if (helpers!=1) { throw new IllegalStateException("Unique unchanged root capture helper unavailable"); }
+		Map<String,Boolean> states=scriptRunningBatch(result);
+		for (var entry:result.entrySet()) {
+			boolean helper=entry.getKey().startsWith(rootId+":")&&entry.getValue().name().equals("JSLPrimCapture");
+			Boolean running=states.get(entry.getKey());
+			if (running==null||running!=helper) {
+				throw new IllegalStateException("Startup barrier requires only root capture helper running; offending script "+entry.getKey());
+			}
+		}
 		return result;
 	}
 	private static void verifyUploadScope(Map<String,TaskInventory.Item> before,Map<String,TaskInventory.Item> after,
@@ -1788,6 +1920,7 @@ public class Prims extends Handler {
 		}
 		Connection connection=connection(); Inventory inventory=inventory();
 		requireAuthorizedExperience(connection,selectedExperience);
+		MigrationMetrics metrics=new MigrationMetrics();
 		ScriptMigration.Backend backend=new ScriptMigration.Backend() {
 			public String agent() { return connection.agent(); }
 			public Map<String,TaskInventory.Item> scope() { checkStoppedUploadTarget(connection,root,root); return stoppedUploadScope(connection,root); }
@@ -1797,8 +1930,17 @@ public class Prims extends Handler {
 				try { return scope(); }
 				finally { operation.forceInventory=previous; }
 			}
-			public void geometry() { Reindex.verify(baseline,captureHUD(root,baseline.runtimeState()),List.of()); }
-			public void journal(ScriptMigration.Recovery state,boolean create) { Prims.journal(migrationFile,state,create); }
+			public void geometry() {
+				metrics.count("fullCaptures"); long started=System.nanoTime();
+				try { Reindex.verify(baseline,captureHUD(root,baseline.runtimeState()),List.of()); }
+				finally { metrics.captureNanos+=System.nanoTime()-started; }
+			}
+			public void journal(ScriptMigration.Recovery state,boolean create) {
+				metrics.phase(state.phase());
+				var record=Layout.JSON.toJsonTree(state).getAsJsonObject();
+				record.add("performance",Layout.JSON.toJsonTree(metrics.snapshot()));
+				Prims.journal(migrationFile,record,create);
+			}
 			public List<TaskInventory.Item> folder(String id) throws IOException { connected(connection); return inventory.refreshPrimFolderItems(new LLUUID(id)); }
 			public void createFolder(String parent,String id,String name) throws Exception {
 				connected(connection); inventory.requireOwnedFolder(new LLUUID(parent));
@@ -1826,9 +1968,12 @@ public class Prims extends Handler {
 				return stagePrivateStoppedScript(connection,root,name,"JSLBot stopped migration staging");
 			}
 			public String compile(String item,byte[] bytes) throws IOException {
+				return compile(item,bytes,null);
+			}
+			public String compile(String item,byte[] bytes,Map<String,TaskInventory.Item> verifiedScope) throws IOException {
 				StoppedUploadRecovery result;
 				try {
-					result=Layout.JSON.fromJson(uploadStoppedScript(root,root,item,new String(bytes,StandardCharsets.UTF_8),true,true,true,selectedExperience),StoppedUploadRecovery.class);
+					result=Layout.JSON.fromJson(uploadStoppedScript(root,root,item,new String(bytes,StandardCharsets.UTF_8),true,true,true,selectedExperience,verifiedScope),StoppedUploadRecovery.class);
 				} catch (StoppedUploadFailure failure) {
 					StoppedUploadRecovery observed=failure.recovery;
 					throw new ScriptMigration.CompilationFailure(new ScriptMigration.CompilationObservation(observed.item(),observed.phase(),
@@ -1884,9 +2029,13 @@ public class Prims extends Handler {
 			}
 		};
 		ReadOperation previous=readOperation.get();
-		ReadOperation operation=new ReadOperation(connection); operation.mutableInventoryRoot=root;
+		ReadOperation operation=new ReadOperation(connection); operation.mutableInventoryRoot=root; operation.metrics=metrics;
 		readOperation.set(operation);
-		try { return Layout.JSON.toJson(ScriptMigration.run(plan,parent,previewHash,sources,backend,refreshTimeoutMillis)); }
+		try {
+			var result=Layout.JSON.toJsonTree(ScriptMigration.run(plan,parent,previewHash,sources,backend,refreshTimeoutMillis)).getAsJsonObject();
+			result.add("performance",Layout.JSON.toJsonTree(metrics.snapshot()));
+			return Layout.JSON.toJson(result);
+		}
 		finally { if (previous==null) { readOperation.remove(); } else { readOperation.set(previous); } }
 	}
 	private static String helperSource(String agent,String owner,String startupToken) throws IOException {
@@ -3122,13 +3271,13 @@ public class Prims extends Handler {
 						RequestMultipleObjects request=new RequestMultipleObjects(bot);
 						RequestMultipleObjects_bObjectData data=new RequestMultipleObjects_bObjectData();
 						data.vid=new U32(target.local()); data.vcachemisstype=new U8(0);
-						request.bobjectdata=List.of(data); send(region,request);
+						request.bobjectdata=List.of(data); countMigration("primUpdateRequests"); send(region,request);
 					}
 					if (round==0) {
 						synchronized(selectionLock) {
 							if (!manualSelections.contains(target.uuid())) { temporary.add(target); }
 							checkRefreshTargets(region,session,targets);
-							send(region,PrimPackets.select(identity(),target.local(),true));
+							countMigration("primPropertySelections"); send(region,PrimPackets.select(identity(),target.local(),true));
 						}
 					} else if (target.propertiesStale()) {
 						synchronized(selectionLock) {
@@ -3136,7 +3285,7 @@ public class Prims extends Handler {
 								send(region,PrimPackets.select(identity(),target.local(),false));
 							}
 							checkRefreshTargets(region,session,targets);
-							send(region,PrimPackets.select(identity(),target.local(),true));
+							countMigration("primPropertySelections"); send(region,PrimPackets.select(identity(),target.local(),true));
 						}
 					}
 				}
@@ -3191,6 +3340,7 @@ public class Prims extends Handler {
 				throw new IllegalStateException("Login session changed; operation cancelled");
 			}
 			if (guard!=null) { connected(guard.connection()); guard.finalCheck().run(); connected(guard.connection()); }
+			if (message instanceof GetScriptRunning request) { scriptQuerySent(request); }
 			region.circuit().send(message,true,sendObserver.get());
 			nextSend=System.nanoTime()+spacingMillis*1_000_000;
 		}

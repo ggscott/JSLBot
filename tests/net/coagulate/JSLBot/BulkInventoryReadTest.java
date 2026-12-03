@@ -9,6 +9,8 @@ import org.junit.jupiter.api.Test;
 import java.nio.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -87,6 +89,7 @@ class BulkInventoryReadTest {
 						ByteBuffer.allocate(data.length+4).order(ByteOrder.LITTLE_ENDIAN).putInt(data.length).put(data).array());
 				} catch (ReflectiveOperationException e) { throw new AssertionError(e); }
 			} else if (message instanceof GetScriptRunning request) {
+				scriptQuerySent(request);
 				stateQueries++;
 				if (!loseState) {
 					var reply=new ScriptRunningReply(); reply.bscript.vobjectid=request.bscript.vobjectid;
@@ -205,6 +208,98 @@ class BulkInventoryReadTest {
 				return null;
 			});
 			service.clean();
+		}
+	}
+	static class BatchService extends Service implements AutoCloseable {
+		final ScheduledExecutorService replies=Executors.newSingleThreadScheduledExecutor();
+		final AtomicInteger inFlight=new AtomicInteger(),peak=new AtomicInteger();
+		int delay=80,queries; boolean staleAndMissing,conflict,sessionDrift,identityDrift,wrongRegion,wrongItem;
+		GetScriptRunning firstQuery;
+		BatchService(HudReadTest.OfflineBot bot,Configuration config) { super(bot,config); }
+		Map<String,Boolean> states(Map<String,TaskInventory.Item> scripts) { return scriptRunningBatch(scripts); }
+		void stateReply(Regional region,GetScriptRunning query,boolean running) {
+			var reply=new ScriptRunningReply(); reply.bscript.vobjectid=query.bscript.vobjectid;
+			reply.bscript.vitemid=query.bscript.vitemid; reply.bscript.vrunning=PrimPackets.bool(running);
+			scriptRunningReplyUDPImmediate(new UDPEvent(client,region,reply,"ScriptRunningReply"));
+		}
+		@Override protected void send(Regional region,Message message) {
+			if (!(message instanceof GetScriptRunning query)) { super.send(region,message); return; }
+			sent.add(message); queries++;
+			if (queries==1) { firstQuery=query; }
+			if (staleAndMissing&&queries==1) { stateReply(region,query,false); }
+			scriptQuerySent(query);
+			if (staleAndMissing&&queries==1) { return; }
+			if (sessionDrift&&queries==1) { client.session=LLUUID.random(); return; }
+			if (identityDrift&&queries==1) { region.getObject(query.bscript.vobjectid).id.value++; return; }
+			if (wrongRegion&&queries==1) {
+				stateReply(new Circuit(client,"127.0.0.1",0,2L,null).regional(),query,false); return;
+			}
+			if (wrongItem&&queries==1) {
+				var foreign=new GetScriptRunning(); foreign.bscript.vobjectid=query.bscript.vobjectid;
+				foreign.bscript.vitemid=LLUUID.random(); stateReply(region,foreign,false); return;
+			}
+			if (conflict&&queries==1) {
+				stateReply(region,query,false); stateReply(region,query,true); return;
+			}
+			int current=inFlight.incrementAndGet(); peak.accumulateAndGet(current,Math::max);
+			replies.schedule(()->{
+				try { stateReply(region,query,false); }
+				finally { inFlight.decrementAndGet(); }
+			},delay,TimeUnit.MILLISECONDS);
+		}
+		@Override public void close() { replies.shutdownNow(); }
+	}
+	BatchService batchFixture(int timeout) {
+		LLCATruster.doNotUse(); var config=HudReadTest.config(); config.put("refreshTimeoutMillis",Integer.toString(timeout));
+		return new BatchService(new HudReadTest.OfflineBot(config),config);
+	}
+	Map<String,TaskInventory.Item> runtimeScripts() {
+		Map<String,TaskInventory.Item> scripts=new TreeMap<>();
+		for (int i=0;i<11;i++) {
+			String prim=uuid(42+i),item=String.format("bbbbbbbb-0000-0000-0000-%012d",i);
+			scripts.put(Reindex.id(prim)+":"+Reindex.id(item),HelperInstallTest.script(item,"Runtime",565248));
+		}
+		return scripts;
+	}
+	@Test void eightyTwoPrimElevenScriptReadsUseBoundedConcurrentFreshQueries() {
+		try (BatchService service=batchFixture(1500)) {
+			var scene=scene(service,82); var scripts=runtimeScripts();
+			service.operation(()->service.batch(scene,()->{
+				long start=System.nanoTime();
+				for (String key:scripts.keySet()) {
+					String[] ids=key.split(":"); assertFalse(service.scriptRunning(ids[0],ids[1]));
+				}
+				long serial=System.nanoTime()-start;
+				assertEquals(11,service.queries); assertEquals(1,service.peak.get());
+				service.peak.set(0);
+				start=System.nanoTime(); var states=service.states(scripts); long batch=System.nanoTime()-start;
+				assertEquals(11,states.size()); assertTrue(states.values().stream().noneMatch(Boolean::booleanValue));
+				assertEquals(22,service.queries,"Every phase sends fresh requests");
+				assertEquals(8,service.peak.get(),"At most eight requests are in flight");
+				assertTrue(batch<serial*0.75,"Overlapping delayed replies should be materially faster than serial waits");
+				assertEquals(82,service.updates); assertEquals(82,service.selects);
+				System.out.printf("Synthetic 82-prim/11-script read: serial %.0f ms, batched %.0f ms%n",
+					serial/1_000_000.0,batch/1_000_000.0);
+				return null;
+			}));
+			assertTrue(service.state("scriptReplies").isEmpty()); service.clean();
+		}
+	}
+	@Test void batchRejectsUnsentStaleMissingConflictingAndDriftingRepliesAndCleansUp() {
+		for (int scenario=0;scenario<6;scenario++) {
+			try (BatchService service=batchFixture(150)) {
+				var scene=scene(service,82); var scripts=runtimeScripts();
+				service.staleAndMissing=scenario==0; service.conflict=scenario==1;
+				service.sessionDrift=scenario==2; service.identityDrift=scenario==3;
+				service.wrongRegion=scenario==4; service.wrongItem=scenario==5;
+				service.operation(()->service.batch(scene,()->{
+					assertThrows(IllegalStateException.class,()->service.states(scripts)); return null;
+				}));
+				assertTrue(service.state("scriptReplies").isEmpty(),"Failed query windows must be removed");
+				if (scenario==0) { service.stateReply(service.client.region,service.firstQuery,false); }
+				assertTrue(service.state("scriptReplies").isEmpty(),"Late replies cannot recreate a completed request");
+				service.clean();
+			}
 		}
 	}
 }
