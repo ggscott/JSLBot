@@ -135,15 +135,21 @@ class ExperienceTest {
 		final Service model;
 		final DatagramSocket receiver,sender;
 		final List<Message> wire=new ArrayList<>();
-		final List<Long> wireTimes=new ArrayList<>();
+		final List<Long> sendTimes=new ArrayList<>();
 		final List<Packet.Transmission> observed=new ArrayList<>();
 		boolean creating,loseGuardProperties,nestedStateRead,failGuard;
+		boolean delayNestedReply,delayedNestedReply;
 		String lateChange;
 		int guardInventoryReads;
 		WireService(Service model) throws Exception {
 			super(model.client,wireConfig()); this.model=model;
 			receiver=new DatagramSocket(0,InetAddress.getLoopbackAddress()); receiver.setSoTimeout(2000);
-			sender=new DatagramSocket();
+			sender=new DatagramSocket() {
+				@Override public void send(DatagramPacket packet) throws IOException {
+					sendTimes.add(System.nanoTime());
+					super.send(packet);
+				}
+			};
 			Circuit circuit=new Circuit(model.client,"127.0.0.1",receiver.getLocalPort(),1L,null);
 			field(circuit,Circuit.class,"socket",sender);
 			field(circuit,Circuit.class,"address",new InetSocketAddress(InetAddress.getLoopbackAddress(),receiver.getLocalPort()));
@@ -170,10 +176,16 @@ class ExperienceTest {
 					} catch (ReflectiveOperationException e) { throw new AssertionError(e); }
 				}
 				super.send(region,message);
+				if (creating&&delayNestedReply&&message instanceof GetScriptRunning) {
+					delayNestedReply=false;
+					try { Thread.sleep(200); }
+					catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IllegalStateException(e); }
+					delayedNestedReply=true;
+				}
 				DatagramPacket datagram=new DatagramPacket(new byte[8192],8192);
 				receiver.receive(datagram);
 				Message received=Packet.decode(ByteBuffer.wrap(datagram.getData(),0,datagram.getLength())).message();
-				assertEquals(message.getClass(),received.getClass()); wire.add(received); wireTimes.add(System.nanoTime());
+				assertEquals(message.getClass(),received.getClass()); wire.add(received);
 				if (creating&&loseGuardProperties&&message instanceof ObjectSelect) { loseGuardProperties=false; return; }
 				if (message instanceof GetScriptRunning query) {
 					model.sent.add(message);
@@ -247,6 +259,18 @@ class ExperienceTest {
 			p instanceof RemoveTaskInventory||p instanceof UpdateTaskInventory||p instanceof ObjectPosition));
 		assertTrue(s.creates<=1); assertTrue(s.uploads<=1);
 	}
+	void assertSendPacing(WireService service) {
+		assertEquals(service.wire.size(),service.sendTimes.size());
+		int rezIndex=-1;
+		for (int i=1;i<service.sendTimes.size();i++) {
+			Message previous=service.wire.get(i-1),current=service.wire.get(i);
+			long elapsed=service.sendTimes.get(i)-service.sendTimes.get(i-1);
+			assertTrue(elapsed>=95_000_000,()->"Pacing "+previous.getClass().getSimpleName()+" -> "+
+				current.getClass().getSimpleName()+": "+elapsed+" ns");
+			if (current instanceof RezScript) { rezIndex=i; assertInstanceOf(GetScriptRunning.class,previous); }
+		}
+		assertTrue(rezIndex>0,"Pacing must include the nested state read followed by RezScript");
+	}
 	@Test void metadataAndCompileListMatchViewerAndDoNotExposePrivateFields() throws Exception {
 		Service s=fixture(); var p=s.experiencePreflight(ROOT,ORIGINAL);
 		assertEquals("reference-authorized",p.status()); assertTrue(p.authorized()); assertEquals("Public HUD Experience",p.associatedName());
@@ -309,10 +333,16 @@ class ExperienceTest {
 			int rezIndex=service.wire.indexOf(rez);
 			assertEquals(3,service.wire.subList(0,rezIndex).stream().filter(p->p instanceof RequestTaskInventory).count());
 			assertTrue(service.wire.subList(0,rezIndex).stream().filter(p->p instanceof ObjectSelect).count()>3,"Lost guard reply must retry");
-			for (int i=1;i<service.wireTimes.size();i++) {
-				assertTrue(service.wireTimes.get(i)-service.wireTimes.get(i-1)>=95_000_000,"Pacing includes mutation after guard reads");
-			}
+			assertSendPacing(service);
 			assertNull(service.local("beforeSend")); assertNull(service.local("sendObserver"));
+		}
+	}
+	@Test void delayedNestedReplyDoesNotAffectSenderPacingMeasurement() throws Exception {
+		Service model=fixture();
+		try (WireService service=new WireService(model)) {
+			service.nestedStateRead=true; service.delayNestedReply=true;
+			assertEquals(NEW,service.stage().id()); assertTrue(service.delayedNestedReply);
+			assertSendPacing(service);
 		}
 	}
 	@Test void productionFinalGuardRejectsCollisionOwnershipIdentityOrSessionChangesWithoutSendingRez() throws Exception {
