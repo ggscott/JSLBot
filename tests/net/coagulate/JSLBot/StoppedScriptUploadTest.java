@@ -27,6 +27,14 @@ class StoppedScriptUploadTest {
 			if (item.equalsIgnoreCase(InventoryHandoffTest.OFFER)) { return otherRunning; }
 			return super.scriptRunning(uuid,item);
 		}
+		@Override protected Map<String,Boolean> scriptRunningBatch(Map<String,TaskInventory.Item> scripts) {
+			Map<String,Boolean> result=new TreeMap<>();
+			for (var entry:scripts.entrySet()) {
+				String[] ids=entry.getKey().split(":");
+				result.put(entry.getKey(),scriptRunning(ids[0],ids[1]));
+			}
+			return result;
+		}
 		@Override void root(String uuid,int local,int point,String owner,String inventoryItem) {
 			client.region.getObject(local).requested=true;
 			var d=new ObjectUpdate_bObjectData(); d.vid=new U32(local); d.vfullid=new LLUUID(uuid); d.vpcode=new U8(9);
