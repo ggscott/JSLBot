@@ -46,6 +46,11 @@ public final class FastScriptMigration {
 		}
 		return old;
 	}
+	private static void preserveUiExperience(ScriptMigration.Plan plan,ScriptMigration.Entry entry,Backend backend) throws Exception {
+		if (entry.name().equals("UI")&&!plan.experience().equals(Reindex.id(backend.association(entry.item())))) {
+			throw new IllegalStateException("Original UI Experience differs from the selected Experience");
+		}
+	}
 	public static void validateBackups(ScriptMigration.Plan plan,String folder,ScriptMigration.Recovery prior,
 	                                    List<TaskInventory.Item> root,List<TaskInventory.Item> backups,String agent) {
 		if (prior==null||prior.root()==null||prior.backupFolder()==null||prior.originalItems()==null||prior.replacements()==null||
@@ -94,6 +99,7 @@ public final class FastScriptMigration {
 		}
 		backend.prepare(); List<TaskInventory.Item> current=backend.rootItems();
 		validateBackups(plan,folder,prior,current,backend.backupItems(folder),backend.agent());
+		for (var entry:plan.entries()) { preserveUiExperience(plan,entry,backend); }
 		List<Installed> installed=new ArrayList<>(); Map<String,TaskInventory.Item> verified=new HashMap<>();
 		String phase="start",original=null,stageName=null,staged=null,asset=null; Integer observedNext=null;
 		try {
@@ -153,6 +159,7 @@ public final class FastScriptMigration {
 				if ((compiled.baseMask()&compiled.ownerMask()&plan.nextOwnerBits())!=plan.nextOwnerBits()) {
 					throw new IllegalStateException("Stage cannot grant requested next-owner bits");
 				}
+				preserveUiExperience(plan,entry,backend);
 				phase="original-remove-pending"; backend.journal(state(phase,plan,folder,digest,original,stageName,staged,asset,installed,null,false,null),false);
 				backend.remove(original);
 				current=awaitRead(backend,timeoutMillis,items->{
@@ -180,6 +187,9 @@ public final class FastScriptMigration {
 				if ((observedNext&plan.nextOwnerBits())!=plan.nextOwnerBits()) { throw new Failure("NEXT_OWNER_BITS_NOT_READ_BACK"); }
 				if (!ScriptMigration.sameItem(expected,result)||!compatible(asset,result.asset())||
 				    current.stream().filter(i->i.name().equals(old.name())).count()!=1) { throw new IllegalStateException("Install/permission readback unknown"); }
+				if (entry.name().equals("UI")&&!plan.experience().equals(Reindex.id(backend.association(staged)))) {
+					throw new IllegalStateException("Installed UI Experience mismatch");
+				}
 				installed.add(new Installed(original,staged,old.name(),asset,result.nextOwnerMask(),known(result.asset())));
 				verified.put(staged,result);
 				phase="installed"; backend.journal(state(phase,plan,folder,digest,original,stageName,staged,asset,installed,observedNext,false,null),false);

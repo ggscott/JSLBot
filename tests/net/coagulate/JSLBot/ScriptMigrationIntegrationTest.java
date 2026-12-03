@@ -48,7 +48,7 @@ class ScriptMigrationIntegrationTest {
 		int rootReads,childReads;
 		boolean fast,delayReadbacks,violateStartupAfterLastInstall,driftAfterCompileScope;
 		List<TaskInventory.Item> delayed;
-		boolean wrongCompiledExperience,wrongInstalledExperience,denyAuthorization,capNextOwner,missingAssociation,unboundAssociation;
+		boolean wrongCompiledExperience,wrongInstalledExperience,wrongOriginalUi,wrongInstalledUi,denyAuthorization,capNextOwner,missingAssociation,unboundAssociation;
 		TaskInventory.Item broaden(TaskInventory.Item item,boolean nextOwner) {
 			return new TaskInventory.Item(item.id(),item.parent(),item.asset(),item.creator(),item.owner(),item.group(),
 				item.baseMask(),item.ownerMask(),nextOwner?0:0x8000,item.everyoneMask(),nextOwner?0x82000:item.nextOwnerMask(),
@@ -69,6 +69,9 @@ class ScriptMigrationIntegrationTest {
 			TaskInventory.Item item=items.stream().filter(i->i.id().equalsIgnoreCase(id)).findFirst().orElseThrow();
 			boolean installed=!item.name().startsWith("!!migration_");
 			if (missingAssociation) { return new LLSDMap(); }
+			if (item.name().equals("UI")&&(item.id().equalsIgnoreCase(InventoryHandoffTest.OFFER)?wrongOriginalUi:wrongInstalledUi)) {
+				return ExperienceTest.association(ROOT);
+			}
 			return ExperienceTest.association(unboundAssociation?Experience.ZERO:
 				(installed&&wrongInstalledExperience||!installed&&wrongCompiledExperience)?ROOT:EXPERIENCE);
 		}
@@ -152,7 +155,7 @@ class ScriptMigrationIntegrationTest {
 				String name=PrimTracking.string(update.binventorydata.vname.value),desc=PrimTracking.string(update.binventorydata.vdescription.value);
 				if (old.name().equals(name)) {
 					events.add("permissions");
-					assertTrue(name.equals("HUD")||name.equals("LSHUD_State"));
+					assertTrue(Set.of("HUD","LSHUD_State","UI","Attacher").contains(name));
 					assertFalse(old.id().equalsIgnoreCase(HUD)||old.id().equalsIgnoreCase(STATE));
 					int next=capNextOwner?old.nextOwnerMask():update.binventorydata.vnextownermask.value;
 					items.set(index,new TaskInventory.Item(old.id(),old.parent(),old.asset(),old.creator(),old.owner(),old.group(),
@@ -237,6 +240,12 @@ class ScriptMigrationIntegrationTest {
 		return new Prims.ScriptManifest(1,ROOT,baseline.toString(),ScriptMigration.hash(Files.readAllBytes(baseline)),
 			List.of(new Prims.ScriptSource("HUD",HUD,source.toString(),hash),new Prims.ScriptSource("LSHUD_State",STATE,source.toString(),hash)));
 	}
+	Prims.ScriptManifest uiManifest(Service s) throws Exception {
+		var base=manifest(s); var source=base.scripts().get(0);
+		return new Prims.ScriptManifest(base.version(),base.root(),base.baseline(),base.baselineSha256(),List.of(
+			new Prims.ScriptSource("UI",InventoryHandoffTest.OFFER,source.file(),source.sha256()),
+			new Prims.ScriptSource("Attacher",HudReadTest.OWNER,source.file(),source.sha256())));
+	}
 	String digest(Service s,Prims.ScriptManifest m) throws Exception {
 		String preview=s.migrateScripts(m,InventoryHandoffTest.FOLDER,false,false,null,null);
 		assertTrue(s.events.isEmpty(),"Preview sends no inventory/script mutations");
@@ -269,6 +278,31 @@ class ScriptMigrationIntegrationTest {
 		assertTrue(s.sent.stream().noneMatch(p->p instanceof SetScriptRunning||p instanceof ScriptReset||p instanceof ObjectLink||
 			p instanceof MoveTaskInventory||p instanceof CreateInventoryFolder));
 		assertFalse(json.contains(SOURCE)); assertFalse(Files.readString(journal).contains(DESCRIPTION));
+	}
+	@Test void uiAndAttacherCanUseTheFastPathWithPriorBackupsAndPreservedUiExperience() throws Exception {
+		var s=fixture(); var m=uiManifest(s); Path prior=fastBackups(s,m,"ui-attacher");
+		String hash=fastPreview(s,m,prior,0xe000);
+		var result=Layout.parse(s.migrateScriptsFast(m,s.folder.folder,prior,true,true,hash,
+			files.resolve("fast-ui.jsonl"),EXPERIENCE,0xe000,true),FastScriptMigration.Recovery.class);
+		assertTrue(result.complete()); assertEquals(List.of("UI","Attacher"),result.installed().stream().map(FastScriptMigration.Installed::name).toList());
+		assertTrue(result.installed().stream().allMatch(i->(i.nextOwnerMask()&0xe000)==0xe000));
+		assertEquals(5,s.associations,"Original UI is checked twice and installed UI once in addition to compiled stages");
+	}
+	@Test void fastUiExperienceMismatchAbortsWithoutRetry() throws Exception {
+		for (boolean installed:new boolean[]{false,true}) {
+			var s=fixture(); var m=uiManifest(s); Path prior=fastBackups(s,m,"ui-mismatch-"+installed);
+			String hash=fastPreview(s,m,prior,0); s.wrongOriginalUi=!installed; s.wrongInstalledUi=installed;
+			Path journal=files.resolve("fast-ui-mismatch-"+installed+".jsonl");
+			assertThrows(Exception.class,()->s.migrateScriptsFast(m,s.folder.folder,prior,true,true,hash,journal,EXPERIENCE,0,false));
+			assertEquals(installed?1:0,s.events.stream().filter("remove"::equals).count());
+			assertEquals(installed?1:0,s.events.stream().filter("stage"::equals).count());
+			assertTrue(s.items.stream().anyMatch(i->i.id().equalsIgnoreCase(HudReadTest.OWNER)));
+			if (installed) {
+				var lines=Files.readAllLines(journal);
+				var last=Layout.parse(lines.get(lines.size()-1),FastScriptMigration.Recovery.class);
+				assertFalse(last.complete()); assertNotNull(last.stagedItem());
+			}
+		}
 	}
 	@Test void fastMigrationStopsOnAssociationOrCappedPermissionsWithoutRetry() throws Exception {
 		for (boolean cap:new boolean[]{false,true}) {
@@ -366,6 +400,35 @@ class ScriptMigrationIntegrationTest {
 		assertTrue(s.sent.stream().noneMatch(p->p instanceof SetScriptRunning||p instanceof ScriptReset||p instanceof ObjectAdd||
 			p instanceof MultipleObjectUpdate||p instanceof ObjectLink));
 		assertFalse(Files.readString(journal).contains(DESCRIPTION)); assertFalse(Layout.JSON.toJson(result).contains(SOURCE));
+	}
+	@Test void actualBackendReplacesUiAndAttacherWithBackupsAndVerifiedExperience() throws Exception {
+		var s=fixture(); var originalHelper=s.items.get(2); var m=uiManifest(s);
+		String preview=s.migrateScripts(m,InventoryHandoffTest.FOLDER,false,false,null,null,EXPERIENCE,0xe000,false);
+		String hash=Layout.JSON.fromJson(preview,com.google.gson.JsonObject.class).get("previewHash").getAsString();
+		var result=Layout.parse(s.migrateScripts(m,InventoryHandoffTest.FOLDER,true,true,hash,
+			files.resolve("ui-attacher.jsonl"),EXPERIENCE,0xe000,true),ScriptMigration.Recovery.class);
+		assertTrue(result.complete()); assertEquals(List.of("UI","Attacher"),result.replacements().stream().map(ScriptMigration.Replacement::name).toList());
+		assertEquals(2,s.folder.backups.size()); assertEquals(originalHelper,s.items.stream().filter(i->i.id().equalsIgnoreCase(HELPER)).findFirst().orElseThrow());
+		assertTrue(result.replacements().stream().allMatch(r->r.compiledExperienceVerified()&&r.installedExperienceVerified()&&
+			r.nextOwnerAfter()!=null&&(r.nextOwnerAfter()&0xe000)==0xe000));
+		assertEquals(6,s.associations); assertTrue(s.sent.stream().noneMatch(p->p instanceof SetScriptRunning||p instanceof ScriptReset));
+	}
+	@Test void actualUiAssociationFailuresStopAtTheirRespectiveMutationBoundaries() throws Exception {
+		for (int scenario=0;scenario<3;scenario++) {
+			var s=fixture(); var m=uiManifest(s); String hash=digest(s,m);
+			s.wrongOriginalUi=scenario==0; s.wrongCompiledExperience=scenario==1; s.wrongInstalledUi=scenario==2;
+			Path journal=files.resolve("ui-association-"+scenario+".jsonl");
+			assertThrows(Exception.class,()->s.migrateScripts(m,InventoryHandoffTest.FOLDER,true,true,hash,journal));
+			assertEquals(scenario==0?0:2,s.folder.backups.size());
+			assertEquals(scenario==2?1:0,s.events.stream().filter("remove"::equals).count());
+			assertTrue(s.items.stream().anyMatch(i->i.id().equalsIgnoreCase(HudReadTest.OWNER)));
+			if (scenario==0) { assertTrue(s.events.isEmpty()); assertFalse(Files.exists(journal)); }
+			else {
+				var lines=Files.readAllLines(journal);
+				var last=Layout.parse(lines.get(lines.size()-1),ScriptMigration.Recovery.class);
+				assertFalse(last.complete()); assertEquals(2,last.replacements().size());
+			}
+		}
 	}
 	@Test void stagingLayoutDriftStopsBeforeAnyOriginalRemovalWithBothBackupsRecoverable() throws Exception {
 		var s=fixture(); s.failCaptureAt=2; var m=manifest(s); Path journal=files.resolve("staging-layout-drift.jsonl");

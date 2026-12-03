@@ -32,6 +32,8 @@ class ScriptMigrationTest {
 		int copies,stages,compiles,removes,renames,scopeReads,geometryReads,expectedCount=2,failGeometryAt;
 		boolean noCopy,lostBackup,ambiguousBackup,changedPermissions,compileFail,lostStage,removeLost,renameLost,scopeDrift,journalFail;
 		boolean backupAssetDrift,geometryDrift,driftDuringCompile,driftDuringRename,failFinalScope;
+		String driftScript,experience=id(50),originalUiExperience;
+		int uiAssociationReads; boolean changeUiExperienceBeforeRemoval;
 		int initialPrivacy=-1,privacyDrift;
 		TaskInventory.Item asset(TaskInventory.Item i,String asset) {
 			return new TaskInventory.Item(i.id(),i.parent(),asset,i.creator(),i.owner(),i.group(),i.baseMask(),i.ownerMask(),
@@ -93,9 +95,19 @@ class ScriptMigrationTest {
 				TaskInventory.Item helper=scope.get(key(id(1003)));
 				scope.put(key(helper.id()),ScriptMigrationTest.copy(helper,helper.id(),helper.parent(),"changed helper","",helper.ownerMask()));
 			}
+			if (driftScript!=null) {
+				TaskInventory.Item changed=scope.get(key(driftScript));
+				scope.put(key(changed.id()),ScriptMigrationTest.copy(changed,changed.id(),changed.parent(),changed.name(),"drift",changed.ownerMask()));
+			}
 			return id(11000+compiles);
 		}
-		public String association(String item) { return id(50); }
+		public String association(String item) {
+			if (item.equalsIgnoreCase(id(1005))) {
+				uiAssociationReads++;
+				if (originalUiExperience!=null&&(!changeUiExperienceBeforeRemoval||uiAssociationReads>1)) { return originalUiExperience; }
+			}
+			return experience;
+		}
 		public TaskInventory.Item nextOwner(TaskInventory.Item item,String asset,int bits) {
 			events.add("replacement-permissions");
 			scope.put(key(item.id()),new TaskInventory.Item(item.id(),item.parent(),item.asset(),item.creator(),item.owner(),item.group(),
@@ -214,13 +226,84 @@ class ScriptMigrationTest {
 		Sim persistence=new Sim(); persistence.journalFail=true;
 		assertThrows(IOException.class,()->run(persistence)); assertTrue(persistence.events.equals(List.of("geometry-unchanged")));
 	}
-	@Test void helperUiAttacherAndDuplicateNamesAreNotValidReplacementTargets() {
-		for (String name:List.of("JSLPrimCapture","UI","Attacher")) {
-			assertThrows(IllegalArgumentException.class,()->new ScriptMigration.Plan(id(1),plan().baselineSha256(),
-				List.of(new ScriptMigration.Entry(name,id(1003),plan().entries().get(0).sha256())),id(50),0));
-		}
+	@Test void helperAndDuplicateNamesOrIdsAreNotValidReplacementTargets() {
+		assertThrows(IllegalArgumentException.class,()->new ScriptMigration.Plan(id(1),plan().baselineSha256(),
+			List.of(new ScriptMigration.Entry("JSLPrimCapture",id(1003),plan().entries().get(0).sha256())),id(50),0));
 		assertThrows(IllegalArgumentException.class,()->new ScriptMigration.Plan(id(1),plan().baselineSha256(),
 			List.of(plan().entries().get(0),plan().entries().get(0)),id(50),0));
+		assertThrows(IllegalArgumentException.class,()->new ScriptMigration.Plan(id(1),plan().baselineSha256(),
+			List.of(new ScriptMigration.Entry("UI",id(1005),plan().entries().get(0).sha256()),
+				new ScriptMigration.Entry("Attacher",id(1005),plan().entries().get(0).sha256())),id(50),0));
+		assertThrows(IllegalArgumentException.class,()->new ScriptMigration.Plan(id(1),plan().baselineSha256(),
+			List.of(new ScriptMigration.Entry("UI",id(1005),plan().entries().get(0).sha256()),
+				new ScriptMigration.Entry("UI",id(1099),plan().entries().get(0).sha256())),id(50),0));
+	}
+	@Test void allElevenRootRuntimeNamesCanBeSelectedTogether() {
+		var entries=new ArrayList<ScriptMigration.Entry>(); int index=0;
+		for (String name:List.of("HUD","UI","Attacher","LSHUD_Avatar","LSHUD_FX","LSHUD_Inventory",
+			"LSHUD_Layout","LSHUD_Materia","LSHUD_State","LSHUD_Stats","LSHUD_Zone")) {
+			entries.add(new ScriptMigration.Entry(name,id(2000+index++),plan().entries().get(0).sha256()));
+		}
+		assertEquals(11,runtimePlan(entries,0,id(50)).entries().size());
+	}
+	ScriptMigration.Plan runtimePlan(List<ScriptMigration.Entry> entries,int bits,String experience) {
+		return new ScriptMigration.Plan(id(1),plan().baselineSha256(),entries,experience,bits);
+	}
+	ScriptMigration.Recovery runRuntime(Sim sim,ScriptMigration.Plan plan) throws Exception {
+		byte[] source="approved source".getBytes(StandardCharsets.UTF_8);
+		Map<String,byte[]> sources=new HashMap<>();
+		for (var entry:plan.entries()) { sources.put(entry.item(),source); }
+		return ScriptMigration.run(plan,id(3),ScriptMigration.previewHash(plan,id(3)),sources,sim,10);
+	}
+	@Test void uiAndAttacherUseTheFullBackupExperienceAndPermissionWorkflow() throws Exception {
+		String exp="c5f90542-f7e7-11ef-a331-0242ac110005",hash=plan().entries().get(0).sha256();
+		for (boolean both:new boolean[]{false,true}) {
+			Sim sim=new Sim(); sim.expectedCount=both?2:1; sim.experience=exp;
+			var entries=new ArrayList<ScriptMigration.Entry>();
+			entries.add(new ScriptMigration.Entry("UI",id(1005),hash));
+			if (both) { entries.add(new ScriptMigration.Entry("Attacher",id(1004),hash)); }
+			var result=runRuntime(sim,runtimePlan(entries,0xe000,exp));
+			assertTrue(result.complete()); assertEquals(sim.expectedCount,sim.copies); assertEquals(sim.expectedCount,sim.compiles);
+			assertEquals(sim.expectedCount,sim.removes); assertEquals(sim.expectedCount,sim.renames);
+			assertEquals(2,sim.uiAssociationReads);
+			assertTrue(result.replacements().stream().allMatch(r->r.compiledExperienceVerified()&&r.installedExperienceVerified()&&
+				r.nextOwnerAfter()!=null&&(r.nextOwnerAfter()&0xe000)==0xe000));
+			assertEquals(sim.original.get(sim.key(id(1003))),sim.scope.get(sim.key(id(1003))));
+			assertEquals(sim.original.get(id(2)+":"+id(1006)),sim.scope.get(id(2)+":"+id(1006)));
+			if (!both) { assertEquals(sim.original.get(sim.key(id(1004))),sim.scope.get(sim.key(id(1004)))); }
+		}
+	}
+	@Test void childItemsAndMismatchedParentCannotMasqueradeAsRootUi() {
+		String hash=plan().entries().get(0).sha256();
+		var childPlan=runtimePlan(List.of(new ScriptMigration.Entry("UI",id(1006),hash)),0,id(50));
+		for (boolean forgedRootKey:new boolean[]{false,true}) {
+			Sim sim=new Sim();
+			if (forgedRootKey) { sim.scope.put(sim.key(id(1006)),item(id(1006),id(2),"UI",565248,"")); }
+			assertThrows(IllegalStateException.class,()->runRuntime(sim,childPlan));
+			assertTrue(sim.events.isEmpty());
+		}
+	}
+	@Test void selectedAndUnselectedUiOrAttacherDriftStopsBeforeRemoval() {
+		String hash=plan().entries().get(0).sha256();
+		for (String[] scenario:List.of(new String[]{"UI",id(1005),id(1005)},
+			new String[]{"UI",id(1005),id(1004)},new String[]{"Attacher",id(1004),id(1005)})) {
+			var selected=runtimePlan(List.of(new ScriptMigration.Entry(scenario[0],scenario[1],hash)),0,id(50));
+			Sim sim=new Sim(); sim.expectedCount=1; sim.driftScript=scenario[2];
+			assertThrows(IOException.class,()->runRuntime(sim,selected));
+			assertEquals(0,sim.removes); assertEquals(1,sim.folder.size());
+			assertFalse(sim.journal.get(sim.journal.size()-1).complete());
+		}
+	}
+	@Test void originalUiExperienceMustMatchBeforeWritesAndAgainBeforeRemoval() {
+		String hash=plan().entries().get(0).sha256();
+		var ui=runtimePlan(List.of(new ScriptMigration.Entry("UI",id(1005),hash)),0,id(50));
+		for (String other:List.of(id(51),Experience.ZERO)) {
+			Sim mismatch=new Sim(); mismatch.expectedCount=1; mismatch.originalUiExperience=other;
+			assertThrows(IllegalStateException.class,()->runRuntime(mismatch,ui)); assertTrue(mismatch.events.isEmpty());
+		}
+		Sim drift=new Sim(); drift.expectedCount=1;
+		drift.originalUiExperience=id(51); drift.changeUiExperienceBeforeRemoval=true;
+		assertThrows(IOException.class,()->runRuntime(drift,ui)); assertEquals(0,drift.removes); assertEquals(1,drift.folder.size());
 	}
 	@Test void rootNameCollisionBlocksBeforeMutationButMatchingChildNameHasAnIndependentNamespace() throws Exception {
 		Sim collision=new Sim(); collision.scope.put(collision.key(id(1099)),item(id(1099),id(1),"HUD",565248,""));
