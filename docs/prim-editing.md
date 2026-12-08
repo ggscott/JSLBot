@@ -659,6 +659,27 @@ unknown parameter types remain eligible when the bytes match; they are not
 silently treated as absent or semantically decoded. Missing/malformed observations,
 an unknown/zero CRC or a missing serial prevent reuse.
 
+For a **new cold root-target in-place upload only**, a mismatch before any upload
+may trigger one additional full stopped-scope read, forcing fresh inventories
+even when their serials match. Re-registration requires the same connection,
+exact prim identities, ownership/permissions, link bindings, script items/assets,
+non-script inventories and decoded properties as that operation's first read.
+Only resolved observations or changed CRC/serial tokens with otherwise identical
+evidence can be re-stamped; persistent geometry, texture, meaningful text, inventory
+or nonempty ExtraParams changes still refuse. Empty ExtraParams encodings may
+reconcile after this deep verification. Repeated drift, older warm caches and
+post-upload uncertainty never receive this exception. No measured geometry
+baseline is needed for this bounded cold in-place check. `coldFingerprintRevalidations`
+counts accepted revalidations; escalation reasons and `deepScopeReads` show their
+cost, and `fullCaptures` remains absent/zero.
+
+Fingerprints ignore only the viewer's create-selected flag (`1 << 1`) and colour/
+alpha styling on **empty** hover text. Full versus compressed updates can represent
+the latter differently without changing rendered content. Other flags and all
+nonempty text remain protected; snapshots and geometry-edit guards are unchanged.
+These representation differences and the previous no-baseline refusal reproduce
+offline, but do not establish which observation caused a particular live failure.
+
 On a matching warm operation:
 
 1. Preflight refreshes all prims' decoded fields and full properties/serials in
@@ -807,6 +828,7 @@ For an **existing Modify script** on the standalone copy, use the additional mig
 primScriptUploadStopped root <standalone-root-UUID> target <exact-containing-prim-UUID> item <exact-task-script-UUID> file "C:\hud\State.preprocessed.lsl"
 primScriptUploadStopped root <standalone-root-UUID> target <exact-containing-prim-UUID> item <exact-task-script-UUID> file "C:\hud\State.preprocessed.lsl" execute true confirmReplace true
 primScriptUploadStopped root <standalone-root-UUID> target <standalone-root-UUID> item <exact-task-script-UUID> file "C:\hud\HUD.preprocessed.lsl" experience <authorized-experience-UUID> execute true confirmReplace true
+primScriptUploadStopped root <standalone-root-UUID> target <standalone-root-UUID> item <exact-unbound-script-UUID> file "C:\hud\Layout.preprocessed.lsl" confirmUnbound true execute true confirmReplace true
 ```
 
 Preview makes no grid requests. Execute requires bot-owned Modify root/target, script Modify, complete helper-confirmed root/child membership, and **every runtime script already stopped** (only the unique root capture helper may run). It checks this scope before and after compilation; a running root controller blocks even when the target is stopped. It refuses helper replacement and never sends start, reset, or stop-after-upload commands. Read-only helper metadata probes do not install, replace or reset the helper.
@@ -818,6 +840,22 @@ preserves it. Any nonzero association requires fresh creator/contributor
 authorization; changed/unknown pre-send metadata or mismatched postcompile
 `GetMetadata` refuses success. Receipts include requested, before and observed
 Experience plus `experienceVerified`. Explicit zero is not a clearing shortcut.
+Successful empty `GetMetadata` maps are retried at most twice (three reads total,
+100 ms between reads); requests, retries and all other failures remain bounded.
+Transport, malformed, error, undefined, invalid or nonempty field-missing responses
+are not inferred to mean unbound and do not receive these retries.
+
+`confirmUnbound true` is a separate explicit opt-in for a known unbound script.
+It sends zero Experience and refuses any observed nonzero association; it cannot
+be combined with `experience` or used to clear a binding. With this consent only,
+a persistently successful empty metadata map can stand for operator-confirmed
+unbound state. Such a readback has `experienceVerified:false` and
+`experienceReadbackObservation:"confirmed-unbound-metadata-field-missing"`,
+not an independently verified association. Observed zero still reports verified.
+Before/readback observation categories and `confirmUnbound` appear in the receipt.
+Without this flag, persistent empty metadata remains a refusal. Preview performs
+no reads or uploads.
+
 The [viewer task upload](https://github.com/secondlife/viewer/blob/develop/indra/newview/llviewerassetupload.cpp)
 always sends `experience`; publicly available client/protocol evidence does not
 establish whether Second Life preserves or clears an existing binding when that
@@ -825,7 +863,7 @@ field is absent. This path no longer depends on that undocumented server behavio
 
 Success checks compiler acknowledgement, non-null `new_asset`, unchanged exact item/name/permissions/membership, and stopped running-state replies. A visible asset ID must match `new_asset`. Hidden/null/zero task asset IDs are **unknown**, including helper IDs: they are not evidence of identical source. A hidden readback returns phase `compiled-stopped-item-verified-asset-hidden`, `assetReadbackVerified:false` and explicit `identityLimitations`; asset binding then rests on the targeted CAPS acknowledgement, not an independent asset readback. No protected asset source is fetched or hidden identifier guessed. The known-asset phase is `compiled-stopped-exact-item-verified`.
 
-Failure returns root/prim/item, sanitized original/observed identities, acknowledged asset when available, phase, error class and stopped/running/unknown readback. Descriptions are SHA256 hashes; raw compiler/source/configuration text and exception causes are not returned. Failed compilation may still update stored source; do not assume rollback. No automatic retry/reset/start occurs. If the simulator reports running despite the false request, the operation reports a **startup barrier violation**: callbacks may already have run. A later stop cannot undo them. No concurrent viewer saves, resets or root-controller starts are safe.
+Failure returns root/prim/item, sanitized original/observed identities, acknowledged asset when available, phase, error class, safe `errorMessage`, performance/escalation evidence and stopped/running/unknown readback. Bot-generated guard messages identify the failed invariant and, for observed property drift, field names rather than values. Arbitrary dependency exception text is withheld because it may contain source/configuration. Descriptions are SHA256 hashes; raw compiler/source/configuration text and exception causes are not returned. Failed compilation may still update stored source; do not assume rollback. No automatic retry/reset/start occurs. If the simulator reports running despite the false request, the operation reports a **startup barrier violation**: callbacks may already have run. A later stop cannot undo them. No concurrent viewer saves, resets or root-controller starts are safe.
 
 **A Modify object does not make its no-Modify scripts editable.** The in-place command cannot migrate protected HUD/FX/State/etc. Use the separately confirmed `hudScriptMigrate` workflow below instead; no protected source is read or compiled in place and no old masks are changed.
 

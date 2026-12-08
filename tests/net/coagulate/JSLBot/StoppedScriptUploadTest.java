@@ -20,6 +20,10 @@ class StoppedScriptUploadTest {
 	static class Service extends HelperInstallTest.Service {
 		boolean failCompile,missingAsset,replaceIdentity,wrongAsset,startDespiteFalse,changeSession,otherRunning,hiddenAsset;
 		boolean denyExperience,missingExperience,wrongExperience;
+		final Set<Integer> emptyMetadataAt=new HashSet<>();
+		final Deque<LLSDMap> metadataReplies=new ArrayDeque<>();
+		int nullMetadataAt,failMetadataAt;
+		Runnable metadataHook;
 		String association=Experience.ZERO;
 		int metadataReads;
 		int callbacks;
@@ -29,6 +33,11 @@ class StoppedScriptUploadTest {
 			assertEquals("GetMetadata",capability); metadataReads++;
 			assertEquals(new LLUUID(ROOT),((LLSDUUID)body.get("object-id")).toLLUUID());
 			assertEquals(new LLUUID(ITEM),((LLSDUUID)body.get("item-id")).toLLUUID());
+			if (metadataHook!=null) { metadataHook.run(); }
+			if (metadataReads==nullMetadataAt) { return null; }
+			if (metadataReads==failMetadataAt) { throw new IllegalStateException("untrusted-metadata-configuration-text"); }
+			if (!metadataReplies.isEmpty()) { return metadataReplies.removeFirst(); }
+			if (emptyMetadataAt.contains(metadataReads)) { return new LLSDMap(); }
 			return missingExperience?new LLSDMap():ExperienceTest.association(association);
 		}
 		@Override public Capture.Meta probeHelper(String root) { return new Capture.Meta(ROOT,HudReadTest.WEARER,0,1); }
@@ -124,7 +133,9 @@ class StoppedScriptUploadTest {
 	}
 	@Test void runningRootControllerBlocksEvenWhenReplacementTargetIsAlreadyStopped() throws Exception {
 		Service s=fixture(); s.items.add(item(InventoryHandoffTest.OFFER,"LSHUD",ROOT)); s.otherRunning=true;
-		assertThrows(IllegalStateException.class,()->execute(s)); assertEquals(0,s.uploads); noStartupPackets(s);
+		var error=assertThrows(IOException.class,()->execute(s));
+		assertTrue(recovery(error).errorMessage().contains("Startup barrier requires only root capture helper running"));
+		assertEquals(0,s.uploads); noStartupPackets(s);
 	}
 	@Test void protectedSourceIsNotCompiledAndHiddenAssetReadbackIsExplicitlyNotCertified() throws Exception {
 		Service s=fixture(); var old=s.items.get(0);
@@ -163,5 +174,72 @@ class StoppedScriptUploadTest {
 		Service s=fixture();
 		assertTrue(s.uploadStoppedScript(ROOT,ROOT,ITEM,SOURCE,false,false,ExperienceTest.EXP).contains(ExperienceTest.EXP.toLowerCase(Locale.ROOT)));
 		assertTrue(s.sent.isEmpty()); assertEquals(0,s.metadataReads);
+	}
+	static Prims.StoppedUploadRecovery recovery(Exception error) {
+		String text=error.getMessage();
+		return Layout.JSON.fromJson(text.substring(text.indexOf("Recovery=")+9),Prims.StoppedUploadRecovery.class);
+	}
+	@Test void explicitUnboundOptionSupportsRootLayoutAndReportsInferredVersusObservedReadback() throws Exception {
+		for (boolean missing:new boolean[]{false,true}) {
+			Service s=fixture(); s.missingExperience=missing;
+			var result=Layout.JSON.fromJson(s.uploadStoppedScript(ROOT,ROOT,ITEM,SOURCE,true,true,null,true),Prims.StoppedUploadRecovery.class);
+			assertEquals(new LLUUID(Experience.ZERO),((LLSDUUID)s.request.get("experience")).toLLUUID());
+			assertEquals(Experience.ZERO,result.experienceRequested()); assertEquals(Experience.ZERO,result.experienceObserved());
+			assertTrue(result.confirmUnbound()); assertEquals(!missing,result.experienceVerified());
+			assertEquals(missing?"confirmed-unbound-metadata-field-missing":"observed",result.experienceReadbackObservation());
+			assertEquals(missing?9:3,s.metadataReads); assertEquals(1,s.uploads);
+			assertFalse(s.running); noStartupPackets(s);
+		}
+		Service s=fixture();
+		assertTrue(s.uploadStoppedScript(ROOT,ROOT,ITEM,SOURCE,false,false,null,true).contains("confirmed-unbound-with-readback"));
+		assertTrue(s.sent.isEmpty()); assertEquals(0,s.metadataReads);
+		assertThrows(IllegalArgumentException.class,()->s.uploadStoppedScript(ROOT,ROOT,ITEM,SOURCE,true,true,ExperienceTest.EXP,true));
+		assertEquals(0,s.uploads);
+	}
+	@Test void transientSuccessfulEmptyMetadataIsBoundedAndNeverInfersAnUnboundExperienceByDefault() throws Exception {
+		Service s=fixture(); s.association=ExperienceTest.EXP;
+		s.emptyMetadataAt.addAll(Set.of(1,2,4,5,7,8));
+		var result=Layout.JSON.fromJson(execute(s),com.google.gson.JsonObject.class);
+		assertTrue(result.get("experienceVerified").getAsBoolean()); assertEquals(9,s.metadataReads); assertEquals(1,s.uploads);
+		assertEquals(6,result.getAsJsonObject("performance").getAsJsonObject("requests").get("experienceMetadataRetries").getAsInt());
+		assertEquals(new LLUUID(ExperienceTest.EXP),((LLSDUUID)s.request.get("experience")).toLLUUID());
+		Service missing=fixture(); missing.missingExperience=true;
+		var error=assertThrows(IOException.class,()->execute(missing));
+		assertEquals(3,missing.metadataReads); assertEquals(0,missing.uploads);
+		assertTrue(recovery(error).errorMessage().contains("metadata-field-missing"));
+		assertFalse(recovery(error).confirmUnbound()); assertNull(recovery(error).experienceRequested());
+	}
+	@Test void unboundModeCannotClearABoundScriptOrAcceptMalformedErrorOrMissingResponses() throws Exception {
+		for (int scenario=0;scenario<7;scenario++) {
+			Service s=fixture();
+			if (scenario==0) { s.association=ExperienceTest.EXP; }
+			if (scenario==1) { s.nullMetadataAt=1; }
+			if (scenario==2) { var map=new LLSDMap(); map.put("error",new LLSDString("untrusted-error-config")); s.metadataReplies.add(map); }
+			if (scenario==3) { var map=new LLSDMap(); map.put("experience",new LLSDString("untrusted-invalid-config")); s.metadataReplies.add(map); }
+			if (scenario==4) { s.metadataReplies.add(CAPS.parseResponse("<llsd><map><key>experience</key><undef/></map></llsd>",true)); }
+			if (scenario==5) { s.failMetadataAt=1; }
+			if (scenario==6) { var map=new LLSDMap(); map.put("status",new LLSDString("untrusted-status-config")); s.metadataReplies.add(map); }
+			var error=assertThrows(Exception.class,()->s.uploadStoppedScript(ROOT,ROOT,ITEM,SOURCE,true,true,null,true));
+			assertFalse(error.getMessage().contains("untrusted-")); assertFalse(error.getMessage().contains(SOURCE));
+			assertEquals(0,s.uploads); assertEquals(1,s.metadataReads); noStartupPackets(s);
+			assertNotNull(recovery(error).errorMessage());
+		}
+	}
+	@Test void changedOrUnavailableAssociationBeforeAndAfterCompileRemainsARefusalNotAnUnboundFallback() throws Exception {
+		for (int scenario=0;scenario<4;scenario++) {
+			Service s=fixture(); s.association=ExperienceTest.EXP;
+			s.metadataReplies.add(ExperienceTest.association(ExperienceTest.EXP));
+			if (scenario<2) {
+				if (scenario==0) { s.metadataReplies.add(ExperienceTest.association(Experience.ZERO)); }
+				else { s.metadataReplies.add(new LLSDMap()); s.metadataReplies.add(new LLSDMap()); s.metadataReplies.add(new LLSDMap()); }
+			} else {
+				s.metadataReplies.add(ExperienceTest.association(ExperienceTest.EXP));
+				if (scenario==2) { s.metadataReplies.add(ExperienceTest.association(Experience.ZERO)); }
+				else { s.metadataReplies.add(new LLSDMap()); s.metadataReplies.add(new LLSDMap()); s.metadataReplies.add(new LLSDMap()); }
+			}
+			var error=assertThrows(IOException.class,()->execute(s)); var result=recovery(error);
+			assertEquals(scenario<2?0:1,s.uploads); assertFalse(result.experienceVerified());
+			assertFalse(result.confirmUnbound()); assertNotNull(result.errorMessage()); noStartupPackets(s);
+		}
 	}
 }

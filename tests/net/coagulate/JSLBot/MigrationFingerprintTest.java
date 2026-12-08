@@ -22,19 +22,28 @@ class MigrationFingerprintTest {
 		final Map<Integer,Short> serials=new HashMap<>();
 		final Map<Integer,Float> positions=new HashMap<>();
 		final Map<Integer,byte[]> extras=new HashMap<>();
+		final Map<Integer,byte[]> textures=new HashMap<>();
+		final Set<Integer> foreignOwned=new HashSet<>();
+		final Map<String,List<TaskInventory.Item>> childItems=new HashMap<>();
 		int rootReads,childReads,probes,bindingReads,rootSelects,childSelects,readPackets,stateReads;
 		boolean reordered,driftDuringUpload,serialDuringUpload,startSiblingDuringUpload;
 		boolean extrasDuringUpload;
+		Runnable afterColdBindings,afterRevalidationBindings;
+		int updateFlags;
+		boolean whiteEmptyText;
 		boolean properties=true;
 		Service(InventoryHandoffTest.Bot bot,Configuration config) { super(bot,config); }
 		void update(int local) {
 			var data=new ObjectUpdate_bObjectData();
 			data.vid=new U32(local); data.vfullid=new LLUUID(uuid(local)); data.vpcode=new U8(9);
-			data.vparentid=new U32(local==42?0:42); data.vownerid=new LLUUID(HudReadTest.WEARER);
+			data.vparentid=new U32(local==42?0:42); data.vownerid=new LLUUID(foreignOwned.contains(local)?HudReadTest.OWNER:HudReadTest.WEARER);
 			data.vcrc=new U32(crcs.getOrDefault(local,1000+local)); data.vscale=new LLVector3(1,1,1);
+			data.vupdateflags=new U32(updateFlags);
+			if (whiteEmptyText) { Arrays.fill(data.vtextcolor.values,0,3,(byte)255); }
 			data.vobjectdata.value=java.nio.ByteBuffer.allocate(60).order(java.nio.ByteOrder.LITTLE_ENDIAN)
 				.putFloat(positions.getOrDefault(local,0f)).array();
 			if (extras.containsKey(local)) { data.vextraparams.value=extras.get(local); }
+			if (textures.containsKey(local)) { data.vtextureentry.value=textures.get(local); }
 			client.region.getObject(local).requested=true;
 			var reply=new ObjectUpdate(); reply.bobjectdata=List.of(data);
 			objects().objectUpdateUDPImmediate(new UDPEvent(client,client.region,reply,"ObjectUpdate"));
@@ -45,11 +54,13 @@ class MigrationFingerprintTest {
 			var result=new ArrayList<WarmEdits.Binding>();
 			for (int local=42;local<124;local++) { result.add(new WarmEdits.Binding(uuid(local),6)); }
 			if (reordered) { Collections.swap(result,1,2); }
+			if (bindingReads==1&&afterColdBindings!=null) { afterColdBindings.run(); }
+			if (bindingReads==2&&afterRevalidationBindings!=null) { afterRevalidationBindings.run(); }
 			return result;
 		}
 		@Override public List<TaskInventory.Item> taskList(String selector) {
 			if (selector.equalsIgnoreCase(ROOT)) { rootReads++; return List.copyOf(items); }
-			childReads++; return List.of();
+			childReads++; return childItems.getOrDefault(selector,List.of());
 		}
 		@Override public boolean scriptRunning(String prim,String item) { stateReads++; return super.scriptRunning(prim,item); }
 		@Override protected LLSDMap uploadTaskScript(Regional region,LLSDMap body,byte[] source) throws IOException {
@@ -72,7 +83,7 @@ class MigrationFingerprintTest {
 					int local=selected.vobjectlocalid.value;
 					if (local==42) { rootSelects++; } else { childSelects++; }
 					var data=new ObjectProperties_bObjectData();
-					data.vobjectid=new LLUUID(uuid(local)); data.vownerid=new LLUUID(HudReadTest.WEARER);
+					data.vobjectid=new LLUUID(uuid(local)); data.vownerid=new LLUUID(foreignOwned.contains(local)?HudReadTest.OWNER:HudReadTest.WEARER);
 					data.vownermask=new U32(0xe000); data.vinventoryserial.value=serials.getOrDefault(local,(short)10);
 					reply.bobjectdata.add(data);
 				}
@@ -213,7 +224,7 @@ class MigrationFingerprintTest {
 				if (scenario==3) { changed=new byte[]{0}; }
 				service.extras.put(local,changed);
 				if (scenario!=2) { service.update(local); }
-				String error=assertThrows(IllegalStateException.class,service::compile).getMessage();
+				String error=assertThrows(IOException.class,service::compile).getMessage();
 				assertTrue(error.contains("Extra parameters differ after deep read"),error);
 				assertEquals(1,service.uploads,"No upload on changed raw dependencies");
 				assertEquals(81,service.childReads,"A changed fingerprint escalates to deep scope");
@@ -223,7 +234,7 @@ class MigrationFingerprintTest {
 	@Test void anUnobservedExtraParameterBlockCannotAuthorizeCachedSuccess() throws Exception {
 		var service=fixture(); service.compile(); service.resetCounters();
 		service.client.region.getObject(43).extraParams=null;
-		assertThrows(IllegalStateException.class,service::compile);
+		assertThrows(IOException.class,service::compile);
 		assertEquals(1,service.uploads); assertEquals(81,service.childReads);
 	}
 	@Test void cachedCrcMismatchInvalidatesKnownGeometryUntilACompleteUpdateArrives() throws Exception {
@@ -242,5 +253,97 @@ class MigrationFingerprintTest {
 		assertTrue(object.crcKnown); assertEquals(99,object.crc);
 		handler.objectUpdateCachedUDPImmediate(new UDPEvent(service.client,service.client.region,packet,"ObjectUpdateCached"));
 		assertEquals(1,requests.size(),"Matching complete cache tokens do not cause repeated update requests");
+	}
+	@Test void coldTokenDriftCanRevalidateIdenticalScopeWithoutAMeasuredGeometryBaseline() throws Exception {
+		var service=fixture(); service.association=ExperienceTest.EXP;
+		service.afterColdBindings=()->{ service.crcs.put(43,99); service.update(43); };
+		var result=service.compile();
+		assertEquals(1,service.uploads); assertTrue(result.get("experienceVerified").getAsBoolean());
+		assertEquals(2,result.getAsJsonObject("performance").getAsJsonObject("requests").get("deepScopeReads").getAsInt());
+		assertEquals(1,result.getAsJsonObject("performance").getAsJsonObject("requests").get("coldFingerprintRevalidations").getAsInt());
+		assertFalse(result.getAsJsonObject("performance").getAsJsonObject("requests").has("fullCaptures"));
+	}
+	@Test void readOnlySelectionFlagsAndInvisibleTextStyleDoNotInvalidateColdFingerprints() throws Exception {
+		var service=fixture(); service.extras.put(43,extra(0x20,1));
+		service.afterColdBindings=()->{
+			service.updateFlags=2; service.whiteEmptyText=true;
+			for (int local=42;local<124;local++) { service.update(local); }
+		};
+		var result=service.compile();
+		assertEquals(1,service.uploads);
+		assertEquals(1,result.getAsJsonObject("performance").getAsJsonObject("requests").get("deepScopeReads").getAsInt());
+	}
+	@Test void coldRegistrationRevalidationPreservesPropertiesInventoryTopologyAndExactScriptScope() throws Exception {
+		for (int scenario=0;scenario<9;scenario++) {
+			var service=fixture(); final int change=scenario;
+			service.afterColdBindings=()->{
+				service.crcs.put(43,99); service.update(43);
+				switch (change) {
+					case 0 -> { service.positions.put(43,1f); service.update(43); }
+					case 1 -> { service.extras.put(43,extra(0x20,1)); service.update(43); }
+					case 2 -> service.reordered=true;
+					case 3 -> {
+						var old=service.items.get(0);
+						service.items.set(0,StoppedScriptUploadTest.item(old.id(),old.name(),InventoryHandoffTest.OFFER));
+					}
+					case 4 -> {
+						var old=service.items.get(0);
+						service.childItems.put(uuid(43),List.of(new TaskInventory.Item(
+							InventoryHandoffTest.OFFER,uuid(43),old.asset(),old.creator(),old.owner(),old.group(),
+							old.baseMask(),old.ownerMask(),old.groupMask(),old.everyoneMask(),old.nextOwnerMask(),false,
+							0,0,0,0,0,"synthetic texture","synthetic-private-description",1)));
+					}
+					case 5 -> { service.updateFlags=1; service.update(43); }
+					case 6 -> service.association=ExperienceTest.EXP;
+					case 7 -> { service.foreignOwned.add(43); service.update(43); }
+					case 8 -> { service.textures.put(43,new byte[]{1,2,3}); service.update(43); }
+					default -> throw new AssertionError();
+				}
+			};
+			var error=assertThrows(IOException.class,service::compile,"scenario "+scenario);
+			var recovery=StoppedScriptUploadTest.recovery(error);
+			assertEquals(0,service.uploads,"No source sent in scenario "+scenario);
+			assertNotNull(recovery.errorMessage()); assertNotNull(recovery.performance());
+			assertFalse(error.getMessage().contains(StoppedScriptUploadTest.SOURCE));
+			assertFalse(error.getMessage().contains("synthetic-private-description"));
+		}
+	}
+	@Test void coldRevalidationIsBoundedAndAlsoGuardsTheLastPrewriteBoundary() throws Exception {
+		var unsettled=fixture();
+		unsettled.afterColdBindings=()->{ unsettled.crcs.put(43,99); unsettled.update(43); };
+		unsettled.afterRevalidationBindings=()->{ unsettled.crcs.put(43,100); unsettled.update(43); };
+		var error=assertThrows(IOException.class,unsettled::compile);
+		assertTrue(StoppedScriptUploadTest.recovery(error).errorMessage().contains("did not settle"));
+		assertEquals(0,unsettled.uploads); assertEquals(162,unsettled.childReads);
+		var lastBoundary=fixture();
+		lastBoundary.metadataHook=()->{
+			if (lastBoundary.metadataReads==2) { lastBoundary.crcs.put(43,99); lastBoundary.update(43); }
+		};
+		var result=lastBoundary.compile(); assertEquals(1,lastBoundary.uploads);
+		assertEquals(1,result.getAsJsonObject("performance").getAsJsonObject("requests").get("coldFingerprintRevalidations").getAsInt());
+		var changedExperience=fixture();
+		changedExperience.metadataHook=()->{
+			if (changedExperience.metadataReads==2) { changedExperience.crcs.put(43,99); changedExperience.update(43); }
+		};
+		changedExperience.afterRevalidationBindings=()->changedExperience.association=ExperienceTest.EXP;
+		error=assertThrows(IOException.class,changedExperience::compile);
+		assertEquals(0,changedExperience.uploads);
+		assertTrue(StoppedScriptUploadTest.recovery(error).errorMessage().contains("Experience association changed during cold revalidation"));
+	}
+	@Test void coldRevalidationMayResolveAnEmptyExtraParamsEncodingButNotNonemptyPayloadChanges() throws Exception {
+		for (boolean empty:new boolean[]{true,false}) {
+			var service=fixture();
+			if (!empty) { service.extras.put(43,extra(0x20,1)); }
+			service.afterColdBindings=()->{
+				service.extras.put(43,empty?new byte[]{0}:extra(0x20,2)); service.update(43);
+			};
+			if (empty) {
+				var result=service.compile(); assertEquals(1,service.uploads);
+				assertEquals(1,result.getAsJsonObject("performance").getAsJsonObject("requests").get("coldFingerprintRevalidations").getAsInt());
+			} else {
+				var error=assertThrows(IOException.class,service::compile); assertEquals(0,service.uploads);
+				assertTrue(StoppedScriptUploadTest.recovery(error).errorMessage().contains("persistent property/ExtraParams drift"));
+			}
+		}
 	}
 }
