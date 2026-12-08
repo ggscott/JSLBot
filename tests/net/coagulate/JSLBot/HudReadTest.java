@@ -249,9 +249,66 @@ class HudReadTest {
 		((net.coagulate.JSLBot.Handlers.Objects)f.bot.getHandler("Objects")).objectUpdateCompressedUDPImmediate(
 			new UDPEvent(f.bot,f.bot.region,packet,"ObjectUpdateCompressed"));
 		assertFalse(f.bot.region.getObject(42).noExtraParams);
+		var extras=f.bot.region.getObject(42).extraParams;
+		assertEquals(List.of(0x30),extras.types());
+		assertEquals(net.coagulate.JSLBot.Prims.ScriptMigration.hash(Arrays.copyOfRange(withExtra,88,95)),extras.sha256());
 		var request=net.coagulate.JSLBot.Prims.PrimPackets.propertiesFamily(
 			new net.coagulate.JSLBot.Prims.PrimPackets.Identity(WEARER,ROOT),ROOT);
 		assertEquals(ROOT,request.bobjectdata.vobjectid.toUUIDString()); assertEquals(0,request.bobjectdata.vrequestflags.value);
+	}
+	static ObjectUpdateCompressed compressedExtra(byte[] extras) {
+		ByteBuffer b=ByteBuffer.allocate(512).order(ByteOrder.LITTLE_ENDIAN);
+		new LLUUID(ROOT).write(b);
+		b.putInt(42).put((byte)9).put((byte)0x62).putInt(123).put((byte)0).put((byte)0);
+		b.putFloat(1).putFloat(1).putFloat(1).put(new byte[24]).putInt(0x20);
+		new LLUUID(OWNER).write(b); b.putInt(7).put(extras);
+		b.put((byte)16).putShort((short)0).putShort((short)0).put(new byte[11]);
+		b.put((byte)1).putShort((short)0).putShort((short)0).putShort((short)0).putInt(0);
+		var data=new ObjectUpdateCompressed_bObjectData(); data.vdata.value=Arrays.copyOf(b.array(),b.position());
+		var packet=new ObjectUpdateCompressed(); packet.bobjectdata=List.of(data); return packet;
+	}
+	static ObjectUpdate fullExtra(byte[] extras) {
+		var data=new ObjectUpdate_bObjectData(); data.vid=new U32(42); data.vfullid=new LLUUID(ROOT);
+		data.vpcode=new U8(9); data.vscale=new LLVector3(1,1,1); data.vparentid=new U32(7);
+		data.vobjectdata.value=new byte[60]; data.vextraparams.value=extras; data.vcrc=new U32(123);
+		var packet=new ObjectUpdate(); packet.bobjectdata=List.of(data); return packet;
+	}
+	@Test void fullAndCompressedUpdatesHashEveryRawExtraParameterByteIncludingUnknownTypes() throws Exception {
+		Fixture f=fixture(); var handler=(net.coagulate.JSLBot.Handlers.Objects)f.bot.getHandler("Objects");
+		byte[] raw=ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN).put((byte)2)
+			.putShort((short)0x20).putInt(16).put(new byte[16]).putShort((short)0xf123).putInt(3).put(new byte[]{1,2,3}).array();
+		handler.objectUpdateUDPImmediate(new UDPEvent(f.bot,f.bot.region,fullExtra(raw),"ObjectUpdate"));
+		var observed=f.bot.region.getObject(42).extraParams;
+		assertEquals(net.coagulate.JSLBot.Prims.ScriptMigration.hash(raw),observed.sha256());
+		assertEquals(List.of(0x20,0xf123),observed.types());
+		assertThrows(UnsupportedOperationException.class,()->observed.types().add(1));
+		handler.objectUpdateCompressedUDPImmediate(new UDPEvent(f.bot,f.bot.region,compressedExtra(raw),"ObjectUpdateCompressed"));
+		assertEquals(observed,f.bot.region.getObject(42).extraParams);
+		raw[raw.length-1]++;
+		assertEquals(observed,f.bot.region.getObject(42).extraParams,"Packet buffer reuse cannot mutate the fingerprint");
+		handler.objectUpdateCompressedUDPImmediate(new UDPEvent(f.bot,f.bot.region,compressedExtra(raw),"ObjectUpdateCompressed"));
+		var changed=f.bot.region.getObject(42).extraParams;
+		assertNotEquals(observed.sha256(),changed.sha256()); assertEquals(123,f.bot.region.getObject(42).crc);
+		var diagnostic=com.google.gson.JsonParser.parseString(f.prims.primFindCommand(f.event(),ROOT)).getAsJsonObject();
+		assertEquals(changed.sha256(),diagnostic.getAsJsonObject("extraParams").get("sha256").getAsString());
+	}
+	@Test void malformedExtraParametersDiscardPriorObservationsInsteadOfAuthorizingReuse() throws Exception {
+		Fixture f=fixture(); var handler=(net.coagulate.JSLBot.Handlers.Objects)f.bot.getHandler("Objects");
+		for (byte[] malformed:List.of(new byte[]{1},new byte[]{0,1},
+			ByteBuffer.allocate(7).order(ByteOrder.LITTLE_ENDIAN).put((byte)1).putShort((short)0x20).putInt(-1).array(),
+			ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).put((byte)1).putShort((short)0x20).putInt(2).put((byte)0).array())) {
+			handler.objectUpdateUDPImmediate(new UDPEvent(f.bot,f.bot.region,fullExtra(new byte[]{0}),"ObjectUpdate"));
+			assertNotNull(f.bot.region.getObject(42).extraParams);
+			handler.objectUpdateUDPImmediate(new UDPEvent(f.bot,f.bot.region,fullExtra(malformed),"ObjectUpdate"));
+			assertNull(f.bot.region.getObject(42).extraParams); assertNull(f.bot.region.getObject(42).primState);
+			assertFalse(f.bot.region.getObject(42).noExtraParams);
+		}
+		handler.objectUpdateUDPImmediate(new UDPEvent(f.bot,f.bot.region,fullExtra(new byte[]{0}),"ObjectUpdate"));
+		var compressed=compressedExtra(new byte[]{1});
+		compressed.bobjectdata.get(0).vdata.value=Arrays.copyOf(compressed.bobjectdata.get(0).vdata.value,90);
+		handler.objectUpdateCompressedUDPImmediate(new UDPEvent(f.bot,f.bot.region,compressed,"ObjectUpdateCompressed"));
+		assertNull(f.bot.region.getObject(42).extraParams); assertNull(f.bot.region.getObject(42).primState);
+		assertFalse(f.bot.region.getObject(42).noExtraParams);
 	}
 	@Test void discoveryWaitsForLateAutoAttachmentWithoutOwnerFiltering() throws Exception {
 		Fixture f=fixture(); f.bot.region.killObject(42);

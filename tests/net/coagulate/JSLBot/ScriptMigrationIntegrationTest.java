@@ -48,6 +48,11 @@ class ScriptMigrationIntegrationTest {
 		int rootReads,childReads;
 		boolean fast,delayReadbacks,violateStartupAfterLastInstall,driftAfterCompileScope;
 		boolean fingerprinted;
+		byte[] childExtras=new byte[0];
+		boolean observeCapture,loseProperties;
+		String hoverText;
+		int expectedBackups=2;
+		final Map<Integer,Float> positions=new HashMap<>();
 		List<TaskInventory.Item> delayed;
 		boolean wrongCompiledExperience,wrongInstalledExperience,wrongOriginalUi,wrongInstalledUi,denyAuthorization,capNextOwner,missingAssociation,unboundAssociation;
 		TaskInventory.Item broaden(TaskInventory.Item item,boolean nextOwner) {
@@ -86,6 +91,20 @@ class ScriptMigrationIntegrationTest {
 			if (violateStartupAfterLastInstall&&captures==5) {
 				runningItem=items.stream().filter(item->item.name().equals("HUD")).findFirst().orElseThrow().id();
 			}
+			if (observeCapture) {
+				var prims=new ArrayList<Layout.Prim>();
+				for (Layout.Prim prim:baseline.prims()) {
+					primReadCommand(new CommandEvent(client,client.region,"primRead",Map.of(),null),prim.uuid());
+					var object=client.region.getObject(new LLUUID(prim.uuid())); var state=object.primState;
+					prims.add(new Layout.Prim(prim.link(),prim.uuid(),Integer.toUnsignedLong(object.id.value),
+						object.fullProperties.name(),object.fullProperties.description(),state.position(),state.rotation(),state.scale(),
+						state.shape(),prim.faceCount(),new TextureEntry(Base64.getDecoder().decode(state.textureEntry())).faces(prim.faceCount()),
+						hoverText!=null&&prim.link()==1?new Layout.Text(hoverText,new Layout.Vec(1,1,1),1):state.text(),
+						state.textureEntry(),state.mediaUrl()));
+				}
+				return new Layout.Snapshot(1,ROOT.toLowerCase(Locale.ROOT),null,0,client.region.handle(),runtime,
+					System.currentTimeMillis(),prims.size(),prims);
+			}
 			return baseline;
 		}
 		@Override public List<TaskInventory.Item> taskList(String selector) {
@@ -117,6 +136,7 @@ class ScriptMigrationIntegrationTest {
 			return states;
 		}
 		@Override protected void send(Regional region,Message packet) {
+			if (loseProperties&&packet instanceof ObjectSelect) { sent.add(packet); return; }
 			if (packet instanceof RequestMultipleObjects refresh) {
 				sent.add(packet); var reply=new ObjectUpdate(); reply.bobjectdata=new ArrayList<>();
 				for (var requested:refresh.bobjectdata) {
@@ -124,7 +144,15 @@ class ScriptMigrationIntegrationTest {
 					data.vid=object.id; data.vfullid=object.fullid; data.vpcode=new U8(9);
 					if (fingerprinted) { data.vcrc=new U32(1000+object.id.value); }
 					data.vparentid=new U32(object.primState.parentId()); data.vownerid=object.updateOwner;
-					data.vscale=new LLVector3(1,1,1); data.vobjectdata.value=new byte[60]; reply.bobjectdata.add(data);
+					if (object.id.value==43) { data.vextraparams.value=childExtras; }
+					if (observeCapture) { data.vtextureentry.value=new byte[47]; }
+					if (hoverText!=null&&object.id.value==42) {
+						data.vtext=new Variable1(hoverText); Arrays.fill(data.vtextcolor.values,0,3,(byte)255);
+					}
+					data.vscale=new LLVector3(1,1,1);
+					data.vobjectdata.value=java.nio.ByteBuffer.allocate(60).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+						.putFloat(positions.getOrDefault(object.id.value,0f)).array();
+					reply.bobjectdata.add(data);
 				}
 				objects().objectUpdateUDPImmediate(new UDPEvent(client,region,reply,"ObjectUpdate"));
 			} else if (packet instanceof CreateInventoryFolder create) {
@@ -140,7 +168,7 @@ class ScriptMigrationIntegrationTest {
 			} else if (packet instanceof RezScript rez) {
 				sent.add(packet); events.add("stage");
 				if (fast&&delayReadbacks) { delayed=List.copyOf(items); }
-				assertEquals(2,folder.backups.size(),"Every protected original must be backed up first");
+				assertEquals(expectedBackups,folder.backups.size(),"Every protected original must be backed up first");
 				assertEquals(0,rez.bupdateblock.venabled.value,"Never run default script state_entry");
 				assertEquals(42,rez.bupdateblock.vobjectlocalid.value);
 				var created=HelperInstallTest.script(UUID.randomUUID().toString(),PrimTracking.string(rez.binventoryblock.vname.value),0xe000);
@@ -148,7 +176,7 @@ class ScriptMigrationIntegrationTest {
 				items.add(permissionDrift==1?broaden(created,false):created);
 			} else if (packet instanceof RemoveTaskInventory remove) {
 				sent.add(packet); events.add("remove");
-				if (!fast) { assertEquals(2,compilations,"Every source must compile before any removal"); }
+				if (!fast) { assertEquals(expectedBackups,compilations,"Every source must compile before any removal"); }
 				if (fast&&delayReadbacks) { delayed=List.copyOf(items); }
 				assertTrue(items.removeIf(i->new LLUUID(i.id()).equals(remove.binventorydata.vitemid)));
 			} else if (packet instanceof UpdateTaskInventory update) {
@@ -239,6 +267,22 @@ class ScriptMigrationIntegrationTest {
 		}
 		s.baseline=new Layout.Snapshot(1,ROOT.toLowerCase(Locale.ROOT),null,0,1,"reindexed-awaiting-script-migration",0,2,prims); return s;
 	}
+	void eightyTwoPrims(Service s) {
+		var prims=new ArrayList<>(s.baseline.prims());
+		for (int local=44;local<124;local++) {
+			String uuid=String.format("abcde123-0000-0000-0000-%012d",local);
+			var data=new ObjectUpdate_bObjectData(); data.vid=new U32(local); data.vfullid=new LLUUID(uuid);
+			data.vparentid=new U32(42); data.vpcode=new U8(9); data.vscale=new LLVector3(1,1,1);
+			data.vownerid=new LLUUID(HudReadTest.WEARER); data.vobjectdata.value=new byte[60];
+			s.client.region.getObject(local).requested=true;
+			var packet=new ObjectUpdate(); packet.bobjectdata=List.of(data);
+			s.objects().objectUpdateUDPImmediate(new UDPEvent(s.client,s.client.region,packet,"ObjectUpdate"));
+			var p=prims.get(1);
+			prims.add(new Layout.Prim(prims.size()+1,uuid,local,p.name(),p.description(),p.position(),p.rotation(),
+				p.scale(),p.shape(),p.faceCount(),p.faces(),p.text(),p.textureEntry(),p.mediaUrl()));
+		}
+		s.baseline=new Layout.Snapshot(1,ROOT.toLowerCase(Locale.ROOT),null,0,1,"reindexed-awaiting-script-migration",0,82,prims);
+	}
 	Prims.ScriptManifest manifest(Service s) throws Exception {
 		Path baseline=files.resolve("measured.json"),source=files.resolve("built.lsl");
 		Files.writeString(baseline,Layout.JSON.toJson(s.baseline)); Files.writeString(source,SOURCE);
@@ -253,9 +297,86 @@ class ScriptMigrationIntegrationTest {
 			new Prims.ScriptSource("Attacher",HudReadTest.OWNER,source.file(),source.sha256())));
 	}
 	String digest(Service s,Prims.ScriptManifest m) throws Exception {
-		String preview=s.migrateScripts(m,InventoryHandoffTest.FOLDER,false,false,null,null);
+		return digest(s,m,0);
+	}
+	String digest(Service s,Prims.ScriptManifest m,int nextOwnerBits) throws Exception {
+		String preview=s.migrateScripts(m,InventoryHandoffTest.FOLDER,false,false,null,null,EXPERIENCE,nextOwnerBits,false);
 		assertTrue(s.events.isEmpty(),"Preview sends no inventory/script mutations");
 		return Layout.JSON.fromJson(preview,com.google.gson.JsonObject.class).get("previewHash").getAsString();
+	}
+	Prims.ScriptManifest capturedManifest(Service s) throws Exception {
+		s.fingerprinted=true; s.observeCapture=true; s.expectedBackups=1; s.hoverText="Stopped HUD status";
+		s.childExtras=MigrationFingerprintTest.extra(0x20,1);
+		var input=manifest(s); Path path=files.resolve("captured-"+UUID.randomUUID()+".json");
+		var event=new CommandEvent(s.client,s.client.region,"hudCapture",Map.of(),null); event.localConsole(true);
+		String receipt=s.hudCaptureCommand(event,
+			ROOT,path.toString(),"reindexed-awaiting-script-migration");
+		String hash=ScriptMigration.hash(Files.readAllBytes(path));
+		assertTrue(receipt.contains("sha256="+hash)); assertTrue(receipt.contains("registered-same-process-not-cold-trusted"),receipt);
+		return new Prims.ScriptManifest(1,ROOT,path.toString(),hash,List.of(input.scripts().get(0)));
+	}
+	@Test void fileBackedHudCaptureIsReusedByAColdSingleScriptMigrationAndSubsequentWarmMigration() throws Exception {
+		var s=fixture(); eightyTwoPrims(s); var manifest=capturedManifest(s);
+		assertEquals(1,s.captures); assertTrue(s.events.isEmpty(),"Capture never mutates inventory or scripts");
+		var first=Layout.parse(s.migrateScripts(manifest,InventoryHandoffTest.FOLDER,true,true,digest(s,manifest,0xe000),
+			files.resolve("captured-first.jsonl"),EXPERIENCE,0xe000,true),ScriptMigration.Recovery.class);
+		assertTrue(first.complete()); assertEquals(1,s.captures,"Do not capture again merely to validate the capture file");
+		assertEquals(1L,first.performance().requests().get("cachedCaptureReuses"));
+		assertEquals(1L,first.performance().requests().get("deepScopeReads"),"Capture does not certify scripts stopped");
+		assertEquals(81,s.childReads); assertEquals(82,first.fingerprint().prims().size());
+		assertFalse(first.performance().requests().containsKey("fullCaptures"));
+		assertEquals(manifest.baselineSha256(),first.baselineSha256());
+		assertEquals(0xe000,first.replacements().get(0).nextOwnerAfter()&0xe000);
+		System.out.println("Synthetic captured 82-prim single-script migration: "+first.performance().requests());
+		s.folder.backups.clear(); s.folder.created=false; s.events.clear(); s.compilations=0; s.childReads=0;
+		var source=manifest.scripts().get(0);
+		var current=new Prims.ScriptSource("HUD",s.items.stream().filter(i->i.name().equals("HUD")).findFirst().orElseThrow().id(),
+			source.file(),source.sha256());
+		var warm=new Prims.ScriptManifest(1,ROOT,manifest.baseline(),manifest.baselineSha256(),List.of(current));
+		var next=Layout.parse(s.migrateScripts(warm,InventoryHandoffTest.FOLDER,true,true,digest(s,warm,0xe000),
+			files.resolve("captured-warm.jsonl"),EXPERIENCE,0xe000,true),ScriptMigration.Recovery.class);
+		assertTrue(next.complete()); assertEquals(1,s.captures); assertEquals(0,s.childReads);
+		assertFalse(next.performance().requests().containsKey("deepScopeReads"));
+		assertFalse(next.performance().requests().containsKey("fullCaptures"));
+		assertEquals(2L,next.performance().requests().get("fingerprintBoundaryReads"));
+		assertTrue(next.performance().requests().get("cachedGeometryChecks")>0);
+		System.out.println("Synthetic warm 82-prim single-script migration: "+next.performance().requests());
+		assertTrue(s.sent.stream().noneMatch(p->p instanceof SetScriptRunning||p instanceof ScriptReset));
+	}
+	@Test void changedCaptureFileBytesRequireOneDeepCaptureEvenWhenTheParsedLayoutIsUnchanged() throws Exception {
+		var s=fixture(); var original=capturedManifest(s);
+		Files.writeString(Path.of(original.baseline()),"\n",StandardOpenOption.APPEND);
+		var changed=new Prims.ScriptManifest(1,ROOT,original.baseline(),ScriptMigration.hash(Files.readAllBytes(Path.of(original.baseline()))),
+			original.scripts());
+		var result=Layout.parse(s.migrateScripts(changed,InventoryHandoffTest.FOLDER,true,true,digest(s,changed),
+			files.resolve("changed-file.jsonl")),ScriptMigration.Recovery.class);
+		assertTrue(result.complete()); assertEquals(2,s.captures);
+		assertEquals(1L,result.performance().requests().get("fullCaptures"));
+		assertEquals(1L,result.performance().requests().get("captureCacheEscalations"));
+		assertTrue(result.performance().escalations().contains("captured-baseline-baseline-sha256-mismatch"));
+	}
+	@Test void capturedGeometryOrExtraParameterDriftCannotAuthorizeSingleScriptMutation() throws Exception {
+		for (boolean geometry:new boolean[]{true,false}) {
+			var s=fixture(); var manifest=capturedManifest(s);
+			if (geometry) { s.positions.put(43,1f); } else { s.childExtras=MigrationFingerprintTest.extra(0x20,2); }
+			String hash=digest(s,manifest);
+			assertThrows(IllegalStateException.class,()->s.migrateScripts(manifest,InventoryHandoffTest.FOLDER,true,true,hash,
+				files.resolve("capture-drift-"+geometry+".jsonl")));
+			assertTrue(s.events.isEmpty(),"Drift must refuse before any backup/stage/compile/remove");
+			assertEquals(0,s.compilations);
+		}
+	}
+	@Test void capturedBaselinesAreNotTrustedAfterLoginChangeOrLostBoundaryReplies() throws Exception {
+		var s=fixture(); var manifest=capturedManifest(s); s.client.session=LLUUID.random();
+		var result=Layout.parse(s.migrateScripts(manifest,InventoryHandoffTest.FOLDER,true,true,digest(s,manifest),
+			files.resolve("new-login.jsonl")),ScriptMigration.Recovery.class);
+		assertEquals(2,s.captures); assertEquals(1L,result.performance().requests().get("fullCaptures"));
+		assertTrue(result.performance().escalations().contains("captured-baseline-connection-or-login-changed"));
+		s=fixture(); manifest=capturedManifest(s); s.loseProperties=true;
+		var lost=s; var input=manifest; String hash=digest(s,manifest);
+		assertThrows(IllegalStateException.class,()->lost.migrateScripts(input,InventoryHandoffTest.FOLDER,true,true,hash,
+			files.resolve("lost-boundary.jsonl")));
+		assertTrue(s.events.isEmpty()); assertEquals(0,s.compilations);
 	}
 	Path fastBackups(Service s,Prims.ScriptManifest m,String suffix) throws Exception {
 		Path prior=files.resolve("prior-"+suffix+".jsonl"); s.failSecondCompile=true;
@@ -408,26 +529,14 @@ class ScriptMigrationIntegrationTest {
 		assertFalse(Files.readString(journal).contains(DESCRIPTION)); assertFalse(Layout.JSON.toJson(result).contains(SOURCE));
 	}
 	@Test void warmEightyTwoPrimMigrationReusesValidatedGeometryAndPersistsTheNewFingerprintWithoutAClosingFullWalk() throws Exception {
-		var s=fixture(); s.fingerprinted=true;
-		var prims=new ArrayList<>(s.baseline.prims());
-		for (int local=44;local<124;local++) {
-			String uuid=String.format("abcde123-0000-0000-0000-%012d",local);
-			var data=new ObjectUpdate_bObjectData(); data.vid=new U32(local); data.vfullid=new LLUUID(uuid);
-			data.vparentid=new U32(42); data.vpcode=new U8(9); data.vscale=new LLVector3(1,1,1);
-			data.vownerid=new LLUUID(HudReadTest.WEARER); data.vobjectdata.value=new byte[60];
-			s.client.region.getObject(local).requested=true;
-			var packet=new ObjectUpdate(); packet.bobjectdata=List.of(data);
-			s.objects().objectUpdateUDPImmediate(new UDPEvent(s.client,s.client.region,packet,"ObjectUpdate"));
-			var p=prims.get(1);
-			prims.add(new Layout.Prim(prims.size()+1,uuid,local,p.name(),p.description(),p.position(),p.rotation(),
-				p.scale(),p.shape(),p.faceCount(),p.faces(),p.text(),p.textureEntry(),p.mediaUrl()));
-		}
-		s.baseline=new Layout.Snapshot(1,ROOT.toLowerCase(Locale.ROOT),null,0,1,"reindexed-awaiting-script-migration",0,82,prims);
+		var s=fixture(); s.fingerprinted=true; s.childExtras=MigrationFingerprintTest.extra(0x20,1);
+		eightyTwoPrims(s);
 		var m=manifest(s); Path firstJournal=files.resolve("fingerprint-first.jsonl");
 		var first=Layout.parse(s.migrateScripts(m,InventoryHandoffTest.FOLDER,true,true,digest(s,m),firstJournal),ScriptMigration.Recovery.class);
 		assertTrue(first.complete()); assertEquals(1,s.captures,"Only cold registration needs a full geometry capture");
 		assertEquals(1L,first.performance().requests().get("deepScopeReads"));
 		assertEquals(81,s.childReads); assertEquals(82,first.fingerprint().prims().size());
+		assertEquals(List.of(0x20),first.fingerprint().prims().get(CHILD.toLowerCase(Locale.ROOT)).extraParams().types());
 		s.folder.backups.clear(); s.folder.created=false; s.events.clear(); s.compilations=0; s.rootReads=0; s.childReads=0;
 		var replacements=m.scripts().stream().map(source->new Prims.ScriptSource(source.name(),
 			s.items.stream().filter(i->i.name().equals(source.name())).findFirst().orElseThrow().id(),source.file(),source.sha256())).toList();
@@ -445,6 +554,15 @@ class ScriptMigrationIntegrationTest {
 		assertEquals(result.fingerprint(),persisted.fingerprint());
 		assertFalse(Files.readString(journal).contains(DESCRIPTION)); assertFalse(Files.readString(journal).contains(SOURCE));
 		assertTrue(s.sent.stream().noneMatch(p->p instanceof SetScriptRunning||p instanceof ScriptReset));
+		var changedSources=warm.scripts().stream().map(source->new Prims.ScriptSource(source.name(),
+			s.items.stream().filter(i->i.name().equals(source.name())).findFirst().orElseThrow().id(),source.file(),source.sha256())).toList();
+		var changed=new Prims.ScriptManifest(warm.version(),warm.root(),warm.baseline(),warm.baselineSha256(),changedSources);
+		s.childExtras=MigrationFingerprintTest.extra(0x20,2); s.events.clear();
+		String hash=digest(s,changed);
+		var failure=assertThrows(IllegalStateException.class,()->s.migrateScripts(changed,InventoryHandoffTest.FOLDER,
+			true,true,hash,files.resolve("changed-extras.jsonl")));
+		assertTrue(failure.getMessage().contains("Extra parameters differ after deep read"));
+		assertTrue(s.events.isEmpty(),"A matching measured layout must not silently rebaseline arbitrary ExtraParams drift");
 	}
 	@Test void actualBackendReplacesUiAndAttacherWithBackupsAndVerifiedExperience() throws Exception {
 		var s=fixture(); var originalHelper=s.items.get(2); var m=uiManifest(s);

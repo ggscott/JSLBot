@@ -653,8 +653,11 @@ in-place uploads retain their existing full-scope path and invalidate the root's
 warm migration cache. `hudScriptMigrateFast` already has targeted root reads and
 keeps its existing explicit prior-backup/root-only contract; it does not acquire
 a whole-linkset certificate from this optimization.
-Prims with extra parameters outside the decoded static-layout fingerprint remain
-on the full path; an unknown/zero CRC or missing serial also disables eligibility.
+Full and compressed updates fingerprint the complete raw ExtraParams block,
+including its count, type/length headers and every payload byte. Nonempty and
+unknown parameter types remain eligible when the bytes match; they are not
+silently treated as absent or semantically decoded. Missing/malformed observations,
+an unknown/zero CRC or a missing serial prevent reuse.
 
 On a matching warm operation:
 
@@ -672,14 +675,48 @@ On a matching warm operation:
    state boundary checks. Verify expected script changes, then write a local tag:
    no mandatory closing full scope or full HUD capture.
 
+A file-backed `hudCapture` also registers its exact emitted UTF-8 SHA-256,
+measured snapshot and complete per-prim fingerprint in this process. Its response
+includes `sha256` and `migrationBaselineCache`; only
+`registered-same-process-not-cold-trusted` is eligible. A following thorough
+migration with that `baselineSha256` reuses the measured capture after its
+normal fresh property/serial/binding and stopped-scope checks, rather than
+capturing the same HUD again. Snapshot/helper values must agree with the
+complete-update observations, including legacy face values and floating-text
+alpha (which is inverted on the wire). The command reports an explicit
+`unavailable:<reason>` when registration is unsafe; writing the snapshot alone
+is not a cache certificate.
+
+This registration does not certify scripts stopped or skip their inventory,
+backup, Experience or permission guards. If no stopped-scope cache exists,
+the next migration still performs one deep scope, but no additional full
+capture when the registered fingerprint matches. A matching existing stopped
+cache avoids that deep scope too. Changed file bytes, root/connection identity,
+properties, raw ExtraParams, CRC/serial or bindings cannot authorize a reuse.
+Capture registration is bounded, memory-only and cleared on login; no baseline
+file is trusted merely because it exists after restart. A returned JSON capture
+without `file` does not register a file SHA.
+
 The JSONL recovery records and successful receipts include `fingerprint` with
 `schemaVersion`, a cache `buildRevision` and `parentRevision` (not the HUD's
 semantic version), exact root, logical bindings, per-prim observed CRC/serial and
-property hashes, and a sanitized script identity/visible-asset hash. These tags
+property hashes, each prim's `extraParams.sha256` and unsigned `extraParams.types`,
+and a sanitized script identity/visible-asset hash. These tags
 are evidence, **not cold-start trust**. Source/baseline/preview hashes remain in the
 existing migration journal; source/configuration text is never added. In-place
 uploads return their tag in the receipt, without creating a separate persistence
 store. Failure discards reuse; it does not retry an upload or inventory mutation.
+
+Receipt `performance.requests` distinguishes `scopeReads` (all checkpoints)
+from actual `deepScopeReads`, `fullCaptures`, `cachedGeometryChecks` and
+`fingerprintBoundaryReads`. A matching file-backed capture produces
+`cachedCaptureReuses: 1` at the first geometry guard; subsequent geometry
+guards stay cached. For a single-script migration, expect **zero full captures,
+at most one deep scope**, and no mandatory closing full walk. With an already
+warm stopped scope, expect two compact `fingerprintBoundaryReads` and zero deep
+scopes. Counters with zero occurrences are omitted. `captureCacheEscalations`
+and `performance.escalations` explain a rejected capture reuse. The original
+external `hudCapture` time is outside the migration receipt.
 
 **CRC coverage is deliberately not assumed.** The
 [ObjectUpdate protocol notes](https://wiki.secondlife.com/wiki/ObjectUpdate)
@@ -693,6 +730,7 @@ update invalidates its decoded-cache status and requests a complete update.
 | Dependency | Independent fast-path evidence; CRC is not its proof |
 |---|---|
 | Geometry, raw textures, text, media, ownership and labels | Fresh batched complete updates/properties at boundaries; observed field hashes between steps |
+| ExtraParams (including unrecognized types) | SHA-256 of exact raw bytes in full/compressed updates; fresh boundary observations and cached hash comparisons between steps |
 | Link order, UUID membership and face count | Compact authenticated helper bindings at boundaries; cached object ancestry/identity checks between steps |
 | Root task/source/permissions | Fresh root task inventory even when serial is unchanged; exact intended item/visible asset/permission comparisons |
 | Child task inventory | Fresh boundary serials and matching cached identities; deep inventory read on changed/unknown serial |
@@ -704,6 +742,10 @@ prevent reuse. Where the connection and measured baseline permit, scope anomalie
 escalate to the deep scope and full layout verification; incompatible observations
 still refuse. An in-place fingerprint mismatch without a measured baseline requires
 full registration/revalidation rather than silently accepting a new base.
+ExtraParams drift escalates to a deep read even if the CRC/serial are unchanged.
+If the changed bytes persist, refuse rather than rebaseline them: the measured
+layout does not semantically validate arbitrary extra parameters. An empty block
+and an encoded zero count have distinct hashes; a wire-format change also escalates.
 Missing/conflicting replies, connection changes or unrecognized root inventory
 changes abort safely. They cannot be converted into a successful cache hit.
 Hidden asset IDs remain unknown source identity, even after a deep walk.
@@ -714,6 +756,16 @@ still request stopped execution, and the bot sends no startup/reset packets.
 Do not edit/reset/start scripts concurrently. Backups-before-removal, all-compiles-
 before-removal, Experience checks, next-owner readbacks and recovery semantics are
 unchanged.
+
+The old `unsupported-extra-parameters:<uuid>` diagnostic retained only a boolean,
+not the parameter type. A UUID or that diagnostic cannot identify the type
+retrospectively. New receipts and `primFind`/`primRead` expose type IDs and the hash,
+never the raw payload. The [viewer type definitions](https://github.com/secondlife/viewer/blob/develop/indra/llprimitive/llprimitive.h)
+include flexible `0x10`, light `0x20`, sculpt `0x30`, projector `0x40`, mesh `0x60`,
+extended mesh `0x70`, render material `0x80` and reflection probe `0x90`.
+These observations do not prove the contents of referenced mesh/material assets.
+This migration-only change does not broaden scoped geometry edits or rez-surface
+checks that still require `noExtraParams`.
 
 **Single root in-place recompile budget (estimates, not live timings):** the offline
 82-prim/22-script fake performs 27 prim-read packets, 48 script-state method reads,
@@ -994,7 +1046,10 @@ every original removal, after every installation, and finally; staging each
 stopped script does not add a separate full capture. A two-script fallback batch
 uses six full captures and a one-script fallback uses four. Once a full scope,
 measured geometry and usable CRC/serial/binding observations establish a warm
-fingerprint, subsequent guards use the compact checks above instead. Detected
+fingerprint, subsequent guards use the compact checks above instead. A matching
+same-process file-backed `hudCapture` supplies that measured geometry without
+the initial internal capture, so all four single-script geometry guards can be
+cached. Detected
 staging drift blocks removal or triggers deep revalidation; existing recovery
 records retain staged items and backups. No wall-clock success is guaranteed.
 

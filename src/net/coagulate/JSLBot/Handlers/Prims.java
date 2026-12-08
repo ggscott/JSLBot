@@ -57,7 +57,8 @@ public class Prims extends Handler {
 	}
 	private record ReadBatch(Connection connection,Map<String,FreshPrim> prims) {}
 	private record InventoryRead(FreshPrim prim,short serial,List<TaskInventory.Item> items) {}
-	private record MigrationPrim(FreshPrim identity,int crc,Short serial,String state,String properties) {}
+	private record MigrationPrim(FreshPrim identity,int crc,Short serial,String state,String properties,
+	                             PrimTracking.ExtraParams extraParams) {}
 	private static final class MigrationCache {
 		final Connection connection;
 		final String root;
@@ -66,6 +67,7 @@ public class Prims extends Handler {
 		Map<String,TaskInventory.Item> otherRootItems=Map.of();
 		Map<String,TaskInventory.Item> scripts;
 		Layout.Snapshot baseline;
+		String baselineSha256;
 		String revision=UUID.randomUUID().toString();
 		String parentRevision;
 		MigrationCache(Connection connection,String root,Map<String,MigrationPrim> prims,Map<String,TaskInventory.Item> scripts) {
@@ -73,6 +75,8 @@ public class Prims extends Handler {
 		}
 	}
 	private final Map<String,MigrationCache> migrationCaches=new ConcurrentHashMap<>();
+	private record MeasuredCapture(String sha256,Layout.Snapshot snapshot,MigrationCache fingerprint) {}
+	private final Map<String,MeasuredCapture> measuredCaptures=new ConcurrentHashMap<>();
 	private static final class MigrationMetrics {
 		final long start=System.nanoTime();
 		long phaseStart=start,scopeNanos,captureNanos;
@@ -231,7 +235,7 @@ public class Prims extends Handler {
 		if (value<min||value>max) { throw new IllegalArgumentException(key+" must be "+min+".."+max+" ms"); }
 		return value;
 	}
-	@Override public void loggedIn() { loginStarted=System.nanoTime(); manualSelections.clear(); inventoryOffers.clear(); listenerWindows.clear(); warmBuilds.clear(); migrationCaches.clear(); }
+	@Override public void loggedIn() { loginStarted=System.nanoTime(); manualSelections.clear(); inventoryOffers.clear(); listenerWindows.clear(); warmBuilds.clear(); migrationCaches.clear(); measuredCaptures.clear(); }
 	@Override public void maintenance() {
 		if (bot.quitting()) {
 			int cancelled=commandWorker.shutdownNow().size();
@@ -1765,8 +1769,9 @@ public class Prims extends Handler {
 		ReadOperation operation=readOperation.get();
 		for (ObjectData object:migrationMembers(connection,root)) {
 			String uuid=Reindex.id(object.fullid.toUUIDString());
+			PrimTracking.ExtraParams extraParams=object.extraParams;
 			String unavailable=object.primState==null||object.fullProperties==null?"missing-complete-observation":
-				!object.crcKnown||object.crc==0?"missing-crc":!object.noExtraParams?"unsupported-extra-parameters":
+				!object.crcKnown||object.crc==0?"missing-crc":extraParams==null?"missing-extra-parameters":
 				object.fullProperties.inventorySerial()==null?"missing-inventory-serial":
 				operation!=null&&operation.inventoryAnomalies.contains(uuid)?"inventory-header-serial-mismatch":null;
 			if (unavailable!=null) {
@@ -1778,7 +1783,7 @@ public class Prims extends Handler {
 				return null;
 			}
 			stamps.put(uuid,new MigrationPrim(new FreshPrim(object),object.crc,
-				object.fullProperties.inventorySerial(),migrationState(object),migrationProperties(object)));
+				object.fullProperties.inventorySerial(),migrationState(object),migrationProperties(object),extraParams));
 		}
 		MigrationCache cache=new MigrationCache(connection,root,stamps,scripts);
 		cache.otherRootItems=operation==null?Map.of():operation.otherRootItems;
@@ -1800,7 +1805,8 @@ public class Prims extends Handler {
 			stamp.identity().check(connection);
 			ObjectData object=stamp.identity().object();
 			if (!object.crcKnown||object.crc==0) { return "missing-crc:"+entry.getKey(); }
-			if (!object.noExtraParams) { return "unsupported-extra-parameters:"+entry.getKey(); }
+			if (object.extraParams==null) { return "missing-extra-parameters:"+entry.getKey(); }
+			if (!stamp.extraParams().equals(object.extraParams)) { return "extra-parameters-changed:"+entry.getKey(); }
 			if (object.fullProperties.inventorySerial()==null) { return "missing-inventory-serial:"+entry.getKey(); }
 			if (conflictingUpdateOwner(object,connection.agent())) { return "conflicting-update-owner:"+entry.getKey(); }
 			if (!migrationState(object).equals(stamp.state())||!migrationProperties(object).equals(stamp.properties())) {
@@ -1869,6 +1875,7 @@ public class Prims extends Handler {
 		Map<String,TaskInventory.Item> scope=deepStoppedUploadScope(connection,root);
 		if (cache!=null) {
 			if (first) { verifyUploadScope(cache.scripts,scope,null,null); }
+			verifyMigrationExtras(cache);
 			if (cache.baseline==null) {
 				throw new IllegalStateException("Stopped fingerprint mismatch; full registration required before retry: "+mismatch);
 			}
@@ -1877,7 +1884,9 @@ public class Prims extends Handler {
 		}
 		operation.batch=readBatch(connection,migrationMembers(connection,root));
 		operation.migration=migrationCache(connection,root,scope,null);
-		if (operation.migration!=null&&cache!=null) { operation.migration.baseline=cache.baseline; }
+		if (operation.migration!=null&&cache!=null) {
+			operation.migration.baseline=cache.baseline; operation.migration.baselineSha256=cache.baselineSha256;
+		}
 		return scope;
 	}
 	private void finishMigrationCache(ReadOperation operation,Map<String,TaskInventory.Item> scripts) {
@@ -1886,7 +1895,8 @@ public class Prims extends Handler {
 		if (mismatch!=null) { throw new IllegalStateException("Fingerprint changed before completion: "+mismatch); }
 		MigrationCache next=migrationCache(operation.connection,operation.migration.root,scripts,operation.migration.bindings);
 		if (next==null) { return; }
-		next.baseline=operation.migration.baseline; next.parentRevision=operation.migration.revision; operation.migration=next;
+		next.baseline=operation.migration.baseline; next.baselineSha256=operation.migration.baselineSha256;
+		next.parentRevision=operation.migration.revision; operation.migration=next;
 		if (migrationCaches.size()>=32) { migrationCaches.clear(); }
 		migrationCaches.put(next.root,next);
 	}
@@ -1901,19 +1911,84 @@ public class Prims extends Handler {
 		if (cache==null) { return new ScriptMigration.Fingerprint(1,null,null,"unavailable-requires-full-read",null,List.of(),Map.of(),null,null); }
 		Map<String,ScriptMigration.PrimFingerprint> prims=new TreeMap<>();
 		cache.prims.forEach((id,stamp)->prims.put(id,new ScriptMigration.PrimFingerprint(Integer.toUnsignedLong(stamp.crc()),
-			stamp.serial(),stamp.state(),stamp.properties())));
+			stamp.serial(),stamp.state(),stamp.properties(),stamp.extraParams())));
 		return new ScriptMigration.Fingerprint(1,cache.revision,cache.parentRevision==null?"registration":cache.parentRevision,
 			"warm-observed-not-cold-trusted",cache.root,cache.bindings,prims,ScriptMigration.hash(Layout.JSON.toJson(
 				cache.scripts.entrySet().stream().collect(java.util.stream.Collectors.toMap(Map.Entry::getKey,
 					e->Map.of("identity",ScriptMigration.identity(e.getValue()),"asset",knownAsset(e.getValue().asset())?e.getValue().asset():"unknown"))))
 				.getBytes(StandardCharsets.UTF_8)),
-			"Per-object cache tokens and observed properties, not asset/source checksums or continuous script-state proof");
+			"Per-object cache tokens, observed properties and raw ExtraParams hashes, not asset/source checksums or continuous script-state proof");
 	}
 	private void verifyMigrationLayout(Layout.Snapshot baseline,MigrationMetrics metrics) {
 		long started=System.nanoTime();
 		if (metrics!=null) { metrics.count("fullCaptures"); }
 		try { Reindex.verify(baseline,captureHUD(baseline.root(),baseline.runtimeState()),List.of()); }
 		finally { if (metrics!=null) { metrics.captureNanos+=System.nanoTime()-started; } }
+	}
+	private static void verifyMigrationExtras(MigrationCache cache) {
+		for (var entry:cache.prims.entrySet()) {
+			if (!entry.getValue().extraParams().equals(entry.getValue().identity().object().extraParams)) {
+				throw new IllegalStateException("Extra parameters differ after deep read; full registration required before retry: "+entry.getKey());
+			}
+		}
+	}
+	private String registerMeasuredCapture(Connection connection,Layout.Snapshot snapshot,String sha256) {
+		String root=Reindex.id(snapshot.root());
+		measuredCaptures.remove(root); connected(connection);
+		if (snapshot.wearer()!=null||snapshot.attachmentPoint()!=0||snapshot.region()!=connection.region().handle()) {
+			return "unavailable:not-standalone-in-current-region";
+		}
+		List<WarmEdits.Binding> bindings=snapshot.prims().stream().map(p->new WarmEdits.Binding(p.uuid(),p.faceCount())).toList();
+		MigrationCache fingerprint=migrationCache(connection,root,Map.of(),bindings);
+		if (fingerprint==null) { return "unavailable:incomplete-fingerprint"; }
+		for (Layout.Prim prim:snapshot.prims()) {
+			ObjectData object=resolve(connection.region(),prim.uuid());
+			PrimTracking.State state=object.primState;
+			if (prim.localId()!=Integer.toUnsignedLong(object.id.value)||state==null||
+			    !near(prim.position(),state.position(),.0001)||!near(prim.scale(),state.scale(),.0001)||
+			    !near(prim.rotation(),state.rotation(),.0001)||
+			    !Objects.equals(prim.textureEntry(),state.textureEntry())||!Objects.equals(prim.mediaUrl(),state.mediaUrl())) {
+				return "unavailable:capture-observation-drift:"+prim.uuid();
+			}
+			List<Layout.Face> faces;
+			try { faces=new TextureEntry(Base64.getDecoder().decode(state.textureEntry())).faces(prim.faceCount()); }
+			catch (IllegalArgumentException failure) { return "unavailable:unreadable-texture-entry:"+prim.uuid(); }
+			Layout.Prim observed=new Layout.Prim(prim.link(),prim.uuid(),prim.localId(),object.fullProperties.name(),
+				object.fullProperties.description(),state.position(),state.rotation(),state.scale(),state.shape(),
+				prim.faceCount(),faces,state.text(),state.textureEntry(),state.mediaUrl());
+			try {
+				verifyEdit(observed,new Layout.Edit("update",prim.link(),prim.uuid(),prim.name(),prim.description(),prim.position(),
+					prim.rotation(),prim.scale(),prim.shape(),prim.faces(),prim.text()));
+			} catch (IllegalStateException failure) { return "unavailable:capture-properties-disagree:"+prim.uuid(); }
+		}
+		String mismatch=migrationMismatch(connection,root,fingerprint);
+		if (mismatch!=null) { return "unavailable:"+mismatch; }
+		MigrationCache stopped=migrationCaches.get(root);
+		if (stopped!=null&&migrationMismatch(connection,root,stopped)!=null) { migrationCaches.remove(root,stopped); }
+		if (measuredCaptures.size()>=32) { measuredCaptures.clear(); }
+		measuredCaptures.put(root,new MeasuredCapture(sha256,snapshot,fingerprint));
+		return "registered-same-process-not-cold-trusted";
+	}
+	private boolean reuseMeasuredCapture(Connection connection,String root,Layout.Snapshot baseline,String sha256,
+	                                    MigrationCache cache,MigrationMetrics metrics) {
+		MeasuredCapture capture=measuredCaptures.get(root);
+		if (capture==null) { return false; }
+		String mismatch=!capture.sha256().equals(sha256)||!capture.snapshot().equals(baseline)?"baseline-sha256-mismatch":
+			migrationMismatch(connection,root,capture.fingerprint());
+		if (mismatch==null&&!cache.bindings.equals(capture.fingerprint().bindings)) { mismatch="logical-link-bindings-changed"; }
+		MigrationPrim stamp=capture.fingerprint().prims.get(root);
+		if (mismatch==null&&(stamp.identity().object().crc!=stamp.crc()||
+		    !Objects.equals(stamp.identity().object().fullProperties.inventorySerial(),stamp.serial()))) {
+			mismatch="root-crc-or-inventory-serial-changed";
+		}
+		if (mismatch!=null) {
+			measuredCaptures.remove(root,capture);
+			metrics.count("captureCacheEscalations"); metrics.escalations.add("captured-baseline-"+mismatch);
+			verifyMigrationExtras(capture.fingerprint());
+			return false;
+		}
+		cache.baseline=baseline; cache.baselineSha256=sha256;
+		metrics.count("cachedCaptureReuses"); return true;
 	}
 	private Map<String,TaskInventory.Item> deepStoppedUploadScope(Connection connection,String rootId) {
 		countMigration("deepScopeReads");
@@ -2248,12 +2323,15 @@ public class Prims extends Handler {
 			public void geometry() {
 				ReadOperation operation=readOperation.get();
 				MigrationCache cache=operation.migration;
-				if (cache!=null&&cache.baseline!=null&&cache.baseline.equals(baseline)&&
-				    migrationMismatch(connection,root,cache)==null) {
+				if (cache!=null&&migrationMismatch(connection,root,cache)==null&&
+				    (cache.baseline!=null&&cache.baseline.equals(baseline)&&Objects.equals(cache.baselineSha256,manifest.baselineSha256())||
+				    reuseMeasuredCapture(connection,root,baseline,manifest.baselineSha256(),cache,metrics))) {
 					metrics.count("cachedGeometryChecks"); return;
 				}
 				verifyMigrationLayout(baseline,metrics);
-				if (cache!=null) { WarmEdits.checkBindings(baseline,cache.bindings); cache.baseline=baseline; }
+				if (cache!=null) {
+					WarmEdits.checkBindings(baseline,cache.bindings); cache.baseline=baseline; cache.baselineSha256=manifest.baselineSha256();
+				}
 			}
 			public void journal(ScriptMigration.Recovery state,boolean create) {
 				metrics.phase(state.phase());
@@ -4093,15 +4171,19 @@ public class Prims extends Handler {
 	@CmdHelp(description="Discover HUD attachments on the bot's own logged-in avatar")
 	public String hudDiscoverCommand(CommandEvent event) { return Layout.JSON.toJson(discoverHUDs()); }
 	@CmdHelp(description="Interrogate the existing HUD and write a complete measured JSON snapshot; no writes/uploads")
-	public String hudCaptureCommand(CommandEvent event,
+	public synchronized String hudCaptureCommand(CommandEvent event,
 	                                @Param(name="target",description="HUD UUID, local:id, name:exact; omitted for sole worn HUD") String target,
 	                                @Param(name="file",description="Local output JSON file; omitted returns JSON") String file,
 	                                @Param(name="state",description="Measured runtime state label, e.g. expanded") String state) throws IOException {
 		if (file!=null) { localFile(event); }
-		String json=Layout.JSON.toJson(captureHUD(target,state));
+		Connection connection=connection();
+		Layout.Snapshot snapshot=captureHUD(target,state);
+		String json=Layout.JSON.toJson(snapshot);
 		if (file==null) { return json; }
 		Files.writeString(Path.of(file),json,StandardOpenOption.CREATE_NEW);
-		return "Complete measured HUD snapshot written";
+		String sha256=ScriptMigration.hash(json.getBytes(StandardCharsets.UTF_8));
+		String registration=registerMeasuredCapture(connection,snapshot,sha256);
+		return "Complete measured HUD snapshot written; sha256="+sha256+"; migrationBaselineCache="+registration;
 	}
 	@CmdHelp(description="Read cached prim state with explicit unknowns; refresh using primRead")
 	public String primFindCommand(CommandEvent event,
@@ -4130,6 +4212,7 @@ public class Prims extends Handler {
 		result.put("propertiesAt",properties==null?null:properties.receivedAt()); result.put("completePrimAt",p.completePrimAt);
 		result.put("updateOwner",p.updateOwner==null?null:p.updateOwner.toUUIDString());
 		result.put("noExtraParams",p.noExtraParams);
+		result.put("extraParams",p.extraParams);
 		result.put("attachmentItemId",p.attachmentItemId);
 		ObjectData avatar=event.region().getObject(bot.getUUID());
 		result.put("wearer",p.primState!=null&&avatar!=null&&p.primState.parentId()==avatar.id.value?bot.getUUID().toUUIDString():null);

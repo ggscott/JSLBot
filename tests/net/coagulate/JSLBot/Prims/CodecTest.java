@@ -38,10 +38,13 @@ class CodecTest {
 		b.putFloat(1).putFloat(2).putFloat(3); b.position(36); b.putFloat(0).putFloat(0).putFloat(0);
 		p.vobjectdata.value=b.array(); p.vscale=new LLVector3(1,1,1); p.vtextureentry=new Variable2(texture());
 		p.vprofilehollow=new U16((short)256);
+		p.vtext=new Variable1("status"); p.vtextcolor.values[0]=(byte)255;
+		p.vtextcolor.values[2]=(byte)128; p.vtextcolor.values[3]=(byte)64;
 		var state=PrimTracking.full(p);
 		assertEquals(new Layout.Vec(1,2,3),state.position());
 		assertEquals(new Layout.Rotation(0,0,0,1),state.rotation());
 		assertEquals(256,state.shape().get("vprofilehollow"));
+		assertEquals("status",state.text().value()); assertEquals(191/255.0,state.text().alpha());
 		p.vobjectdata.value=new byte[3];
 		assertThrows(IllegalArgumentException.class,()->PrimTracking.full(p));
 	}
@@ -64,7 +67,7 @@ class CodecTest {
 		packet.vdata.value=java.util.Arrays.copyOf(b.array(),b.position());
 		var state=PrimTracking.compressed(packet);
 		assertEquals(7,state.parentId()); assertEquals("hi",state.text().value());
-		assertEquals(64/255.0,state.text().alpha()); assertEquals("u",state.mediaUrl());
+		assertEquals(191/255.0,state.text().alpha()); assertEquals("u",state.mediaUrl());
 		assertEquals(256,state.shape().get("vprofilehollow"));
 		assertArrayEquals(texture,java.util.Base64.getDecoder().decode(state.textureEntry()));
 	}

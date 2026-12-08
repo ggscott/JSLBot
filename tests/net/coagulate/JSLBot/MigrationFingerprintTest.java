@@ -13,13 +13,18 @@ import static org.junit.jupiter.api.Assertions.*;
 class MigrationFingerprintTest {
 	static final String ROOT=StoppedScriptUploadTest.ROOT,ITEM=StoppedScriptUploadTest.ITEM;
 	static String uuid(int local) { return local==42?ROOT:String.format("abcd1234-0000-0000-0000-%012d",local); }
+	static byte[] extra(int type,int value) {
+		return java.nio.ByteBuffer.allocate(23).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+			.put((byte)1).putShort((short)type).putInt(16).putInt(value).array();
+	}
 	static class Service extends StoppedScriptUploadTest.Service {
 		final Map<Integer,Integer> crcs=new HashMap<>();
 		final Map<Integer,Short> serials=new HashMap<>();
 		final Map<Integer,Float> positions=new HashMap<>();
+		final Map<Integer,byte[]> extras=new HashMap<>();
 		int rootReads,childReads,probes,bindingReads,rootSelects,childSelects,readPackets,stateReads;
 		boolean reordered,driftDuringUpload,serialDuringUpload,startSiblingDuringUpload;
-		boolean extras;
+		boolean extrasDuringUpload;
 		boolean properties=true;
 		Service(InventoryHandoffTest.Bot bot,Configuration config) { super(bot,config); }
 		void update(int local) {
@@ -29,10 +34,7 @@ class MigrationFingerprintTest {
 			data.vcrc=new U32(crcs.getOrDefault(local,1000+local)); data.vscale=new LLVector3(1,1,1);
 			data.vobjectdata.value=java.nio.ByteBuffer.allocate(60).order(java.nio.ByteOrder.LITTLE_ENDIAN)
 				.putFloat(positions.getOrDefault(local,0f)).array();
-			if (extras&&local==43) {
-				data.vextraparams.value=java.nio.ByteBuffer.allocate(23).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-					.put((byte)1).putShort((short)0x20).putInt(16).array();
-			}
+			if (extras.containsKey(local)) { data.vextraparams.value=extras.get(local); }
 			client.region.getObject(local).requested=true;
 			var reply=new ObjectUpdate(); reply.bobjectdata=List.of(data);
 			objects().objectUpdateUDPImmediate(new UDPEvent(client,client.region,reply,"ObjectUpdate"));
@@ -54,6 +56,7 @@ class MigrationFingerprintTest {
 			var result=super.uploadTaskScript(region,body,source);
 			if (driftDuringUpload) { positions.put(43,1f); update(43); }
 			if (serialDuringUpload) { serials.put(43,(short)11); }
+			if (extrasDuringUpload) { extras.put(43,extra(0x20,2)); update(43); }
 			if (startSiblingDuringUpload) { otherRunning=true; }
 			return result;
 		}
@@ -132,9 +135,9 @@ class MigrationFingerprintTest {
 		}
 	}
 	@Test void finalGeometryOrInventoryDriftReportsOneUncertainUploadAndDiscardsWarmCache() throws Exception {
-		for (boolean geometry:new boolean[]{true,false}) {
+		for (int scenario=0;scenario<3;scenario++) {
 			var service=fixture(); service.compile();
-			service.driftDuringUpload=geometry; service.serialDuringUpload=!geometry;
+			service.driftDuringUpload=scenario==0; service.serialDuringUpload=scenario==1; service.extrasDuringUpload=scenario==2;
 			var failure=assertThrows(IOException.class,service::compile);
 			assertTrue(failure.getMessage().contains("fingerprint-readback"));
 			assertEquals(2,service.uploads,"No automatic retransmission after uncertainty");
@@ -177,12 +180,51 @@ class MigrationFingerprintTest {
 			assertThrows(Exception.class,service::compile); assertEquals(1,service.uploads);
 		}
 	}
-	@Test void unsupportedExtraParametersRetainTheFullScopePathAndDoNotProduceATrustedTag() throws Exception {
-		var service=fixture(); service.extras=true;
-		var result=service.compile();
-		assertEquals(243,service.childReads); assertEquals(3,service.probes);
-		assertEquals("unavailable-requires-full-read",result.getAsJsonObject("fingerprint").get("status").getAsString());
-		assertTrue(result.getAsJsonObject("performance").get("escalations").toString().contains("unsupported-extra-parameters"));
+	@Test void unchangedLightAndUnknownExtraParametersKeepEightyTwoPrimCompilesWarm() throws Exception {
+		for (int type:new int[]{0x20,0xf123}) {
+			var service=fixture(); byte[] raw=extra(type,1); service.extras.put(43,raw);
+			var first=service.compile();
+			assertEquals(81,service.childReads); assertEquals(1,service.probes);
+			assertEquals(1,first.getAsJsonObject("performance").getAsJsonObject("requests").get("deepScopeReads").getAsInt());
+			service.resetCounters(); var result=service.compile();
+			assertEquals(0,service.childReads); assertEquals(0,service.probes);
+			var tag=result.getAsJsonObject("fingerprint");
+			assertEquals("warm-observed-not-cold-trusted",tag.get("status").getAsString());
+			var params=tag.getAsJsonObject("prims").getAsJsonObject(uuid(43)).getAsJsonObject("extraParams");
+			assertEquals(ScriptMigration.hash(raw),params.get("sha256").getAsString());
+			assertEquals(type,params.getAsJsonArray("types").get(0).getAsInt());
+			var requests=result.getAsJsonObject("performance").getAsJsonObject("requests");
+			assertFalse(requests.has("deepScopeReads")); assertFalse(requests.has("fullCaptures"));
+			assertTrue(result.getAsJsonObject("performance").getAsJsonArray("escalations").isEmpty());
+			assertFalse(service.client.region.getObject(43).noExtraParams,"Geometry edit/rez guards are not relaxed");
+		}
+	}
+	@Test void extraPayloadTypeLengthAdditionAndRemovalChangesEscalateWithoutTrustingTheSameCrcOrSerial() throws Exception {
+		for (int local:new int[]{42,43}) {
+			for (int scenario=0;scenario<5;scenario++) {
+				var service=fixture(); byte[] raw=extra(0x20,1);
+				if (scenario!=4) { service.extras.put(local,raw); }
+				service.compile(); service.resetCounters();
+				byte[] changed=extra(scenario==1?0xf123:0x20,scenario==0?2:1);
+				if (scenario==2) {
+					changed=Arrays.copyOf(changed,changed.length+1);
+					java.nio.ByteBuffer.wrap(changed).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(3,17);
+				}
+				if (scenario==3) { changed=new byte[]{0}; }
+				service.extras.put(local,changed);
+				if (scenario!=2) { service.update(local); }
+				String error=assertThrows(IllegalStateException.class,service::compile).getMessage();
+				assertTrue(error.contains("Extra parameters differ after deep read"),error);
+				assertEquals(1,service.uploads,"No upload on changed raw dependencies");
+				assertEquals(81,service.childReads,"A changed fingerprint escalates to deep scope");
+			}
+		}
+	}
+	@Test void anUnobservedExtraParameterBlockCannotAuthorizeCachedSuccess() throws Exception {
+		var service=fixture(); service.compile(); service.resetCounters();
+		service.client.region.getObject(43).extraParams=null;
+		assertThrows(IllegalStateException.class,service::compile);
+		assertEquals(1,service.uploads); assertEquals(81,service.childReads);
 	}
 	@Test void cachedCrcMismatchInvalidatesKnownGeometryUntilACompleteUpdateArrives() throws Exception {
 		var service=fixture(); var object=service.client.region.getObject(43);

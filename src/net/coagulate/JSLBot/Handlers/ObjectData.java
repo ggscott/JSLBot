@@ -36,6 +36,7 @@ public class ObjectData {
 	public volatile LLUUID updateOwner;
 	public volatile String attachmentItemId;
 	public volatile net.coagulate.JSLBot.Prims.PrimTracking.State primState;
+	public volatile net.coagulate.JSLBot.Prims.PrimTracking.ExtraParams extraParams;
 	public volatile boolean noExtraParams;
 	public volatile long propertiesAt;
 	public volatile long completePrimAt;

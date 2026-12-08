@@ -41,10 +41,26 @@ public final class PrimTracking {
 		                 data.vstate.value&255,data.vupdateflags.value,position,rotation,
 		                 vector(data.vscale),shape(data),Base64.getEncoder().encodeToString(data.vtextureentry.value),
 		                 new Layout.Text(string(data.vtext.value),new Layout.Vec((c[0]&255)/255.0,(c[1]&255)/255.0,
-		                 (c[2]&255)/255.0),(c[3]&255)/255.0),string(data.vmediaurl.value),System.currentTimeMillis());
+		                 (c[2]&255)/255.0),(255-(c[3]&255))/255.0),string(data.vmediaurl.value),System.currentTimeMillis());
 	}
-	public record Compressed(State state,String nameValues,boolean noExtraParams) {
-		public Compressed(State state,String nameValues) { this(state,nameValues,false); }
+	public record ExtraParams(String sha256,List<Integer> types) {
+		public ExtraParams { types=List.copyOf(types); }
+	}
+	public static ExtraParams extraParams(byte[] raw) {
+		ByteBuffer b=ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
+		ExtraParams result=b.hasRemaining()?readExtraParams(b):new ExtraParams(ScriptMigration.hash(raw),List.of());
+		if (b.hasRemaining()) { throw new IllegalArgumentException("Trailing extra parameter bytes"); }
+		return result;
+	}
+	private static ExtraParams readExtraParams(ByteBuffer b) {
+		int start=b.position(),count=b.get()&255;
+		List<Integer> types=new ArrayList<>();
+		for (int i=0;i<count;i++) { types.add(b.getShort()&65535); skip(b,b.getInt()); }
+		return new ExtraParams(ScriptMigration.hash(Arrays.copyOfRange(b.array(),start,b.position())),types);
+	}
+	public record Compressed(State state,String nameValues,boolean noExtraParams,ExtraParams extraParams) {
+		public Compressed(State state,String nameValues) { this(state,nameValues,false,null); }
+		public Compressed(State state,String nameValues,boolean noExtraParams) { this(state,nameValues,noExtraParams,null); }
 	}
 	public static State compressed(ObjectUpdateCompressed_bObjectData data) { return decodeCompressed(data).state(); }
 	public static Compressed decodeCompressed(ObjectUpdateCompressed_bObjectData data) {
@@ -61,12 +77,11 @@ public final class PrimTracking {
 		if ((flags&4)!=0) {
 			String value=zero(b);
 			text=new Layout.Text(value,new Layout.Vec((b.get()&255)/255.0,(b.get()&255)/255.0,
-			                     (b.get()&255)/255.0),(b.get()&255)/255.0);
+			                     (b.get()&255)/255.0),(255-(b.get()&255))/255.0);
 		}
 		String media=(flags&0x200)!=0?zero(b):"";
 		if ((flags&8)!=0) { skip(b,86); }
-		int extras=b.get()&255;
-		for (int i=0;i<extras;i++) { b.getShort(); skip(b,b.getInt()); }
+		ExtraParams extras=readExtraParams(b);
 		if ((flags&0x10)!=0) { skip(b,25); }
 		String nameValues=(flags&0x100)!=0?zero(b):null;
 		Map<String,Integer> shape=new LinkedHashMap<>();
@@ -82,7 +97,8 @@ public final class PrimTracking {
 		if (length<0||length>b.remaining()) { throw new IllegalArgumentException("Invalid texture length"); }
 		byte[] texture=new byte[length]; b.get(texture);
 		return new Compressed(new State(uuid,id,parent,pcode,state,data.vupdateflags.value,position,rotation,scale,Map.copyOf(shape),
-		                 Base64.getEncoder().encodeToString(texture),text,media,System.currentTimeMillis()),nameValues,extras==0);
+		                 Base64.getEncoder().encodeToString(texture),text,media,System.currentTimeMillis()),nameValues,
+		                 extras.types().isEmpty(),extras);
 	}
 	public static State terse(State old,byte[] raw,byte[] texture) {
 		if (old==null) { return null; }

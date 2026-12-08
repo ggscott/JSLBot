@@ -245,7 +245,7 @@ class InventoryRezTest {
 		var f=fixture();
 		assertThrows(IllegalArgumentException.class,()->f.service.rezInventory(InventoryHandoffTest.ITEM,null,2,HudReadTest.ROOT,true,true));
 		f.service.platform(20,HudReadTest.ROOT,0,new Layout.Vec(130,139,900),new Layout.Rotation(0,0,0,1));
-		f.service.geometry.get(20).vextraparams.value=new byte[]{1,0,0};
+		f.service.geometry.get(20).vextraparams.value=MigrationFingerprintTest.extra(0x20,1);
 		assertThrows(IllegalArgumentException.class,()->f.service.rezInventory(InventoryHandoffTest.ITEM,null,2,HudReadTest.ROOT,true,true));
 		f.service.geometry.get(20).vextraparams.value=new byte[]{0};
 		f.service.root(InventoryHandoffTest.COPY,42,38,HudReadTest.WEARER,InventoryHandoffTest.ITEM);
@@ -262,7 +262,7 @@ class InventoryRezTest {
 					TaskInventory.Item result=super.refreshPrimItem(id);
 					if (queries==2) {
 						if (extra) {
-							f.service.geometry.get(20).vextraparams.value=new byte[]{1,0,0};
+							f.service.geometry.get(20).vextraparams.value=MigrationFingerprintTest.extra(0x20,1);
 							f.service.deliver(f.service.geometry.get(20));
 						} else { f.service.platform(20,HudReadTest.ROOT,0,new Layout.Vec(130,139,900.1),new Layout.Rotation(0,0,0,1)); }
 					}

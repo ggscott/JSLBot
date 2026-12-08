@@ -43,7 +43,8 @@ public final class ScriptMigration {
 	}
 	public record Performance(long elapsedMillis,Map<String,Long> stageElapsedMillis,long scopeMillis,
 	                          long captureMillis,Map<String,Long> requests,List<String> escalations) {}
-	public record PrimFingerprint(long crc,short inventorySerial,String stateHash,String propertiesHash) {}
+	public record PrimFingerprint(long crc,short inventorySerial,String stateHash,String propertiesHash,
+	                              PrimTracking.ExtraParams extraParams) {}
 	public record Fingerprint(int schemaVersion,String buildRevision,String parentRevision,String status,String root,
 	                          List<WarmEdits.Binding> bindings,Map<String,PrimFingerprint> prims,String scriptIdentityHash,String evidenceLimit) {}
 	public record Recovery(String phase,String root,String baselineSha256,String previewHash,String backupFolder,

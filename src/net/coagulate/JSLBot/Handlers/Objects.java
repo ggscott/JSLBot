@@ -44,8 +44,8 @@ public class Objects extends Handler {
 				od.attachmentItemId=net.coagulate.JSLBot.Prims.InventoryHandoff.attachmentItem(
 					net.coagulate.JSLBot.Prims.PrimTracking.string(obj.vnamevalue.value));
 				od.primState=net.coagulate.JSLBot.Prims.PrimTracking.full(obj);
-				od.noExtraParams=obj.vextraparams.value.length==0||
-					(obj.vextraparams.value.length==1&&obj.vextraparams.value[0]==0);
+				od.extraParams=net.coagulate.JSLBot.Prims.PrimTracking.extraParams(obj.vextraparams.value);
+				od.noExtraParams=od.extraParams.types().isEmpty();
 				od.completePrimAt=od.primState.updatedAt();
 				od.primError=null;
 				od.scale=obj.vscale;
@@ -53,6 +53,7 @@ public class Objects extends Handler {
 				od.completePrimRevision++;
 			} catch (IllegalArgumentException|java.nio.BufferUnderflowException e) {
 				od.primState=null;
+				od.extraParams=null;
 				od.noExtraParams=false;
 				od.completePrimAt=0;
 				od.primError=e.getMessage();
@@ -233,6 +234,7 @@ public class Objects extends Handler {
 				if (object.fullid==null||!object.fullid.toUUIDString().equalsIgnoreCase(state.uuid())) { object.attachmentItemId=null; }
 				if (decoded.nameValues()!=null) { object.attachmentItemId=net.coagulate.JSLBot.Prims.InventoryHandoff.attachmentItem(decoded.nameValues()); }
 				object.primState=state;
+				object.extraParams=decoded.extraParams();
 				object.noExtraParams=decoded.noExtraParams();
 				object.completePrimAt=state.updatedAt();
 				object.primError=null;
@@ -256,7 +258,8 @@ public class Objects extends Handler {
 					int id=header.getInt(16);
 					if (region.hasObject(id)) {
 						ObjectData object=region.getObject(id);
-						object.primState=null; object.completePrimAt=0; object.primError=e.getMessage();
+						object.primState=null; object.extraParams=null; object.noExtraParams=false;
+						object.completePrimAt=0; object.primError=e.getMessage();
 					}
 				}
 				log.log(java.util.logging.Level.WARNING,"Cannot decode compressed prim",e);
