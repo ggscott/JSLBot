@@ -47,6 +47,7 @@ class ScriptMigrationIntegrationTest {
 		int associations,authorizationReads,withdrawAt,failCaptureAt;
 		int rootReads,childReads;
 		boolean fast,delayReadbacks,violateStartupAfterLastInstall,driftAfterCompileScope;
+		boolean fingerprinted;
 		List<TaskInventory.Item> delayed;
 		boolean wrongCompiledExperience,wrongInstalledExperience,wrongOriginalUi,wrongInstalledUi,denyAuthorization,capNextOwner,missingAssociation,unboundAssociation;
 		TaskInventory.Item broaden(TaskInventory.Item item,boolean nextOwner) {
@@ -75,7 +76,10 @@ class ScriptMigrationIntegrationTest {
 			return ExperienceTest.association(unboundAssociation?Experience.ZERO:
 				(installed&&wrongInstalledExperience||!installed&&wrongCompiledExperience)?ROOT:EXPERIENCE);
 		}
-		@Override public Capture.Meta probeHelper(String root) { return new Capture.Meta(ROOT,HudReadTest.WEARER,0,2); }
+		@Override public Capture.Meta probeHelper(String root) { return new Capture.Meta(ROOT,HudReadTest.WEARER,0,fingerprinted?baseline.primCount():2); }
+		@Override protected List<WarmEdits.Binding> migrationBindings(String root) {
+			return fingerprinted?baseline.prims().stream().map(p->new WarmEdits.Binding(p.uuid(),p.faceCount())).toList():super.migrationBindings(root);
+		}
 		@Override public Layout.Snapshot captureHUD(String selector,String runtime) {
 			captures++;
 			if (captures==failCaptureAt) { throw new IllegalStateException("Synthetic layout drift"); }
@@ -89,7 +93,8 @@ class ScriptMigrationIntegrationTest {
 			if (selector.equalsIgnoreCase(ROOT)&&delayed!=null) {
 				List<TaskInventory.Item> value=delayed; delayed=null; return value;
 			}
-			return selector.equalsIgnoreCase(ROOT)?List.copyOf(items):List.copyOf(children);
+			return selector.equalsIgnoreCase(ROOT)?List.copyOf(items):
+				fingerprinted&&!selector.equalsIgnoreCase(CHILD)?List.of():List.copyOf(children);
 		}
 		@Override public boolean scriptRunning(String target,String id) {
 			for (int i=0;i<items.size();i++) {
@@ -117,6 +122,7 @@ class ScriptMigrationIntegrationTest {
 				for (var requested:refresh.bobjectdata) {
 					var object=region.getObject(requested.vid.value); var data=new ObjectUpdate_bObjectData();
 					data.vid=object.id; data.vfullid=object.fullid; data.vpcode=new U8(9);
+					if (fingerprinted) { data.vcrc=new U32(1000+object.id.value); }
 					data.vparentid=new U32(object.primState.parentId()); data.vownerid=object.updateOwner;
 					data.vscale=new LLVector3(1,1,1); data.vobjectdata.value=new byte[60]; reply.bobjectdata.add(data);
 				}
@@ -187,8 +193,8 @@ class ScriptMigrationIntegrationTest {
 			assertFalse(body.containsKey("experience_id"));
 			assertEquals(new LLUUID(ROOT),((LLSDUUID)body.get("task_id")).toLLUUID());
 			if (!fast) {
-				assertTrue(items.stream().anyMatch(i->i.id().equalsIgnoreCase(HUD)));
-				assertTrue(items.stream().anyMatch(i->i.id().equalsIgnoreCase(STATE)));
+				assertTrue(items.stream().anyMatch(i->i.name().equals("HUD")));
+				assertTrue(items.stream().anyMatch(i->i.name().equals("LSHUD_State")));
 			}
 			String id=((LLSDUUID)body.get("item_id")).toLLUUID().toUUIDString();
 			int index=-1;
@@ -400,6 +406,45 @@ class ScriptMigrationIntegrationTest {
 		assertTrue(s.sent.stream().noneMatch(p->p instanceof SetScriptRunning||p instanceof ScriptReset||p instanceof ObjectAdd||
 			p instanceof MultipleObjectUpdate||p instanceof ObjectLink));
 		assertFalse(Files.readString(journal).contains(DESCRIPTION)); assertFalse(Layout.JSON.toJson(result).contains(SOURCE));
+	}
+	@Test void warmEightyTwoPrimMigrationReusesValidatedGeometryAndPersistsTheNewFingerprintWithoutAClosingFullWalk() throws Exception {
+		var s=fixture(); s.fingerprinted=true;
+		var prims=new ArrayList<>(s.baseline.prims());
+		for (int local=44;local<124;local++) {
+			String uuid=String.format("abcde123-0000-0000-0000-%012d",local);
+			var data=new ObjectUpdate_bObjectData(); data.vid=new U32(local); data.vfullid=new LLUUID(uuid);
+			data.vparentid=new U32(42); data.vpcode=new U8(9); data.vscale=new LLVector3(1,1,1);
+			data.vownerid=new LLUUID(HudReadTest.WEARER); data.vobjectdata.value=new byte[60];
+			s.client.region.getObject(local).requested=true;
+			var packet=new ObjectUpdate(); packet.bobjectdata=List.of(data);
+			s.objects().objectUpdateUDPImmediate(new UDPEvent(s.client,s.client.region,packet,"ObjectUpdate"));
+			var p=prims.get(1);
+			prims.add(new Layout.Prim(prims.size()+1,uuid,local,p.name(),p.description(),p.position(),p.rotation(),
+				p.scale(),p.shape(),p.faceCount(),p.faces(),p.text(),p.textureEntry(),p.mediaUrl()));
+		}
+		s.baseline=new Layout.Snapshot(1,ROOT.toLowerCase(Locale.ROOT),null,0,1,"reindexed-awaiting-script-migration",0,82,prims);
+		var m=manifest(s); Path firstJournal=files.resolve("fingerprint-first.jsonl");
+		var first=Layout.parse(s.migrateScripts(m,InventoryHandoffTest.FOLDER,true,true,digest(s,m),firstJournal),ScriptMigration.Recovery.class);
+		assertTrue(first.complete()); assertEquals(1,s.captures,"Only cold registration needs a full geometry capture");
+		assertEquals(1L,first.performance().requests().get("deepScopeReads"));
+		assertEquals(81,s.childReads); assertEquals(82,first.fingerprint().prims().size());
+		s.folder.backups.clear(); s.folder.created=false; s.events.clear(); s.compilations=0; s.rootReads=0; s.childReads=0;
+		var replacements=m.scripts().stream().map(source->new Prims.ScriptSource(source.name(),
+			s.items.stream().filter(i->i.name().equals(source.name())).findFirst().orElseThrow().id(),source.file(),source.sha256())).toList();
+		var warm=new Prims.ScriptManifest(m.version(),m.root(),m.baseline(),m.baselineSha256(),replacements);
+		Path journal=files.resolve("fingerprint-warm.jsonl");
+		var result=Layout.parse(s.migrateScripts(warm,InventoryHandoffTest.FOLDER,true,true,digest(s,warm),journal),ScriptMigration.Recovery.class);
+		assertTrue(result.complete()); assertEquals(1,s.captures); assertEquals(0,s.childReads);
+		assertFalse(result.performance().requests().containsKey("fullCaptures"));
+		assertFalse(result.performance().requests().containsKey("deepScopeReads"));
+		assertEquals(2L,result.performance().requests().get("fingerprintBoundaryReads"));
+		assertEquals(6L,result.performance().requests().get("cachedGeometryChecks"));
+		assertNotEquals(first.fingerprint().buildRevision(),result.fingerprint().buildRevision());
+		var lines=Files.readAllLines(journal);
+		var persisted=Layout.parse(lines.get(lines.size()-1),ScriptMigration.Recovery.class);
+		assertEquals(result.fingerprint(),persisted.fingerprint());
+		assertFalse(Files.readString(journal).contains(DESCRIPTION)); assertFalse(Files.readString(journal).contains(SOURCE));
+		assertTrue(s.sent.stream().noneMatch(p->p instanceof SetScriptRunning||p instanceof ScriptReset));
 	}
 	@Test void actualBackendReplacesUiAndAttacherWithBackupsAndVerifiedExperience() throws Exception {
 		var s=fixture(); var originalHelper=s.items.get(2); var m=uiManifest(s);

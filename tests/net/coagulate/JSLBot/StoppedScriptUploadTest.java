@@ -19,8 +19,18 @@ class StoppedScriptUploadTest {
 	}
 	static class Service extends HelperInstallTest.Service {
 		boolean failCompile,missingAsset,replaceIdentity,wrongAsset,startDespiteFalse,changeSession,otherRunning,hiddenAsset;
+		boolean denyExperience,missingExperience,wrongExperience;
+		String association=Experience.ZERO;
+		int metadataReads;
 		int callbacks;
 		Service(InventoryHandoffTest.Bot bot,Configuration config) { super(bot,config); }
+		@Override protected LLSDMap experienceRequest(Regional region,String capability,String suffix,LLSDMap body) {
+			if (capability.equals("GetCreatorExperiences")) { return denyExperience?ExperienceTest.list():ExperienceTest.list(ExperienceTest.EXP); }
+			assertEquals("GetMetadata",capability); metadataReads++;
+			assertEquals(new LLUUID(ROOT),((LLSDUUID)body.get("object-id")).toLLUUID());
+			assertEquals(new LLUUID(ITEM),((LLSDUUID)body.get("item-id")).toLLUUID());
+			return missingExperience?new LLSDMap():ExperienceTest.association(association);
+		}
 		@Override public Capture.Meta probeHelper(String root) { return new Capture.Meta(ROOT,HudReadTest.WEARER,0,1); }
 		@Override public boolean scriptRunning(String uuid,String item) {
 			if (item.equalsIgnoreCase(InventoryHandoffTest.FOLDER)) { return true; }
@@ -52,6 +62,8 @@ class StoppedScriptUploadTest {
 			assertFalse(running,"Upload must not be used to stop a running source");
 			if (failCompile) { throw new IOException("Simulator script compilation failed: syntax error"); }
 			if (changeSession) { client.session=LLUUID.random(); }
+			assertTrue(body.get("experience") instanceof LLSDUUID,"Never rely on unspecified omitted-field semantics");
+			association=wrongExperience?ROOT:((LLSDUUID)body.get("experience")).toLLUUID().toUUIDString();
 			items.set(0,item(replaceIdentity?InventoryHandoffTest.OFFER:ITEM,"LSHUD_State",
 				hiddenAsset?"00000000-0000-0000-0000-000000000000":wrongAsset?ROOT:ASSET));
 			running=startDespiteFalse;
@@ -125,5 +137,31 @@ class StoppedScriptUploadTest {
 		var result=Layout.JSON.fromJson(execute(s),Prims.StoppedUploadRecovery.class);
 		assertFalse(result.assetReadbackVerified()); assertEquals("compiled-stopped-item-verified-asset-hidden",result.phase());
 		assertFalse(result.identityLimitations().isEmpty()); assertFalse(s.running); noStartupPackets(s);
+	}
+	@Test void explicitExperienceAndOmittedExperienceBothRequireAndReadBackTheExactAssociation() throws Exception {
+		for (boolean explicit:new boolean[]{false,true}) {
+			Service s=fixture(); s.association=ExperienceTest.EXP;
+			var result=Layout.JSON.fromJson(s.uploadStoppedScript(ROOT,ROOT,ITEM,SOURCE,true,true,
+				explicit?ExperienceTest.EXP:null),Prims.StoppedUploadRecovery.class);
+			assertEquals(new LLUUID(ExperienceTest.EXP),((LLSDUUID)s.request.get("experience")).toLLUUID());
+			assertEquals(Reindex.id(ExperienceTest.EXP),result.experienceBefore());
+			assertEquals(result.experienceRequested(),result.experienceObserved()); assertTrue(result.experienceVerified());
+			assertEquals(3,s.metadataReads); assertEquals(1,s.uploads); noStartupPackets(s);
+		}
+	}
+	@Test void unknownUnauthorizedOrIncorrectExperienceCannotBecomeAConfirmedCompile() throws Exception {
+		for (int scenario=0;scenario<3;scenario++) {
+			Service s=fixture(); s.association=ExperienceTest.EXP;
+			s.missingExperience=scenario==0; s.denyExperience=scenario==1; s.wrongExperience=scenario==2;
+			var error=assertThrows(Exception.class,()->s.uploadStoppedScript(ROOT,ROOT,ITEM,SOURCE,true,true,ExperienceTest.EXP));
+			assertEquals(scenario==2?1:0,s.uploads); assertFalse(error.getMessage().contains(SOURCE));
+			if (scenario==2) {
+				assertTrue(error.getMessage().contains("experience-readback")); assertTrue(error.getMessage().contains("\"experienceVerified\": false"));
+			}
+			noStartupPackets(s);
+		}
+		Service s=fixture();
+		assertTrue(s.uploadStoppedScript(ROOT,ROOT,ITEM,SOURCE,false,false,ExperienceTest.EXP).contains(ExperienceTest.EXP.toLowerCase(Locale.ROOT)));
+		assertTrue(s.sent.isEmpty()); assertEquals(0,s.metadataReads);
 	}
 }

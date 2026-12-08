@@ -56,12 +56,18 @@ public final class PrimPackets {
 		return List.copyOf(messages);
 	}
 	public static Message select(Identity identity,int id,boolean selected) {
+		return select(identity,List.of(id),selected);
+	}
+	public static Message select(Identity identity,List<Integer> ids,boolean selected) {
+		if (ids.isEmpty()||ids.size()>32) { throw new IllegalArgumentException("Select batch must contain 1..32 local IDs"); }
 		if (selected) {
-			ObjectSelect p=agent(new ObjectSelect(),identity); ObjectSelect_bObjectData d=new ObjectSelect_bObjectData();
-			d.vobjectlocalid=new U32(id); p.bobjectdata=List.of(d); return p;
+			ObjectSelect p=agent(new ObjectSelect(),identity);
+			p.bobjectdata=ids.stream().map(id->{ var d=new ObjectSelect_bObjectData(); d.vobjectlocalid=new U32(id); return d; }).toList();
+			return p;
 		}
-		ObjectDeselect p=agent(new ObjectDeselect(),identity); ObjectDeselect_bObjectData d=new ObjectDeselect_bObjectData();
-		d.vobjectlocalid=new U32(id); p.bobjectdata=List.of(d); return p;
+		ObjectDeselect p=agent(new ObjectDeselect(),identity);
+		p.bobjectdata=ids.stream().map(id->{ var d=new ObjectDeselect_bObjectData(); d.vobjectlocalid=new U32(id); return d; }).toList();
+		return p;
 	}
 	public static RequestObjectPropertiesFamily propertiesFamily(Identity identity,String uuid) {
 		RequestObjectPropertiesFamily packet=agent(new RequestObjectPropertiesFamily(),identity);

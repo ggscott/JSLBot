@@ -638,9 +638,104 @@ primHelperRemove target <root-UUID> execute true confirmRemove true
 
 `inventoryFolders` is read-only and performs no grid requests: it returns JSON with a download `complete` flag and cached agent-owned `folders`, each containing `uuid`, `name`, `type_default`, and `parent`. Items and foreign categories are excluded; `type_default: -1` denotes a custom folder. Use an appropriate owned folder's `uuid` for `hudScriptMigrate backupParent`. This cached listing is not a fresh ownership/readiness guarantee; migration keeps its existing initialization and fresh folder checks.
 
-Stopped-script migration uses the same phase-batched freshness and operation-local inventory-version reuse for unchanged child prims. Its deliberately changing root inventory is **always downloaded**, preserving fresh original Copy checks, pre-source private permissions, compilation/item binding, and stopped exact-name install checks. The final scope forces fresh inventory downloads for every member. Consecutive copy/install checks reuse one verified scope only when no operation intervenes; mutation/readback polling and full geometry checks around original removal and installation remain intact. It never caches running-state success or starts a script.
+Stopped-script migration uses phase-batched freshness and inventory-version reuse for unchanged child prims. Its deliberately changing root inventory is **always downloaded**, preserving fresh original Copy checks, pre-source private permissions, compilation/item binding, and stopped exact-name install checks. A validated warm fingerprint now avoids repeated deep scopes and captures as described below; unknown/cold fingerprints retain the thorough path. It never starts a script.
 
-The thorough migration overlaps up to eight independent running-state requests per scope, while keeping normal packet pacing, exact connection/object/item binding, individual timeouts and conflict checks. Each scope still requests fresh states; the already verified scope immediately before a staged compile supplies its initial comparison, followed by new pre-upload and post-compile scopes. The success result and journal records include privacy-safe `performance` stage milliseconds and aggregate request/capture counts; elapsed totals and scope/capture timings overlap and should not be added together. Counts are attempted requests, not simulator acknowledgements. Replies have no protocol request nonce: a delayed reply from an earlier query arriving after a new request cannot be distinguished conclusively. Concurrent edits remain prohibited, and a timeout or conflicting reply is not proof of a stopped script.
+Deep scopes and warm operation boundaries overlap up to eight independent running-state requests while keeping normal packet pacing, exact connection/object/item binding, individual timeouts and conflict checks. Intermediate warm scopes query the helper and new/changed root scripts; each exact upload/install retains its own stopped-state checks. The success result and journal records include privacy-safe `performance` stage milliseconds, escalation reasons and aggregate request/capture counts; elapsed totals and scope/capture timings overlap and should not be added together. Counts are attempted requests, not simulator acknowledgements. Replies have no protocol request nonce: a delayed reply from an earlier query arriving after a new request cannot be distinguished conclusively. Concurrent edits remain prohibited, and a timeout or conflicting reply is not proof of a stopped script.
+
+#### Warm script-migration fingerprints
+
+`hudScriptMigrate` and root-target `primScriptUploadStopped` retain a bounded,
+same-login/same-region, same-live-root fingerprint after a successful operation.
+The first operation establishes the stopped script scope with the existing deep
+read; thorough migration also verifies its supplied measured layout. No file,
+CRC, restart or newly rezzed UUID alone authorizes warm reuse. Child-target
+in-place uploads retain their existing full-scope path and invalidate the root's
+warm migration cache. `hudScriptMigrateFast` already has targeted root reads and
+keeps its existing explicit prior-backup/root-only contract; it does not acquire
+a whole-linkset certificate from this optimization.
+Prims with extra parameters outside the decoded static-layout fingerprint remain
+on the full path; an unknown/zero CRC or missing serial also disables eligibility.
+
+On a matching warm operation:
+
+1. Preflight refreshes all prims' decoded fields and full properties/serials in
+   batches of at most 32 local IDs per request/select/deselect, verifies compact
+   helper link-order/face-count bindings, reads root inventory, and freshly queries
+   every script's running state. It does **not** download all child inventories or
+   enumerate every face through the helper.
+2. Between mutations, compare observed per-prim fingerprints and identity bindings,
+   refresh only the root, download root inventory, and check helper/new or changed
+   scripts plus each touched item's explicit running/asset/permission readbacks.
+   Geometry checks reuse only the exact previously validated measured baseline.
+   Known fingerprint drift also blocks a pending task mutation after pacing.
+3. Before completion, repeat the compact batched property/serial/binding and all-script
+   state boundary checks. Verify expected script changes, then write a local tag:
+   no mandatory closing full scope or full HUD capture.
+
+The JSONL recovery records and successful receipts include `fingerprint` with
+`schemaVersion`, a cache `buildRevision` and `parentRevision` (not the HUD's
+semantic version), exact root, logical bindings, per-prim observed CRC/serial and
+property hashes, and a sanitized script identity/visible-asset hash. These tags
+are evidence, **not cold-start trust**. Source/baseline/preview hashes remain in the
+existing migration journal; source/configuration text is never added. In-place
+uploads return their tag in the receipt, without creating a separate persistence
+store. Failure discards reuse; it does not retry an upload or inventory mutation.
+
+**CRC coverage is deliberately not assumed.** The
+[ObjectUpdate protocol notes](https://wiki.secondlife.com/wiki/ObjectUpdate)
+describe CRC as an object-cache value; the
+[viewer decoder](https://github.com/secondlife/viewer/blob/develop/indra/newview/llviewerobject.cpp)
+stores it as `mTotalCRC`. Neither establishes a Second Life server checksum
+contract for geometry, textures, names/descriptions, inventory or running state.
+Full and compressed updates now retain the observed token; a differing cached
+update invalidates its decoded-cache status and requests a complete update.
+
+| Dependency | Independent fast-path evidence; CRC is not its proof |
+|---|---|
+| Geometry, raw textures, text, media, ownership and labels | Fresh batched complete updates/properties at boundaries; observed field hashes between steps |
+| Link order, UUID membership and face count | Compact authenticated helper bindings at boundaries; cached object ancestry/identity checks between steps |
+| Root task/source/permissions | Fresh root task inventory even when serial is unchanged; exact intended item/visible asset/permission comparisons |
+| Child task inventory | Fresh boundary serials and matching cached identities; deep inventory read on changed/unknown serial |
+| Script state | Fresh all-script replies at boundaries and helper/touched-state checks between steps; never a source/CRC inference |
+
+Unknown/zero CRCs, missing serials, changed child CRC/serial, unexpected root token
+changes at entry, property drift, missing/reordered bindings or uncertain identities
+prevent reuse. Where the connection and measured baseline permit, scope anomalies
+escalate to the deep scope and full layout verification; incompatible observations
+still refuse. An in-place fingerprint mismatch without a measured baseline requires
+full registration/revalidation rather than silently accepting a new base.
+Missing/conflicting replies, connection changes or unrecognized root inventory
+changes abort safely. They cannot be converted into a successful cache hit.
+Hidden asset IDs remain unknown source identity, even after a deep walk.
+
+These are discrete observations, not proof that another viewer never briefly
+started a script or made an unreported edit between checks. All bot compile packets
+still request stopped execution, and the bot sends no startup/reset packets.
+Do not edit/reset/start scripts concurrently. Backups-before-removal, all-compiles-
+before-removal, Experience checks, next-owner readbacks and recovery semantics are
+unchanged.
+
+**Single root in-place recompile budget (estimates, not live timings):** the offline
+82-prim/22-script fake performs 27 prim-read packets, 48 script-state method reads,
+seven root inventory reads, two compact binding probes and zero child inventory
+reads on a warm recompile. Actual inventory transport and helper state replies add
+requests; normal 200 ms send pacing is unchanged.
+
+| Phase | Before, using the reported ~63 s deep scope | Healthy warm budget |
+|---|---|---|
+| Preflight and stopped barrier | At least one deep scope, ~63 s | 7-12 s, compact batches plus all-script state |
+| Pre-upload guards | Another deep scope, ~63 s | 2-5 s, root/item checks |
+| CAPS compile and Experience | Compiler/network-dependent | 1-10 s reserved |
+| Asset/stopped/boundary readback | Another deep scope, ~63 s | 8-15 s |
+| New cache tag | External full-scope/capture tagging could add ~196 s | Local hashing/receipt or journal, under 1 s budget |
+
+The planned healthy total is roughly 20-45 s, within the requested one-minute
+target, not a simulator latency guarantee. A cold read, mismatch, retry/timeout,
+large inventory transfer or slow compiler can exceed it and is reported, not
+hidden by skipping checks. For staged migration the previous two-script fake made
+22 scopes and six full captures; the fingerprinted equivalent uses one cold full
+capture, then **zero** full captures/deep child inventory walks on a subsequent
+matching operation. Copy, folder and permission network costs are additional.
 
 Legacy task-inventory header reads allow **two read-only retries** of `RequestTaskInventory`, only while the exact target reply is still missing. The existing `Prims.refreshTimeoutMillis` now also governs this header wait (default 15000 ms), divided across three rounds rather than multiplied. The header request/wait allowance is `refreshTimeoutMillis + 4 * spacingMillis` milliseconds; the initial geometry/properties refresh and unchanged 30000 ms xfer timeout are separate. Pacing is retained, and a header arriving during a pacing wait prevents the next resend. Terminal header timeouts include the target UUID, unsigned local ID and retries actually sent.
 
@@ -659,9 +754,22 @@ For an **existing Modify script** on the standalone copy, use the additional mig
 ```text
 primScriptUploadStopped root <standalone-root-UUID> target <exact-containing-prim-UUID> item <exact-task-script-UUID> file "C:\hud\State.preprocessed.lsl"
 primScriptUploadStopped root <standalone-root-UUID> target <exact-containing-prim-UUID> item <exact-task-script-UUID> file "C:\hud\State.preprocessed.lsl" execute true confirmReplace true
+primScriptUploadStopped root <standalone-root-UUID> target <standalone-root-UUID> item <exact-task-script-UUID> file "C:\hud\HUD.preprocessed.lsl" experience <authorized-experience-UUID> execute true confirmReplace true
 ```
 
 Preview makes no grid requests. Execute requires bot-owned Modify root/target, script Modify, complete helper-confirmed root/child membership, and **every runtime script already stopped** (only the unique root capture helper may run). It checks this scope before and after compilation; a running root controller blocks even when the target is stopped. It refuses helper replacement and never sends start, reset, or stop-after-upload commands. Read-only helper metadata probes do not install, replace or reset the helper.
+
+Optional `experience` selects an explicit authorized nonzero Experience.
+Omission freshly reads and **explicitly resends** the current association
+(including an observed unbound UUID), rather than assuming an omitted field
+preserves it. Any nonzero association requires fresh creator/contributor
+authorization; changed/unknown pre-send metadata or mismatched postcompile
+`GetMetadata` refuses success. Receipts include requested, before and observed
+Experience plus `experienceVerified`. Explicit zero is not a clearing shortcut.
+The [viewer task upload](https://github.com/secondlife/viewer/blob/develop/indra/newview/llviewerassetupload.cpp)
+always sends `experience`; publicly available client/protocol evidence does not
+establish whether Second Life preserves or clears an existing binding when that
+field is absent. This path no longer depends on that undocumented server behavior.
 
 Success checks compiler acknowledgement, non-null `new_asset`, unchanged exact item/name/permissions/membership, and stopped running-state replies. A visible asset ID must match `new_asset`. Hidden/null/zero task asset IDs are **unknown**, including helper IDs: they are not evidence of identical source. A hidden readback returns phase `compiled-stopped-item-verified-asset-hidden`, `assetReadbackVerified:false` and explicit `identityLimitations`; asset binding then rests on the targeted CAPS acknowledgement, not an independent asset readback. No protected asset source is fetched or hidden identifier guessed. The known-asset phase is `compiled-stopped-exact-item-verified`.
 
@@ -881,14 +989,14 @@ Execute requires an initialized agent inventory, bot-owned Modify standalone roo
 
 **All backups finish before staging; all compilations finish before any removal.** The viewer Contents/New Script path creates uniquely named `!!migration_<UUID>` bot-owned task items with `RezScript.Enabled=false`. An explicit nonzero `experience` is required; the authenticated creator/contributor list is freshly checked before each upload. When replacing `UI`, the original item's observed Experience must also match the selected Experience before backup and again before removal; unknown, unbound or different associations stop the migration. Supplied preprocessed source is compiled onto those exact items using `UpdateScriptTask.experience` and `is_script_running=false`, acknowledged `compiled=true`/non-null `new_asset`, unchanged task identity, and stopped readback. Independent `GetMetadata` must report the exact Experience after compile and again after rename; missing, unbound, invalid or mismatched results stop the migration and never fall back to an unbound compile. Failures after journal creation retain recovery evidence; preflight failures send no writes. The fast path applies the same original-UI and installed-UI Experience checks. This creates new task-inventory scripts directly; it does not need `NewFileAgentInventory`, agent source asset uploads, texture uploads, or a paid-upload fallback.
 
-Complete layout captures run initially, before every original removal, after
-every installation, and finally; staging each stopped script does not add a
-separate full capture. A two-script batch therefore uses six full captures
-instead of eight, and a one-script batch uses four instead of five. Fresh
-script-scope, stopped-state, identity, authorization and compilation checks
-still apply during staging. Geometry drift during staging is detected before
-any original removal; staged items and backups remain in the recovery journal.
-This reduces capture count, not a guaranteed wall-clock duration.
+Without an eligible fingerprint, complete layout captures run initially, before
+every original removal, after every installation, and finally; staging each
+stopped script does not add a separate full capture. A two-script fallback batch
+uses six full captures and a one-script fallback uses four. Once a full scope,
+measured geometry and usable CRC/serial/binding observations establish a warm
+fingerprint, subsequent guards use the compact checks above instead. Detected
+staging drift blocks removal or triggers deep revalidation; existing recovery
+records retain staged items and backups. No wall-clock success is guaranteed.
 
 For **new migration items only**, the observed permissions must affirmatively be private before any source upload: non-null bot ownership, not group-owned, effective owner Modify, exactly zero group/everyone masks, and next-owner mask containing only Move (`0x80000`) or no bits. Any next-owner Copy/Modify/Transfer or unknown bits block upload. Sale type must explicitly be `not`; a known nonnegative inactive price is allowed because it grants no sale while type is `not`. Initial simulator normalization of owner/base masks or removal of next-owner Move is allowed only within these constraints. The same private gate runs at the final source pre-send readback, after compilation, and at exact-name installation; existing exact-identity checks still reject later permission drift, even between two otherwise private profiles. After installation and Experience verification, the separately confirmed opt-in sends one exact-item metadata update adding only requested next-owner bits, as in the [viewer task item properties path](https://github.com/secondlife/viewer/blob/cf5868712b8a6cad93f7bdca550206a318f6c7fa/indra/newview/llsidepaneliteminfo.cpp#L1011-L1033), then requires fresh stopped-item, unchanged-other-fields, exact-mask and complete-scope readback. Capped/unknown masks stop and record the observed candidate; no automatic retry. Originals, backups, helpers and other runtime items never have permissions changed.
 

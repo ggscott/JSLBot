@@ -34,6 +34,8 @@ public class Objects extends Handler {
 			final ObjectData od=event.region().getObject(obj.vid.value);
 			od.id=obj.vid;
 			od.fullid=obj.vfullid;
+			od.crc=obj.vcrc.value;
+			od.crcKnown=true;
 			od.clickaction=obj.vclickaction;
 			od.parentid=obj.vparentid;
 			od.agent=(obj.vpcode.value&255)==47;
@@ -200,7 +202,9 @@ public class Objects extends Handler {
 		for (@Nonnull final ObjectUpdateCached_bObjectData data: objectUpdateCached.bobjectdata) {
 			final int id=data.vid.value;
 			final int crc=data.vcrc.value;
-			if (!event.region().hasObject(id)) {
+			if (!event.region().hasObject(id)||!event.region().getObject(id).crcKnown||
+			    event.region().getObject(id).crc!=crc) {
+				if (event.region().hasObject(id)) { event.region().getObject(id).crcKnown=false; }
 				if (Debug.TRACKNEWOBJECTS) {
 					log.finer("Cached update to unknown object "+id+" in region "+event.region().getName());
 				}
@@ -211,8 +215,11 @@ public class Objects extends Handler {
 			}
 		}
 		if (!request.bobjectdata.isEmpty()) {
-			event.region().circuit().send(request,true);
+			requestCachedUpdates(event.region(),request);
 		}
+	}
+	protected void requestCachedUpdates(Regional region,RequestMultipleObjects request) {
+		region.circuit().send(request,true);
 	}
 	
 	public void objectUpdateCompressedUDPImmediate(@Nonnull final UDPEvent event) {
@@ -234,6 +241,7 @@ public class Objects extends Handler {
 				// Retain compressed header properties used by existing object consumers.
 				ByteBuffer header=ByteBuffer.wrap(data.vdata.value).order(java.nio.ByteOrder.LITTLE_ENDIAN);
 				object.crc=header.getInt(22);
+				object.crcKnown=true;
 				object.clickaction=new U8(data.vdata.value[27]);
 				header.position(68); object.owner=new LLUUID(header);
 				object.updateOwner=object.owner;

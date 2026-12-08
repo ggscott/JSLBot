@@ -57,7 +57,8 @@ public class ObjectData {
 	@Nullable public LLUUID    lastowner;
 	public           boolean   agent;
 	@Nonnull public  String    floattext="";
-	public           int       crc;
+	public volatile  int       crc;
+	public volatile  boolean   crcKnown;
 	private          float     x        =-1;
 	private          float     y        =-1;
 	private          float     z        =-1;

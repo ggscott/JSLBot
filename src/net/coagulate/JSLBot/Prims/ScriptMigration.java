@@ -42,17 +42,21 @@ public final class ScriptMigration {
 		}
 	}
 	public record Performance(long elapsedMillis,Map<String,Long> stageElapsedMillis,long scopeMillis,
-	                          long captureMillis,Map<String,Long> requests) {}
+	                          long captureMillis,Map<String,Long> requests,List<String> escalations) {}
+	public record PrimFingerprint(long crc,short inventorySerial,String stateHash,String propertiesHash) {}
+	public record Fingerprint(int schemaVersion,String buildRevision,String parentRevision,String status,String root,
+	                          List<WarmEdits.Binding> bindings,Map<String,PrimFingerprint> prims,String scriptIdentityHash,String evidenceLimit) {}
 	public record Recovery(String phase,String root,String baselineSha256,String previewHash,String backupFolder,
 	                       Map<String,Identity> originalItems,List<Replacement> replacements,boolean complete,
 	                       List<String> limitations,String errorCode,List<Identity> unverifiedCandidates,
-	                       CompilationObservation compilationFailure,String experience,int nextOwnerBits,Performance performance) {
+	                       CompilationObservation compilationFailure,String experience,int nextOwnerBits,Performance performance,
+	                       Fingerprint fingerprint) {
 		public Recovery(String phase,String root,String baselineSha256,String previewHash,String backupFolder,
 		                Map<String,Identity> originalItems,List<Replacement> replacements,boolean complete,
 		                List<String> limitations,String errorCode,List<Identity> unverifiedCandidates,
 		                CompilationObservation compilationFailure,String experience,int nextOwnerBits) {
 			this(phase,root,baselineSha256,previewHash,backupFolder,originalItems,replacements,complete,limitations,
-				errorCode,unverifiedCandidates,compilationFailure,experience,nextOwnerBits,null);
+				errorCode,unverifiedCandidates,compilationFailure,experience,nextOwnerBits,null,null);
 		}
 	}
 	public static final class ObservationFailure extends IllegalStateException {
