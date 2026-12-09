@@ -28,7 +28,7 @@ class StoppedScriptUploadTest {
 		int metadataReads;
 		int callbacks;
 		Service(InventoryHandoffTest.Bot bot,Configuration config) { super(bot,config); }
-		@Override protected LLSDMap experienceRequest(Regional region,String capability,String suffix,LLSDMap body) {
+		@Override protected LLSDMap experienceRequest(Regional region,String capability,String suffix,LLSDMap body) throws IOException {
 			if (capability.equals("GetCreatorExperiences")) { return denyExperience?ExperienceTest.list():ExperienceTest.list(ExperienceTest.EXP); }
 			assertEquals("GetMetadata",capability); metadataReads++;
 			assertEquals(new LLUUID(ROOT),((LLSDUUID)body.get("object-id")).toLLUUID());

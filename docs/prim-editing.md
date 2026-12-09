@@ -438,17 +438,26 @@ helper and no other task items. It creates a unique `JSLBlank_...` task script
 with `RezScript.Enabled=false`, verifies the new bot-owned private Modify item
 and stopped state, then compiles only fixed `default { state_entry() { } }`
 with `is_script_running=false` and explicit zero Experience. It rechecks helper,
-inventory, stopped state and an **observed** zero Experience before and after
-compile. Missing/invalid/error Experience metadata is unknown and stops the
-operation; it is not inferred unbound. No source file, HUD source, existing script,
-permission change, reset or start is involved.
+inventory and stopped state. Only within this same fresh creation, an absent
+metadata response or an empty metadata map permits the first compile with zero
+explicitly requested; neither is evidence of an unbound association. Observed
+nonzero, malformed, error, nonempty missing-field or failed metadata requests
+stop the operation. This exception does not apply to a previously created item
+or a later stopped upload. No source file, HUD source, existing script, permission
+change, reset or start is involved.
 
-Success returns exact root/item/name, `experienceObservation:"observed-unbound"`,
-compiled asset and `assetReadbackVerified`. A hidden asset means only the compile
+Success returns exact root/item/name, the compile request's `experienceRequested`,
+the before/initial-readback/final-readback metadata categories, final
+`experienceObservation` and `experienceVerified`, compiled asset and
+`assetReadbackVerified`. The final observation is `unknown` and verification is
+false if final metadata is missing, even though zero was requested; `observed-unbound`
+requires an explicit zero readback. A hidden asset means only the compile
 acknowledgement binds it; source is not independently downloaded. Failure returns
 a `Recovery` record with the unique name, phase, exact or candidate item when
 observed (`itemVerified:false` means candidate only), stopped/running/unknown,
-Experience observation, acknowledged asset and inner upload phase when available.
+safe Experience metadata categories, acknowledged asset and inner upload phase when available.
+The requested Experience in a failure record is intent, not proof that the
+compile request was sent or accepted.
 Creation or compilation may already have occurred: inspect before any decision;
 never automatically retry, delete, start or reset. This command does not change
 the fingerprint or stopped-upload checks used by a later separate test.

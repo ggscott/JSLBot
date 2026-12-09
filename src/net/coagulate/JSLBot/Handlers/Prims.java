@@ -1703,13 +1703,39 @@ public class Prims extends Handler {
 	private static final String BLANK_CONTROL_SOURCE="default { state_entry() { } }";
 	private static final String BLANK_CONTROL_DESCRIPTION="JSLBot stopped blank control";
 	public record BlankControlResult(String phase,String root,String name,String item,boolean itemVerified,boolean complete,
-	                                 String runningState,String experienceObservation,String compiledAsset,
+	                                 String runningState,String experienceObservation,String experienceBeforeObservation,
+	                                 String experienceInitialReadbackObservation,String experienceReadbackObservation,
+	                                 String experienceRequested,boolean experienceVerified,String compiledAsset,
 	                                 boolean assetReadbackVerified,String uploadPhase,String error,List<String> limitations) {}
+	private Experience.MetadataObservation blankControlMetadata(Connection connection,String root,String item) {
+		connected(connection); LLSDMap response;
+		try { response=experienceRequest(connection.region(),"GetMetadata","",Experience.metadataRequest(root,item)); }
+		catch (IOException failure) { return new Experience.MetadataObservation(null,"metadata-request-failed"); }
+		connected(connection);
+		Experience.MetadataObservation observation=Experience.observeMetadata(response);
+		if ("metadata-field-missing".equals(observation.category())&&!response.keys().isEmpty()) {
+			return new Experience.MetadataObservation(null,"metadata-field-missing-nonempty-response");
+		}
+		return observation;
+	}
+	private static String blankControlAssociation(Experience.MetadataObservation observation) {
+		if ("observed".equals(observation.category())) {
+			if (!Experience.ZERO.equals(observation.experience())) {
+				throw new StoppedGuardFailure("Blank control Experience is observed bound; operation refused");
+			}
+			return "observed-unbound";
+		}
+		if ("metadata-response-missing".equals(observation.category())||"metadata-field-missing".equals(observation.category())) {
+			return "unknown";
+		}
+		throw new StoppedGuardFailure("Blank control Experience metadata unavailable: "+observation.category());
+	}
 	public synchronized String createBlankControl(String root,boolean execute,boolean confirmCreate) throws IOException {
 		root=Reindex.id(root);
 		if (!execute) {
 			return Layout.JSON.toJson(new BlankControlResult("preview",root,null,null,false,false,"not-read",
-				"not-read",null,false,null,null,List.of("Execution requires a standalone single prim containing only its running capture helper.",
+				"not-read","not-read","not-read","not-read",null,false,null,false,null,null,
+				List.of("Execution requires a standalone single prim containing only its running capture helper.",
 				"Creates one private stopped script and compiles fixed blank source; no reset, start, replacement or automatic retry.")));
 		}
 		require(confirmCreate,"confirmCreate");
@@ -1723,7 +1749,8 @@ public class Prims extends Handler {
 	}
 	private String createBlankControlInOperation(String root) throws IOException {
 		String name="JSLBlank_"+UUID.randomUUID().toString().replace("-","");
-		String phase="preflight",item=null,running="unknown",association="not-read",asset=null,uploadPhase=null;
+		String phase="preflight",item=null,running="unknown",association="not-read",beforeMetadata="not-read",
+			initialReadbackMetadata="not-read",readbackMetadata="not-read",requestedExperience=null,asset=null,uploadPhase=null;
 		boolean assetVerified=false,itemVerified=false;
 		Connection connection=connection();
 		ReadOperation operation=readOperation.get(); operation.mutableInventoryRoot=root;
@@ -1758,20 +1785,22 @@ public class Prims extends Handler {
 			if (!taskList(root).contains(helper)) { throw new StoppedGuardFailure("Existing helper metadata changed"); }
 			phase="experience-before-compile";
 			association="unknown";
-			String observed=associatedExperience(connection,root,item);
-			association=observed.equals(Experience.ZERO)?"observed-unbound":"observed-bound";
-			if (!observed.equals(Experience.ZERO)) { throw new StoppedGuardFailure("New item has a bound Experience; no compile sent"); }
+			Experience.MetadataObservation observed=blankControlMetadata(connection,root,item);
+			beforeMetadata=observed.category();
+			if ("observed".equals(beforeMetadata)&&!Experience.ZERO.equals(observed.experience())) { association="observed-bound"; }
+			association=blankControlAssociation(observed);
 			phase="compile-pending";
 			rootIdentity.check(connection);
+			requestedExperience=Experience.ZERO;
 			StoppedUploadRecovery compiled=Layout.JSON.fromJson(
 				uploadStoppedScript(root,root,item,BLANK_CONTROL_SOURCE,true,true,true,Experience.ZERO),
 				StoppedUploadRecovery.class);
 			asset=compiled.compiledAsset(); assetVerified=compiled.assetReadbackVerified();
 			phase="experience-readback";
 			association="unknown";
-			observed=associatedExperience(connection,root,item);
-			association=observed.equals(Experience.ZERO)?"observed-unbound":"observed-bound";
-			if (!observed.equals(Experience.ZERO)) { throw new StoppedGuardFailure("Compiled item Experience is not unbound"); }
+			observed=blankControlMetadata(connection,root,item); initialReadbackMetadata=observed.category();
+			if ("observed".equals(initialReadbackMetadata)&&!Experience.ZERO.equals(observed.experience())) { association="observed-bound"; }
+			association=blankControlAssociation(observed);
 			phase="final-verification";
 			rootIdentity.check(connection);
 			Map<String,TaskInventory.Item> finalScope=new TreeMap<>(deepStoppedUploadScope(connection,root));
@@ -1785,11 +1814,16 @@ public class Prims extends Handler {
 			verifyUploadScope(initial,finalScope,null,null);
 			if (scriptRunning(root,item)) { running="RUNNING - startup barrier violated"; throw new StoppedGuardFailure("Created script unexpectedly running"); }
 			phase="final-experience-readback"; association="unknown";
-			observed=associatedExperience(connection,root,item);
-			association=observed.equals(Experience.ZERO)?"observed-unbound":"observed-bound";
-			if (!observed.equals(Experience.ZERO)) { throw new StoppedGuardFailure("Final item Experience is not unbound"); }
+			observed=blankControlMetadata(connection,root,item); readbackMetadata=observed.category();
+			if ("observed".equals(readbackMetadata)&&!Experience.ZERO.equals(observed.experience())) { association="observed-bound"; }
+			association=blankControlAssociation(observed);
+			List<String> limitations=new ArrayList<>(uploadIdentityLimitations(finalScope,assetVerified));
+			if (!"observed".equals(beforeMetadata)||!"observed".equals(initialReadbackMetadata)||!"observed".equals(readbackMetadata)) {
+				limitations.add("Zero Experience was explicitly requested on the fresh blank item; missing metadata is unknown, not independent association proof.");
+			}
 			return Layout.JSON.toJson(new BlankControlResult("complete",root,name,item,true,true,"stopped",association,
-				asset,assetVerified,null,null,uploadIdentityLimitations(finalScope,assetVerified)));
+				beforeMetadata,initialReadbackMetadata,readbackMetadata,requestedExperience,"observed-unbound".equals(association),
+				asset,assetVerified,null,null,List.copyOf(limitations)));
 		} catch (IOException|RuntimeException failure) {
 			if (failure instanceof StoppedUploadFailure upload) {
 				asset=upload.recovery.compiledAsset(); assetVerified=upload.recovery.assetReadbackVerified();
@@ -1815,7 +1849,8 @@ public class Prims extends Handler {
 			List<String> limitations=List.of("Creation or compilation may have succeeded. Inspect the exact root, unique name and item before any action.",
 				"Do not retry, remove, start or reset automatically. Missing Experience metadata is unknown, not unbound.",
 				"Independent task asset readback may be hidden; source contents are not independently fetched.");
-			BlankControlResult recovery=new BlankControlResult(phase,root,name,item,itemVerified,false,running,association,asset,assetVerified,
+			BlankControlResult recovery=new BlankControlResult(phase,root,name,item,itemVerified,false,running,association,
+				beforeMetadata,initialReadbackMetadata,readbackMetadata,requestedExperience,false,asset,assetVerified,
 				uploadPhase,failure instanceof StoppedGuardFailure?failure.getMessage():failure.getClass().getSimpleName(),limitations);
 			throw new IOException("Blank control incomplete; Recovery="+Layout.JSON.toJson(recovery));
 		}
