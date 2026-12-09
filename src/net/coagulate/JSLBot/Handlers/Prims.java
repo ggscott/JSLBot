@@ -1641,8 +1641,12 @@ public class Prims extends Handler {
 				TaskInventory.Item before=experienceInspectionItem(connection,rootObject,targetObject,rootIdentity,targetIdentity,selected,name);
 				String observed=null,observation;
 				LLSDMap metadata=null; boolean requestFailed=false;
-				try { metadata=experienceRequest(connection.region(),"GetMetadata","",Experience.metadataRequest(target,selected)); }
-				catch (IOException|RuntimeException|AssertionError failure) { requestFailed=true; }
+				CAPS.MetadataDiagnostics diagnostics;
+				try (CAPS.MetadataTrace trace=CAPS.traceMetadata()) {
+					try { metadata=experienceRequest(connection.region(),"GetMetadata","",Experience.metadataRequest(target,selected)); }
+					catch (IOException|RuntimeException|AssertionError failure) { requestFailed=true; }
+					diagnostics=trace.snapshot();
+				}
 				requireExperienceInspectionTarget(connection,rootObject,targetObject,rootIdentity,targetIdentity);
 				if (requestFailed) { observation="metadata-request-failed"; }
 				else {
@@ -1660,7 +1664,7 @@ public class Prims extends Handler {
 					throw new IllegalStateException("Task item changed during Experience inspection");
 				}
 				return new Experience.TargetPreflight(observed,observed==null?"unknown":
-					observed.equals(Experience.ZERO)?"unbound":"bound",observation,authorizationStatus,authorized);
+					observed.equals(Experience.ZERO)?"unbound":"bound",observation,authorizationStatus,authorized,diagnostics);
 			} finally { if (previous==null) { readOperation.remove(); } else { readOperation.set(previous); } }
 		} catch (RuntimeException|AssertionError failure) {
 			throw new IOException("Target Experience preflight unknown: exact owned root/target/item identity, name or freshness unavailable; no result inferred");

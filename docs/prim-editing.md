@@ -1038,6 +1038,16 @@ primExperienceInspect root <root-UUID> target <root-or-child-UUID> item <task-sc
 `bound`, `unbound`, or `unknown`. For unknown metadata, `observation` reports
 whether the request failed, response was missing, returned an error, lacked the
 field, or contained an invalid field; raw server errors are not returned.
+`metadataDiagnostics` provides only fixed transport phase, stream-read and
+top-level LLSD shape categories for that request. `complete` plus
+`no-read-error-observed` and `no-values` or `undefined` means the parser
+returned no map from a response read without a reported scanner error; `map`
+is distinct. An opening/reading phase indicates a transport/read failure or
+empty body, and `parsing-response` indicates parser failure. A scanner can
+suppress a read exception, so `read-error-observed` leaves even a completed
+parse uncertain. No response body, endpoint, exception text or Experience
+identifier is included in these diagnostics. They do not change the observation
+or any upload guard, and earlier receipts cannot reveal these categories.
 `authorizationStatus` distinguishes an observed `authorizedExperiences` list,
 including an empty list, from an unknown authorization list (`null`). Both
 target ownership/membership and item identity/name are checked again after the

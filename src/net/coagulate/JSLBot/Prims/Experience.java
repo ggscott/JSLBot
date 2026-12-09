@@ -1,5 +1,6 @@
 package net.coagulate.JSLBot.Prims;
 
+import net.coagulate.JSLBot.CAPS;
 import net.coagulate.JSLBot.LLSD.*;
 import net.coagulate.JSLBot.Packets.Types.LLUUID;
 import java.util.*;
@@ -12,7 +13,7 @@ public final class Experience {
 	public record Preflight(String root,String item,String associatedExperience,String associatedName,
 	                        boolean authorized,String status,List<PublicInfo> authorizedExperiences) {}
 	public record TargetPreflight(String associatedExperience,String status,String observation,
-	                              String authorizationStatus,List<String> authorizedExperiences) {}
+	                              String authorizationStatus,List<String> authorizedExperiences,CAPS.MetadataDiagnostics metadataDiagnostics) {}
 	public record MetadataObservation(String experience,String category) {}
 	public static String uuid(Atomic value,boolean allowZero) {
 		if (!(value instanceof LLSDUUID)&&!(value instanceof LLSDString)) {
