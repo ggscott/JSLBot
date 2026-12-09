@@ -1700,6 +1700,126 @@ public class Prims extends Handler {
 			sleep(100);
 		}
 	}
+	private static final String BLANK_CONTROL_SOURCE="default { state_entry() { } }";
+	private static final String BLANK_CONTROL_DESCRIPTION="JSLBot stopped blank control";
+	public record BlankControlResult(String phase,String root,String name,String item,boolean itemVerified,boolean complete,
+	                                 String runningState,String experienceObservation,String compiledAsset,
+	                                 boolean assetReadbackVerified,String uploadPhase,String error,List<String> limitations) {}
+	public synchronized String createBlankControl(String root,boolean execute,boolean confirmCreate) throws IOException {
+		root=Reindex.id(root);
+		if (!execute) {
+			return Layout.JSON.toJson(new BlankControlResult("preview",root,null,null,false,false,"not-read",
+				"not-read",null,false,null,null,List.of("Execution requires a standalone single prim containing only its running capture helper.",
+				"Creates one private stopped script and compiles fixed blank source; no reset, start, replacement or automatic retry.")));
+		}
+		require(confirmCreate,"confirmCreate");
+		final String target=root;
+		try {
+			return operationReads(()->{
+				try { return createBlankControlInOperation(target); }
+				catch (IOException failure) { throw new java.io.UncheckedIOException(failure); }
+			});
+		} catch (java.io.UncheckedIOException failure) { throw failure.getCause(); }
+	}
+	private String createBlankControlInOperation(String root) throws IOException {
+		String name="JSLBlank_"+UUID.randomUUID().toString().replace("-","");
+		String phase="preflight",item=null,running="unknown",association="not-read",asset=null,uploadPhase=null;
+		boolean assetVerified=false,itemVerified=false;
+		Connection connection=connection();
+		ReadOperation operation=readOperation.get(); operation.mutableInventoryRoot=root;
+		try {
+			checkStoppedUploadTarget(connection,root,root);
+			Map<String,TaskInventory.Item> initial=deepStoppedUploadScope(connection,root);
+			List<TaskInventory.Item> existing=taskList(root);
+			if (migrationMembers(connection,root).size()!=1||initial.size()!=1||existing.size()!=1||
+			    !existing.get(0).name().equals("JSLPrimCapture")||
+			    !initial.containsKey(root+":"+Reindex.id(existing.get(0).id()))) {
+				throw new StoppedGuardFailure("Blank control requires one standalone prim with only the running root capture helper");
+			}
+			TaskInventory.Item helper=existing.get(0);
+			FreshPrim rootIdentity=new FreshPrim(resolve(connection.region(),root));
+			migrationCaches.remove(root);
+			phase="create-pending";
+			rootIdentity.check(connection);
+			TaskInventory.Item staged=stagePrivateStoppedScript(connection,root,name,BLANK_CONTROL_DESCRIPTION);
+			item=Reindex.id(staged.id()); itemVerified=true; running="stopped";
+			if (!staged.creator().equalsIgnoreCase(connection.agent())||!staged.description().equals(BLANK_CONTROL_DESCRIPTION)) {
+				throw new StoppedGuardFailure("Created item identity or creator not verified");
+			}
+			phase="created-verification";
+			rootIdentity.check(connection);
+			Map<String,TaskInventory.Item> created=new TreeMap<>(deepStoppedUploadScope(connection,root));
+			TaskInventory.Item scoped=created.remove(root+":"+item);
+			if (scoped==null||!sameScriptItem(staged,scoped)||!sameAsset(staged.asset(),scoped.asset())||
+			    migrationMembers(connection,root).size()!=1||taskList(root).size()!=2) {
+				throw new StoppedGuardFailure("Created item or exact single-prim inventory not verified");
+			}
+			verifyUploadScope(initial,created,null,null);
+			if (!taskList(root).contains(helper)) { throw new StoppedGuardFailure("Existing helper metadata changed"); }
+			phase="experience-before-compile";
+			association="unknown";
+			String observed=associatedExperience(connection,root,item);
+			association=observed.equals(Experience.ZERO)?"observed-unbound":"observed-bound";
+			if (!observed.equals(Experience.ZERO)) { throw new StoppedGuardFailure("New item has a bound Experience; no compile sent"); }
+			phase="compile-pending";
+			rootIdentity.check(connection);
+			StoppedUploadRecovery compiled=Layout.JSON.fromJson(
+				uploadStoppedScript(root,root,item,BLANK_CONTROL_SOURCE,true,true,true,Experience.ZERO),
+				StoppedUploadRecovery.class);
+			asset=compiled.compiledAsset(); assetVerified=compiled.assetReadbackVerified();
+			phase="experience-readback";
+			association="unknown";
+			observed=associatedExperience(connection,root,item);
+			association=observed.equals(Experience.ZERO)?"observed-unbound":"observed-bound";
+			if (!observed.equals(Experience.ZERO)) { throw new StoppedGuardFailure("Compiled item Experience is not unbound"); }
+			phase="final-verification";
+			rootIdentity.check(connection);
+			Map<String,TaskInventory.Item> finalScope=new TreeMap<>(deepStoppedUploadScope(connection,root));
+			TaskInventory.Item finalItem=finalScope.remove(root+":"+item);
+			if (finalItem==null||!sameScriptItem(staged,finalItem)||
+			    knownAsset(finalItem.asset())&&!sameAsset(asset,finalItem.asset())||
+			    migrationMembers(connection,root).size()!=1||taskList(root).size()!=2||!taskList(root).contains(helper)) {
+				throw new StoppedGuardFailure("Final item, helper or single-prim inventory not verified");
+			}
+			ScriptMigration.requirePrivateItem(finalItem,connection.agent());
+			verifyUploadScope(initial,finalScope,null,null);
+			if (scriptRunning(root,item)) { running="RUNNING - startup barrier violated"; throw new StoppedGuardFailure("Created script unexpectedly running"); }
+			phase="final-experience-readback"; association="unknown";
+			observed=associatedExperience(connection,root,item);
+			association=observed.equals(Experience.ZERO)?"observed-unbound":"observed-bound";
+			if (!observed.equals(Experience.ZERO)) { throw new StoppedGuardFailure("Final item Experience is not unbound"); }
+			return Layout.JSON.toJson(new BlankControlResult("complete",root,name,item,true,true,"stopped",association,
+				asset,assetVerified,null,null,uploadIdentityLimitations(finalScope,assetVerified)));
+		} catch (IOException|RuntimeException failure) {
+			if (failure instanceof StoppedUploadFailure upload) {
+				asset=upload.recovery.compiledAsset(); assetVerified=upload.recovery.assetReadbackVerified();
+				running=upload.recovery.runningState(); uploadPhase=upload.recovery.phase();
+			}
+			if (item==null&&phase.equals("create-pending")) {
+				try {
+					connected(connection);
+					List<TaskInventory.Item> candidates=taskList(root).stream().filter(i->i.name().equals(name)).toList();
+					if (candidates.size()==1) { item=Reindex.id(candidates.get(0).id()); }
+				} catch (RuntimeException unavailable) { running="unknown"; }
+			}
+			if (item!=null) {
+				try {
+					connected(connection);
+					boolean currentRunning=scriptRunning(root,item);
+					if (currentRunning||!running.startsWith("RUNNING")) { running=currentRunning?"RUNNING - startup barrier violated":"stopped"; }
+				}
+				catch (RuntimeException unavailable) {
+					running=running.startsWith("RUNNING")?running+"; current readback unknown":"unknown";
+				}
+			}
+			List<String> limitations=List.of("Creation or compilation may have succeeded. Inspect the exact root, unique name and item before any action.",
+				"Do not retry, remove, start or reset automatically. Missing Experience metadata is unknown, not unbound.",
+				"Independent task asset readback may be hidden; source contents are not independently fetched.");
+			BlankControlResult recovery=new BlankControlResult(phase,root,name,item,itemVerified,false,running,association,asset,assetVerified,
+				uploadPhase,failure instanceof StoppedGuardFailure?failure.getMessage():failure.getClass().getSimpleName(),limitations);
+			throw new IOException("Blank control incomplete; Recovery="+Layout.JSON.toJson(recovery));
+		}
+	}
 	public record ExperienceTestResult(String root,String item,String name,String experienceId,String experienceName,
 	                                   String phase,boolean complete,boolean stopped,boolean assetReadbackVerified,String errorCode) {}
 	public synchronized String createExperienceTest(String root,String reference,String experience,String name,String source,
@@ -4606,6 +4726,13 @@ public class Prims extends Handler {
 		@Param(name="item",description="Exact owned task script UUID") String item,
 		@Param(name="name",description="Exact task script name") String name) throws IOException {
 		return Layout.JSON.toJson(experienceTargetPreflight(root,target,item,name));
+	}
+	@CmdHelp(description="Create one fixed-source private unbound stopped script on a single-prim helper-only control")
+	public String primBlankControlCreateCommand(CommandEvent event,
+		@Param(name="root",description="Exact bot-owned standalone single-prim control root UUID") String root,
+		@Param(name="execute",description="Explicit true to create; otherwise preview") String execute,
+		@Param(name="confirmCreate",description="Explicit true confirmation") String confirm) throws IOException {
+		return createBlankControl(root,flag(execute),flag(confirm));
 	}
 	@CmdHelp(description="Create/compile only a new unique private stopped Experience test; never replaces, starts or deletes originals")
 	public String primExperienceTestCreateCommand(CommandEvent event,

@@ -424,6 +424,35 @@ The first command only previews. Installation uses the viewer's legacy Contents/
 
 A clean world-object control uses existing `primRez`: supply a local add-specification file with `action:"add"`, `link:1`, a unique name, explicit region-space center position, identity rotation and a small scale. Omitting shape selects a nonphysical box. ObjectAdd uses bypassed direct placement with `RayEndIsIntersection=0`, not a surface-hit position that adds half the object's height. Preview `primRez file <path>`, then explicitly execute once with `execute true`; keep its returned new UUID, and stop on timeout or ambiguous creation rather than retrying. Before any helper install, `primRead target <new-UUID>` must establish parentId 0, bot creator/owner and Modify permission, and `primTaskList target <new-UUID>` must return exactly `[]`. Use the same `primHelperInstall` preview/confirmed execution on that root only; it already performs one startup check and one normal probe. Verify the new helper's item/parent/creator/owner/permissions afterward with `primTaskList`. A standalone control's metadata has attachmentPoint 0 and count 1; its `wearer` field identifies the authorized bot, not an actual wearer. Do not attach/link the control, touch either HUD, or automatically delete/recover/reinstall it. Rez needs simulator/parcel permission. A positive control establishes that the clean world-object path works, but does not isolate ownership from attachment, other scripts or other HUD-specific differences.
 
+After installing the helper on a **separate, single-prim test root containing
+only that helper**, create one fixed-source blank control script:
+
+```text
+primBlankControlCreate root <exact-test-root-UUID>
+primBlankControlCreate root <exact-test-root-UUID> execute true confirmCreate true
+```
+
+Preview performs no network or writes. Execute requires a fresh bot-owned Modify
+standalone root, helper-verified one-prim membership, exactly one running root
+helper and no other task items. It creates a unique `JSLBlank_...` task script
+with `RezScript.Enabled=false`, verifies the new bot-owned private Modify item
+and stopped state, then compiles only fixed `default { state_entry() { } }`
+with `is_script_running=false` and explicit zero Experience. It rechecks helper,
+inventory, stopped state and an **observed** zero Experience before and after
+compile. Missing/invalid/error Experience metadata is unknown and stops the
+operation; it is not inferred unbound. No source file, HUD source, existing script,
+permission change, reset or start is involved.
+
+Success returns exact root/item/name, `experienceObservation:"observed-unbound"`,
+compiled asset and `assetReadbackVerified`. A hidden asset means only the compile
+acknowledgement binds it; source is not independently downloaded. Failure returns
+a `Recovery` record with the unique name, phase, exact or candidate item when
+observed (`itemVerified:false` means candidate only), stopped/running/unknown,
+Experience observation, acknowledged asset and inner upload phase when available.
+Creation or compilation may already have occurred: inspect before any decision;
+never automatically retry, delete, start or reset. This command does not change
+the fingerprint or stopped-upload checks used by a later separate test.
+
 `GetScriptRunning` is a UDP request, but Second Life delivers `ScriptRunningReply` as an EventQueue LLSD `Script` array; older grids may send UDP replies. Both are correlated by object/item UUID and region. A timeout means the state is **unknown**, not stopped. A `compiled=true` CAPS result does not prove execution or listener response. Bundled helper BOT/OWNER bindings are canonical lowercase UUIDs, also normalized at script startup, without relaxing root/account authentication.
 
 To diagnose or recover an already-created helper, first select the current working-copy root and the exact task item from `primTaskList`. Reads require no write confirmation:
