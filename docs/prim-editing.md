@@ -880,19 +880,23 @@ authorization; changed/unknown pre-send metadata or mismatched postcompile
 Experience plus `experienceVerified`. Explicit zero is not a clearing shortcut.
 Successful empty `GetMetadata` maps are retried at most twice (three reads total,
 100 ms between reads); requests, retries and all other failures remain bounded.
-Transport, malformed, error, undefined, invalid or nonempty field-missing responses
+Transport, malformed, error, invalid or nonempty field-missing responses
 are not inferred to mean unbound and do not receive these retries.
 
 `confirmUnbound true` is a separate explicit opt-in for a known unbound script.
 It sends zero Experience and refuses any observed nonzero association; it cannot
 be combined with `experience` or used to clear a binding. With this consent only,
-a persistently successful empty metadata map can stand for operator-confirmed
-unbound state. Such a readback has `experienceVerified:false` and
-`experienceReadbackObservation:"confirmed-unbound-metadata-field-missing"`,
-not an independently verified association. Observed zero still reports verified.
+a persistently successful empty metadata map or a fully read top-level `<undef/>`
+response can stand for operator-confirmed unbound state. The undefined response
+must have diagnostics `complete`, `no-read-error-observed`, and `undefined`;
+no-values, non-map, multiple values, failed or interrupted reads remain refusals.
+An inferred readback has `experienceVerified:false` and respectively
+`experienceReadbackObservation:"confirmed-unbound-metadata-field-missing"` or
+`"confirmed-unbound-metadata-undefined"`, not an independently verified
+association. Observed zero still reports verified.
 Before/readback observation categories and `confirmUnbound` appear in the receipt.
-Without this flag, persistent empty metadata remains a refusal. Preview performs
-no reads or uploads.
+Without this flag, persistent empty or undefined metadata remains a refusal.
+Preview performs no reads or uploads.
 
 The [viewer task upload](https://github.com/secondlife/viewer/blob/develop/indra/newview/llviewerassetupload.cpp)
 always sends `experience`; publicly available client/protocol evidence does not

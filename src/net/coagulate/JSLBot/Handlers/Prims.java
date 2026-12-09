@@ -1490,7 +1490,7 @@ public class Prims extends Handler {
 			verifyUploadScope(scope,finalScope,target+":"+item,asset);
 			if (operation!=null&&operation.scopedMigration&&!migrationPrivate) { finishMigrationCache(operation,finalScope); }
 			List<String> limitations=new ArrayList<>(uploadIdentityLimitations(scope,assetReadbackVerified));
-			if (confirmUnbound) { limitations.add("Explicit unbound mode sends zero Experience. Empty metadata is an operator-confirmed inference, not independently verified association."); }
+			if (confirmUnbound) { limitations.add("Explicit unbound mode sends zero Experience. Empty or undefined metadata is an operator-confirmed inference, not independently verified association."); }
 			return Layout.JSON.toJson(new StoppedUploadRecovery(assetReadbackVerified?"compiled-stopped-exact-item-verified":
 				"compiled-stopped-item-verified-asset-hidden",root,target,item,ScriptMigration.identity(before),ScriptMigration.identity(observed),asset,assetReadbackVerified,
 				"stopped",List.copyOf(limitations),null,
@@ -1537,11 +1537,15 @@ public class Prims extends Handler {
 	}
 	private Experience.MetadataObservation stoppedExperience(Connection connection,String target,String item,boolean confirmUnbound) throws IOException {
 		Experience.MetadataObservation observed=null;
+		CAPS.MetadataDiagnostics diagnostics=null;
 		for (int attempt=0;attempt<3;attempt++) {
 			connected(connection); countMigration("experienceMetadataReads");
 			LLSDMap response;
-			try { response=experienceRequest(connection.region(),"GetMetadata","",Experience.metadataRequest(target,item)); }
-			catch (IOException failure) { throw new StoppedGuardFailure("Stopped upload Experience request failed; association unknown"); }
+			try (CAPS.MetadataTrace trace=CAPS.traceMetadata()) {
+				try { response=experienceRequest(connection.region(),"GetMetadata","",Experience.metadataRequest(target,item)); }
+				catch (IOException failure) { throw new StoppedGuardFailure("Stopped upload Experience request failed; association unknown"); }
+				diagnostics=trace.snapshot();
+			}
 			observed=Experience.observeMetadata(response);
 			if ("metadata-field-missing".equals(observed.category())&&!response.keys().isEmpty()) {
 				observed=new Experience.MetadataObservation(null,"metadata-field-missing-nonempty-response");
@@ -1559,8 +1563,12 @@ public class Prims extends Handler {
 		if (confirmUnbound&&observed!=null&&"metadata-field-missing".equals(observed.category())) {
 			return new Experience.MetadataObservation(Experience.ZERO,"confirmed-unbound-metadata-field-missing");
 		}
+		if (confirmUnbound&&observed!=null&&"metadata-response-missing".equals(observed.category())&&
+		    new CAPS.MetadataDiagnostics("complete","no-read-error-observed","undefined").equals(diagnostics)) {
+			return new Experience.MetadataObservation(Experience.ZERO,"confirmed-unbound-metadata-undefined");
+		}
 		throw new StoppedGuardFailure("Stopped upload Experience unavailable: "+(observed==null?"metadata-response-missing":observed.category())+
-			"; empty metadata is not evidence of an unbound script without confirmUnbound");
+			"; association unknown or unsupported for the selected mode");
 	}
 	private Experience.PublicInfo publicExperience(Connection connection,String id) throws IOException {
 		Experience.PublicInfo info=Experience.publicInfo(experienceRequest(connection.region(),"GetExperienceInfo",
@@ -4748,7 +4756,7 @@ public class Prims extends Handler {
 		@Param(name="execute",description="Explicit true to upload; otherwise preview") String execute,
 		@Param(name="confirmReplace",description="Explicit true replacement confirmation") String confirm,
 		@Param(name="experience",description="Optional authorized nonzero Experience UUID; omission preserves freshly observed association") String experience,
-		@Param(name="confirmUnbound",description="Explicit unbound mode: reject any bound association; accept only observed zero or successful missing-field metadata") String confirmUnbound) throws IOException {
+		@Param(name="confirmUnbound",description="Explicit unbound mode: reject bound association; accept observed zero, empty map or fully read top-level undefined metadata") String confirmUnbound) throws IOException {
 		localFile(event); return uploadStoppedScript(root,target,item,Files.readString(Path.of(file)),flag(execute),flag(confirm),
 			experience==null||experience.isBlank()?null:experience,flag(confirmUnbound));
 	}
