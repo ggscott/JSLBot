@@ -610,11 +610,19 @@ public class Prims extends Handler {
 		return avatar;
 	}
 	private List<ObjectData> attachmentRoots(Connection connection) {
+		return attachmentRoots(connection,false);
+	}
+	private List<ObjectData> attachmentRoots(Connection connection,boolean requireComplete) {
 		ObjectData avatar=wearer(connection);
+		if (requireComplete&&!avatar.agent) { throw new IllegalStateException("Bot avatar identity unverified"); }
 		List<ObjectData> roots=new ArrayList<>();
 		for (int id: connection.region().getObjects()) {
 			ObjectData object=connection.region().getObject(id);
-			if (!object.agent&&object.fullid!=null&&object.parentid!=null&&object.parentid.value==avatar.id.value) { roots.add(object); }
+			if (object.agent) { continue; }
+			if (requireComplete&&(object.parentid==null||object.parentid.value==avatar.id.value&&(object.fullid==null||object.primState==null))) {
+				throw new IllegalStateException("Attachment tracking incomplete; cannot verify item is unworn");
+			}
+			if (object.fullid!=null&&object.parentid!=null&&object.parentid.value==avatar.id.value) { roots.add(object); }
 		}
 		return roots;
 	}
@@ -684,14 +692,60 @@ public class Prims extends Handler {
 		}
 	}
 	private void requireUnworn(Connection connection,String item) {
-		for (ObjectData root:attachmentRoots(connection)) {
+		requireUnworn(attachmentRoots(connection),item);
+	}
+	private void requireUnworn(List<ObjectData> roots,String item) {
+		for (ObjectData root:roots) {
 			// Viewer root-equals-item temporary-attachment sentinels are known mappings, not missing ones.
 			if (root.attachmentItemId==null) {
 				throw new IllegalStateException("Attachment inventory mapping unavailable: "+root.fullid.toUUIDString()+"; cannot verify source is unworn");
 			}
 			if (item.equalsIgnoreCase(root.attachmentItemId)) {
-				throw new IllegalArgumentException("Inventory item "+item+" is currently worn. The supported viewer rez path rejects worn items; no detach or rez sent");
+				throw new IllegalArgumentException("Inventory item "+item+" is currently worn; no change sent");
 			}
+		}
+	}
+
+	/** Move one exact inventory item to Trash. Never purge, detach, or resubmit a move. */
+	public synchronized String deleteInventory(String item,boolean execute,boolean confirmDelete) throws IOException {
+		LLUUID id=new LLUUID(InventoryHandoff.id(item));
+		if (execute) { require(confirmDelete,"confirmDelete"); }
+		Connection connection=connection();
+		Inventory inventory=inventory();
+		Inventory.InventoryItem source=inventory.refreshInventoryItem(id);
+		connected(connection);
+		source.requireTrashEligible();
+		LLUUID trash=inventory.trashDestination(source);
+		Runnable check=()->{
+			if (!trash.equals(inventory.trashDestination(source))) { throw new IllegalStateException("System Trash folder changed"); }
+			if (source.type==6) { requireUnworn(attachmentRoots(connection,true),item); }
+		};
+		check.run(); connected(connection);
+		String selection="item "+id.toUUIDString()+" ("+source.name+") from "+source.parent.toUUIDString()+" to Trash "+trash.toUUIDString();
+		if (!execute) { return "Preview: move "+selection+"; no move sent"; }
+
+		MoveInventoryItem packet=new MoveInventoryItem(bot);
+		packet.bagentdata.vstamp.value=1;
+		var data=new MoveInventoryItem_bInventoryData();
+		data.vitemid=id; data.vfolderid=trash; packet.binventorydata=List.of(data); // Empty NewName preserves the name.
+		try {
+			guardedSend(connection,packet,check,check);
+			long deadline=System.nanoTime()+handoffTimeoutMillis*1_000_000;
+			do {
+				connected(connection);
+				Inventory.InventoryItem found=inventory.refreshInventoryItem(id);
+				connected(connection);
+				if (System.nanoTime()>=deadline) { break; }
+				found.requireTrashEligible();
+				if (found.type!=source.type||found.invtype!=source.invtype) { throw new IOException("Item type changed"); }
+				if (trash.equals(found.parent)) { return "Confirmed: moved "+selection; }
+				if (!source.parent.equals(found.parent)) { throw new IOException("Item is in an unexpected folder"); }
+				long remaining=deadline-System.nanoTime();
+				if (remaining>0) { sleep(Math.min(250,(remaining+999_999)/1_000_000)); }
+			} while (System.nanoTime()<deadline);
+			throw new IOException("Timed out waiting for Trash parent readback");
+		} catch (IOException|RuntimeException failure) {
+			throw new IOException("Move to Trash unverified for "+selection+"; inspect inventoryInspect before repeating. "+failure.getMessage(),failure);
 		}
 	}
 	private Set<String> rezMembers(Connection connection,ObjectData root,Set<Integer> oldLocals,Set<String> oldUUIDs) {
@@ -939,6 +993,12 @@ public class Prims extends Handler {
 		@Param(name="execute",description="Explicit true; default preview") String execute,
 		@Param(name="confirmAccept",description="Explicit acceptance confirmation") String confirm) throws IOException {
 		return acceptInventory(offer,item,folder,flag(execute),flag(confirm));
+	}
+	@CmdHelp(description="Preview or confirm moving one exact owned inventory item to Trash (never permanent)")
+	public String inventoryDeleteCommand(CommandEvent event,@Param(name="item",description="Exact bot-owned inventory item UUID") String item,
+		@Param(name="execute",description="Explicit true; default preview") String execute,
+		@Param(name="confirmDelete",description="Explicit true to move the item to Trash") String confirm) throws IOException {
+		return deleteInventory(item,flag(execute),flag(confirm));
 	}
 	@CmdHelp(description="Refresh and inspect one owned editable inventory object")
 	public String inventoryItemCommand(CommandEvent event,@Param(name="item",description="Inventory item UUID") String item) throws IOException {

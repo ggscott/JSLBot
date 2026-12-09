@@ -199,6 +199,33 @@ changed folder baselines and foreign transaction evidence. Candidate UUIDs are
 for inspection only, not proof of attribution.
 Single-packet DeRez requests use `PacketCount=1`, `PacketNumber=0` (zero-based).
 
+### Move one inventory item to Trash
+
+```text
+inventoryDelete item <exact-inventory-item-UUID>
+inventoryDelete item <exact-inventory-item-UUID> execute true confirmDelete true
+```
+
+The first command previews the item name, source folder and system Trash UUID.
+The second moves that one item without renaming it. Use the **inventory item**
+UUID, not a name, asset UUID, in-world prim UUID or folder. Like the viewer's
+[Delete action](https://github.com/secondlife/viewer/blob/develop/indra/newview/llinventorybridge.cpp),
+this is recoverable: the item remains in inventory and can be restored in the
+viewer. An item already anywhere under Trash is refused; **there is no
+permanent-delete or empty-Trash mode**.
+
+The typed API is `Prims.deleteInventory(item, execute, confirmDelete)`.
+It requires a completed inventory download, a fresh bot-owned item, a known
+owned folder path and an unambiguous system Trash. It refuses links, worn
+objects, unknown attachment mappings, clothing/body parts (wear state is not
+tracked), and unsupported or inconsistent item types. No Copy or Modify
+permission is needed. No attachments are removed.
+
+Success requires a fresh `FetchInventory2` response for that exact item with
+Trash as its parent; a sent packet or missing item is not proof. Only the
+readback is polled, never the move. On an unverified result, use
+`inventoryInspect item <UUID>` and check the folder before trying again.
+
 ## Receive and explicitly wear an editable working copy
 
 Keep `Inventory`, `Objects`, `CnC` and `Prims` enabled and wait for the normal initial inventory download. No new handler/configuration or credentials are required. Have the owner offer a trusted, **modifiable object copy** to the bot through the viewer's agent-to-agent inventory offer. Existing scripts in an object may run when it is attached; this interface does not automatically install, inspect or pause them.

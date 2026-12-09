@@ -47,9 +47,11 @@ public class Inventory extends Handler implements Runnable {
 	@Override
 	public void loggedIn() {
 		copyReceipts.clear();
-		inventorytree.clear();
-		inventory.clear();
-		inventorycomplete=false;
+		synchronized(inventory) {
+			inventorycomplete=false;
+			inventorytree.clear();
+			inventory.clear();
+		}
 		downloadqueue.add(bot.getInventoryRoot());
 		@Nonnull final Thread t=new Thread(this);
 		t.setName("Inventory download thread");
@@ -63,13 +65,13 @@ public class Inventory extends Handler implements Runnable {
 	@Override
 	public void run() {
 		while (!downloadqueue.isEmpty()) {
-			@Nonnull final Iterator<LLUUID> i=downloadqueue.iterator();
 			@Nonnull final Set<LLUUID> download=new HashSet<>(downloadqueue);
 			downloadqueue.clear();
 			try {
 				fetchInventory(download);
 			} catch (@Nonnull final IOException e) {
-				log.log(SEVERE,"Inventory download gave IO exception",e);
+				log.log(SEVERE,"Inventory download incomplete",e);
+				return;
 			}
 			if (inventorytree.isEmpty()) {
 				log.fine("Inventory download complete - there is no inventory (?)");
@@ -254,17 +256,14 @@ public class Inventory extends Handler implements Runnable {
 	                         final LLSDMap metadata) {
 		InventoryItem item=new InventoryItem(id,parent,name,desc,assetid,type,invtype);
 		item.metadata=metadata;
-		InventoryAtom previous;
 		synchronized(inventory) {
-			previous=inventory.put(id,item);
-		}
-		if (previous instanceof InventoryItem old&&!old.parent.equals(parent)) {
-			synchronized(inventorytree) {
+			InventoryAtom previous=inventory.put(id,item);
+			if (previous instanceof InventoryItem old&&!old.parent.equals(parent)) {
 				Set<LLUUID> children=inventorytree.get(old.parent);
 				if (children!=null) { children.remove(id); }
 			}
+			addInventoryChild(parent,id);
 		}
-		addInventoryChild(parent,id);
 		return item;
 	}
 	
@@ -277,25 +276,18 @@ public class Inventory extends Handler implements Runnable {
 	                             final int version) {
 		synchronized(inventory) {
 			inventory.put(id,new InventoryCategory(type,agentid,id,parentid,name,version));
+			addInventoryChild(parentid,id);
 		}
-		addInventoryChild(parentid,id);
 	}
 	
 	private void addInventoryChild(final LLUUID parentid,final LLUUID id) {
-		synchronized(inventorytree) {
-			Set<LLUUID> children=inventorytree.get(parentid);
-			if (children==null) {
-				children=new HashSet<>();
-			}
-			children.add(id);
-			inventorytree.put(parentid,children);
-		}
+		inventorytree.computeIfAbsent(parentid,key->new HashSet<>()).add(id);
 	}
 	
 	@Nonnull
 	@CmdHelp(description="Dump inventory map to the console")
 	public String inventoryDumpCommand(final CommandEvent event) {
-		synchronized(inventorytree) {
+		synchronized(inventory) {
 			@Nonnull String map="";
 			map=map+inventoryDump(bot.getInventoryRoot(),"");
 			System.out.println(map);
@@ -494,34 +486,65 @@ public class Inventory extends Handler implements Runnable {
 			this.type=type;
 			this.invtype=invtype;
 		}
+
+		void requireTrashEligible() {
+			Atomic groupOwned=((LLSDMap)metadata.get("permissions")).get("is_owner_group");
+			if (groupOwned!=null&&(!(groupOwned instanceof LLSDBoolean flag)||flag.get())) {
+				throw new IllegalArgumentException("Group-owned item or invalid ownership metadata; no delete");
+			}
+			if (type==24||type==25) { throw new IllegalArgumentException("Inventory links are not deleted or followed"); }
+			if (type==5||type==13||invtype==18) { throw new IllegalArgumentException("Cannot verify wearable clothing/body parts are unworn"); }
+			// Only recognized item types. Never infer that a folder or an unknown type is unworn.
+			boolean supported=switch (type) {
+				case 0 -> invtype==0||invtype==15; // texture or snapshot
+				case 1,2,3,7,10 -> invtype==type; // sound, calling card, landmark, notecard, LSL
+				case 6 -> invtype==6||invtype==17; // object or attachment
+				case 20 -> invtype==19; // animation
+				case 49 -> invtype==22; // mesh
+				case 56,57,58,59 -> invtype==type-31; // settings, material, glTF
+				default -> false;
+			};
+			if (!supported) { throw new IllegalArgumentException("Unsupported or ambiguous inventory item type "+type+"/"+invtype); }
+		}
 	}
 
-		public net.coagulate.JSLBot.Prims.TaskInventory.Item primItem(LLUUID id) throws IOException {
-			InventoryItem item=inventoryFind(id);
-			if (item==null||item.metadata==null) {
-				item=cachePrimResponse(id,requestPrimItem(id));
-			}
-			LLSDMap data=item.metadata,p=(LLSDMap)data.get("permissions"),sale=(LLSDMap)data.get("sale_info");
-			if (p==null||sale==null) { throw new IOException("Agent inventory permission/sale metadata missing"); }
-			return new net.coagulate.JSLBot.Prims.TaskInventory.Item(id.toUUIDString(),item.parent.toUUIDString(),
-			       item.assetid.toUUIDString(),primUUID(p,"creator_id"),primUUID(p,"owner_id"),
-			       primUUID(p,"group_id"),integer(p,"base_mask"),integer(p,"owner_mask"),integer(p,"group_mask"),
-			       integer(p,"everyone_mask"),integer(p,"next_owner_mask"),
-			       p.get("is_owner_group") instanceof LLSDBoolean b&&b.get(),item.type,item.invtype,integer(data,"flags"),
-			       integer(sale,"sale_type"),integer(sale,"sale_price"),item.name,item.desc,integer(data,"created_at"));
+	public TaskInventory.Item primItem(LLUUID id) throws IOException {
+		InventoryItem item=inventoryFind(id);
+		if (item==null||item.metadata==null) {
+			item=cachePrimResponse(id,requestPrimItem(id));
 		}
+		return primItemDetails(item);
+	}
+	private static TaskInventory.Item primItemDetails(InventoryItem item) throws IOException {
+		LLSDMap data=item.metadata,p=(LLSDMap)data.get("permissions"),sale=(LLSDMap)data.get("sale_info");
+		if (p==null||sale==null) { throw new IOException("Agent inventory permission/sale metadata missing"); }
+		return new TaskInventory.Item(item.id.toUUIDString(),item.parent.toUUIDString(),
+		       item.assetid.toUUIDString(),primUUID(p,"creator_id"),primUUID(p,"owner_id"),
+		       primUUID(p,"group_id"),integer(p,"base_mask"),integer(p,"owner_mask"),integer(p,"group_mask"),
+		       integer(p,"everyone_mask"),integer(p,"next_owner_mask"),
+		       p.get("is_owner_group") instanceof LLSDBoolean b&&b.get(),item.type,item.invtype,integer(data,"flags"),
+		       integer(sale,"sale_type"),integer(sale,"sale_price"),item.name,item.desc,integer(data,"created_at"));
+	}
 	public static class ItemUnavailableException extends IOException {
 			public ItemUnavailableException(String message) { super(message); }
 	}
-	public net.coagulate.JSLBot.Prims.TaskInventory.Item refreshPrimItem(LLUUID id) throws IOException {
-			net.coagulate.JSLBot.Prims.InventoryHandoff.id(id.toUUIDString());
-			inventoryFind(id); // Preserve the initial-download readiness gate.
-			LLUUID session=bot.getSession();
-			var region=bot.getRegional();
-			LLSDMap response=requestPrimItem(id);
-			if (!session.equals(bot.getSession())||region!=bot.getRegional()) { throw new IOException("Connection changed during inventory refresh"); }
-			cachePrimResponse(id,response);
-			return primItem(id);
+	public TaskInventory.Item refreshPrimItem(LLUUID id) throws IOException {
+		return primItemDetails(refreshInventoryItem(id));
+	}
+	InventoryItem refreshInventoryItem(LLUUID id) throws IOException {
+		net.coagulate.JSLBot.Prims.InventoryHandoff.id(id.toUUIDString());
+		synchronized(inventory) {
+			if (!inventorycomplete) { throw new IllegalStateException("Inventory download incomplete"); }
+			if (inventory.get(id) instanceof InventoryCategory) { throw new IOException("UUID identifies an inventory folder, not an item"); }
+		}
+		LLUUID session=bot.getSession();
+		var region=bot.getRegional();
+		LLSDMap response=requestPrimItem(id);
+		synchronized(inventory) {
+			if (session==null||!session.equals(bot.getSession())||region!=bot.getRegional()||!inventorycomplete) { throw new IOException("Connection changed during inventory refresh"); }
+			if (inventory.get(id) instanceof InventoryCategory) { throw new IOException("Inventory item/category identity collision"); }
+			return cachePrimResponse(id,response);
+		}
 	}
 	public TaskInventory.Item refreshOfferItem(LLUUID id) throws IOException {
 		refreshPrimItem(id); return checkedOfferItem(id);
@@ -553,8 +576,37 @@ public class Inventory extends Handler implements Runnable {
 			    !bot.getUUID().equals(new LLUUID(primUUID(permissions,"owner_id")))) {
 				throw new IOException("Returned inventory item is not owned by the bot; cache unchanged");
 			}
-			return processItem(id,new LLUUID(primUUID(data,"parent_id")),data.get("name").toString(),
-				new LLUUID(primUUID(data,"asset_id")),integer(data,"type"),integer(data,"inv_type"),data.get("desc").toString(),data);
+			if (!(data.get("name") instanceof LLSDString name)||!(data.get("desc") instanceof LLSDString desc)) {
+				throw new IOException("Returned inventory item is missing labels; cache unchanged");
+			}
+			return processItem(id,new LLUUID(primUUID(data,"parent_id")),name.toString(),
+				new LLUUID(primUUID(data,"asset_id")),integer(data,"type"),integer(data,"inv_type"),desc.toString(),data);
+	}
+	/** Resolve only the authenticated agent's system Trash. Reject stale or already trashed sources. */
+	LLUUID trashDestination(InventoryItem source) {
+		synchronized(inventory) {
+			if (!inventorycomplete||inventory.get(source.id)!=source) { throw new IllegalStateException("Inventory changed during delete preflight"); }
+			LLUUID root=bot.getInventoryRoot(),agent=bot.getUUID(),trash=null;
+			if (root==null||root.equals(new LLUUID())) { throw new IllegalStateException("Inventory root unavailable"); }
+			for (InventoryAtom atom:inventory.values()) {
+				if (atom instanceof InventoryCategory folder&&folder.type==14&&agent.equals(folder.agentid)) {
+					if (trash!=null||!folder.parentid.equals(root)||folder.id.equals(root)||folder.id.equals(new LLUUID())) {
+						throw new IllegalStateException("Ambiguous or invalid system Trash folder");
+					}
+					trash=folder.id;
+				}
+			}
+			if (trash==null) { throw new IllegalStateException("Bot-owned system Trash folder unavailable"); }
+			Set<LLUUID> seen=new HashSet<>();
+			for (LLUUID parent=source.parent;!parent.equals(root);) {
+				if (parent.equals(trash)) { throw new IllegalArgumentException("Item is already in Trash; permanent deletion is not supported"); }
+				if (!seen.add(parent)||!(inventory.get(parent) instanceof InventoryCategory folder)||!agent.equals(folder.agentid)) {
+					throw new IllegalStateException("Cannot verify item's bot-owned folder path");
+				}
+				parent=folder.parentid;
+			}
+			return trash;
+		}
 	}
 	public void requireOwnedFolder(LLUUID id) {
 			inventoryFind(id);
