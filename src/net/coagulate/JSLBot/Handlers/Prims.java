@@ -58,7 +58,7 @@ public class Prims extends Handler {
 	private record ReadBatch(Connection connection,Map<String,FreshPrim> prims) {}
 	private record InventoryRead(FreshPrim prim,short serial,List<TaskInventory.Item> items) {}
 	private record MigrationPrim(FreshPrim identity,int crc,Short serial,PrimTracking.State state,ObjectData.Properties properties,
-	                             PrimTracking.ExtraParams extraParams) {}
+	                             PrimTracking.ExtraParams extraParams,PrimTracking.RotationEncoding rotationEncoding) {}
 	private static final class MigrationCache {
 		final Connection connection;
 		final String root;
@@ -1997,12 +1997,46 @@ public class Prims extends Handler {
 		return connection.region().getObjects().stream().map(connection.region()::getObject)
 			.filter(p->p==root||p.primState!=null&&p.primState.parentId()==root.id.value).toList();
 	}
-	private static PrimTracking.State migrationState(ObjectData object) {
-		PrimTracking.State s=object.primState;
+	private static PrimTracking.State migrationState(PrimTracking.State s) {
 		// Create-selected is a delivery hint; absent compressed hover text has no transmitted style.
 		Layout.Text text=s.text().value().isEmpty()?new Layout.Text("",new Layout.Vec(0,0,0),0):s.text();
 		return new PrimTracking.State(s.uuid(),s.localId(),s.parentId(),s.pcode(),
 			s.attachmentState(),s.flags()&~2,s.position(),s.rotation(),s.scale(),s.shape(),s.textureEntry(),text,s.mediaUrl(),0);
+	}
+	private static PrimTracking.State migrationComparableState(PrimTracking.State before,PrimTracking.RotationEncoding beforeEncoding,
+	                                                           PrimTracking.State after,PrimTracking.RotationEncoding afterEncoding) {
+		if (!before.rotation().equals(after.rotation())&&rotationQuantizationMatches(before.rotation(),beforeEncoding,
+		    after.rotation(),afterEncoding)) {
+			return new PrimTracking.State(after.uuid(),after.localId(),after.parentId(),after.pcode(),after.attachmentState(),
+				after.flags(),after.position(),before.rotation(),after.scale(),after.shape(),after.textureEntry(),after.text(),after.mediaUrl(),0);
+		}
+		return after;
+	}
+	private static boolean rotationQuantizationMatches(Layout.Rotation before,PrimTracking.RotationEncoding beforeEncoding,
+	                                                   Layout.Rotation after,PrimTracking.RotationEncoding afterEncoding) {
+		int terse=(beforeEncoding==PrimTracking.RotationEncoding.TERSE?1:0)+(afterEncoding==PrimTracking.RotationEncoding.TERSE?1:0);
+		if (terse==0||beforeEncoding==null||afterEncoding==null||
+		    beforeEncoding==PrimTracking.RotationEncoding.UNKNOWN||afterEncoding==PrimTracking.RotationEncoding.UNKNOWN) { return false; }
+		double a=Math.sqrt(before.x()*before.x()+before.y()*before.y()+before.z()*before.z()+before.w()*before.w());
+		double b=Math.sqrt(after.x()*after.x()+after.y()*after.y()+after.z()*after.z()+after.w()*after.w());
+		if (!(a>0&&b>0)) { return false; }
+		double dx=before.x()/a-after.x()/b,dy=before.y()/a-after.y()/b,dz=before.z()/a-after.z()/b,dw=before.w()/a-after.w()/b;
+		// Four unsigned 16-bit components each differ by at most one 2/65535 bin before normalization.
+		double epsilon=4.0/65535.0;
+		double bound=terse*2*Math.sin(Math.asin(epsilon)/2);
+		return Math.sqrt(dx*dx+dy*dy+dz*dz+dw*dw)<=Math.nextUp(bound);
+	}
+	private static String numericStateDrift(PrimTracking.State before,PrimTracking.State after) {
+		List<String> values=new ArrayList<>();
+		if (!before.position().equals(after.position())) { values.add("position before="+before.position()+" observed="+after.position()); }
+		if (!before.rotation().equals(after.rotation())) { values.add("rotation before="+before.rotation()+" observed="+after.rotation()); }
+		if (!before.scale().equals(after.scale())) { values.add("scale before="+before.scale()+" observed="+after.scale()); }
+		if (before.parentId()!=after.parentId()) { values.add("parentId before="+before.parentId()+" observed="+after.parentId()); }
+		if (before.pcode()!=after.pcode()) { values.add("pcode before="+before.pcode()+" observed="+after.pcode()); }
+		if (before.attachmentState()!=after.attachmentState()) { values.add("attachmentState before="+before.attachmentState()+" observed="+after.attachmentState()); }
+		if (before.flags()!=after.flags()) { values.add("flags before="+before.flags()+" observed="+after.flags()); }
+		if (!before.shape().equals(after.shape())) { values.add("shape before="+before.shape()+" observed="+after.shape()); }
+		return values.isEmpty()?"":"; "+String.join("; ",values);
 	}
 	private static ObjectData.Properties migrationProperties(ObjectData object) {
 		ObjectData.Properties p=object.fullProperties;
@@ -2024,7 +2058,8 @@ public class Prims extends Handler {
 		for (ObjectData object:migrationMembers(connection,root)) {
 			String uuid=Reindex.id(object.fullid.toUUIDString());
 			PrimTracking.ExtraParams extraParams=object.extraParams;
-			String unavailable=object.primState==null||object.fullProperties==null?"missing-complete-observation":
+			PrimTracking.State liveState=object.primState;
+			String unavailable=liveState==null||object.fullProperties==null?"missing-complete-observation":
 				!object.crcKnown||object.crc==0?"missing-crc":extraParams==null?"missing-extra-parameters":
 				object.fullProperties.inventorySerial()==null?"missing-inventory-serial":
 				operation!=null&&operation.inventoryAnomalies.contains(uuid)?"inventory-header-serial-mismatch":null;
@@ -2037,7 +2072,7 @@ public class Prims extends Handler {
 				return null;
 			}
 			stamps.put(uuid,new MigrationPrim(new FreshPrim(object),object.crc,
-				object.fullProperties.inventorySerial(),migrationState(object),migrationProperties(object),extraParams));
+				object.fullProperties.inventorySerial(),migrationState(liveState),migrationProperties(object),extraParams,liveState.rotationEncoding()));
 		}
 		MigrationCache cache=new MigrationCache(connection,root,stamps,scripts);
 		cache.otherRootItems=operation==null?Map.of():operation.otherRootItems;
@@ -2064,9 +2099,12 @@ public class Prims extends Handler {
 			if (!stamp.extraParams().equals(object.extraParams)) { return "extra-parameters-changed:"+entry.getKey(); }
 			if (object.fullProperties.inventorySerial()==null) { return "missing-inventory-serial:"+entry.getKey(); }
 			if (conflictingUpdateOwner(object,connection.agent())) { return "conflicting-update-owner:"+entry.getKey(); }
-			PrimTracking.State state=migrationState(object); ObjectData.Properties properties=migrationProperties(object);
-			if (!state.equals(stamp.state())) {
-				return "observed-prim-drift:"+entry.getKey()+":state."+migrationFieldsChanged(stamp.state(),state);
+			PrimTracking.State liveState=object.primState, state=migrationState(liveState);
+			PrimTracking.State comparable=migrationComparableState(stamp.state(),stamp.rotationEncoding(),state,liveState.rotationEncoding());
+			ObjectData.Properties properties=migrationProperties(object);
+			if (!comparable.equals(stamp.state())) {
+				return "observed-prim-drift:"+entry.getKey()+":state."+migrationFieldsChanged(stamp.state(),comparable)+
+					numericStateDrift(stamp.state(),comparable);
 			}
 			if (!properties.equals(stamp.properties())) {
 				return "observed-prim-drift:"+entry.getKey()+":properties."+migrationFieldsChanged(stamp.properties(),properties);
@@ -2152,11 +2190,13 @@ public class Prims extends Handler {
 				for (var entry:cache.prims.entrySet()) {
 					MigrationPrim old=entry.getValue(),now=fresh.prims.get(entry.getKey());
 					old.identity().check(connection);
-					if (old.identity().object()!=now.identity().object()||!old.state().equals(now.state())||
+					PrimTracking.State comparable=migrationComparableState(old.state(),old.rotationEncoding(),now.state(),now.rotationEncoding());
+					if (old.identity().object()!=now.identity().object()||
+					    !old.state().equals(comparable)||
 					    !old.properties().equals(now.properties())||
 					    !(old.extraParams().equals(now.extraParams())||old.extraParams().types().isEmpty()&&now.extraParams().types().isEmpty())) {
 						throw new StoppedGuardFailure("Cold fingerprint revalidation found persistent property/ExtraParams drift; no upload sent: "+
-							entry.getKey()+"; initial="+mismatch);
+							entry.getKey()+"; initial="+mismatch+numericStateDrift(old.state(),comparable));
 					}
 				}
 				String unsettled=migrationMismatch(connection,root,fresh);
@@ -2167,7 +2207,7 @@ public class Prims extends Handler {
 			}
 			verifyMigrationExtras(cache);
 			if (cache.baseline==null) {
-				throw new StoppedGuardFailure("Stopped fingerprint mismatch; full registration required before retry: "+mismatch);
+				throw new StoppedGuardFailure("Stopped fingerprint mismatch; next operation requires fresh scope registration; inspect any uncertain upload before retry: "+mismatch);
 			}
 			verifyMigrationLayout(cache.baseline,operation.metrics);
 			WarmEdits.checkBindings(cache.baseline,migrationBindings(root));

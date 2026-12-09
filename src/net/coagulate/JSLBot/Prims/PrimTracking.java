@@ -9,10 +9,18 @@ import java.util.*;
 
 public final class PrimTracking {
 	private PrimTracking() {}
+	public enum RotationEncoding { FULL, COMPRESSED, TERSE, UNKNOWN }
 	public record State(String uuid,int localId,int parentId,int pcode,int attachmentState,int flags,
 	                    Layout.Vec position,Layout.Rotation rotation,Layout.Vec scale,
 	                    Map<String,Integer> shape,String textureEntry,Layout.Text text,String mediaUrl,
-	                    long updatedAt) {}
+	                    long updatedAt,RotationEncoding rotationEncoding) {
+		public State(String uuid,int localId,int parentId,int pcode,int attachmentState,int flags,
+		             Layout.Vec position,Layout.Rotation rotation,Layout.Vec scale,Map<String,Integer> shape,
+		             String textureEntry,Layout.Text text,String mediaUrl,long updatedAt) {
+			this(uuid,localId,parentId,pcode,attachmentState,flags,position,rotation,scale,shape,textureEntry,text,mediaUrl,
+				updatedAt,RotationEncoding.UNKNOWN);
+		}
+	}
 	public static Layout.Vec worldPosition(State parent,Layout.Vec local) {
 		Layout.Vec rotated=rotate(parent.rotation(),local);
 		return new Layout.Vec(parent.position().x()+rotated.x(),parent.position().y()+rotated.y(),parent.position().z()+rotated.z());
@@ -41,7 +49,8 @@ public final class PrimTracking {
 		                 data.vstate.value&255,data.vupdateflags.value,position,rotation,
 		                 vector(data.vscale),shape(data),Base64.getEncoder().encodeToString(data.vtextureentry.value),
 		                 new Layout.Text(string(data.vtext.value),new Layout.Vec((c[0]&255)/255.0,(c[1]&255)/255.0,
-		                 (c[2]&255)/255.0),(255-(c[3]&255))/255.0),string(data.vmediaurl.value),System.currentTimeMillis());
+		                 (c[2]&255)/255.0),(255-(c[3]&255))/255.0),string(data.vmediaurl.value),System.currentTimeMillis(),
+		                 RotationEncoding.FULL);
 	}
 	public record ExtraParams(String sha256,List<Integer> types) {
 		public ExtraParams { types=List.copyOf(types); }
@@ -97,7 +106,7 @@ public final class PrimTracking {
 		if (length<0||length>b.remaining()) { throw new IllegalArgumentException("Invalid texture length"); }
 		byte[] texture=new byte[length]; b.get(texture);
 		return new Compressed(new State(uuid,id,parent,pcode,state,data.vupdateflags.value,position,rotation,scale,Map.copyOf(shape),
-		                 Base64.getEncoder().encodeToString(texture),text,media,System.currentTimeMillis()),nameValues,
+		                 Base64.getEncoder().encodeToString(texture),text,media,System.currentTimeMillis(),RotationEncoding.COMPRESSED),nameValues,
 		                 extras.types().isEmpty(),extras);
 	}
 	public static State terse(State old,byte[] raw,byte[] texture) {
@@ -114,7 +123,7 @@ public final class PrimTracking {
 		Layout.Rotation rotation=new Layout.Rotation(x/norm,y/norm,z/norm,w/norm);
 		return new State(old.uuid,old.localId,old.parentId,old.pcode,state,old.flags,pos,rotation,old.scale,
 		                 old.shape,texture.length>4?Base64.getEncoder().encodeToString(Arrays.copyOfRange(texture,4,texture.length)):
-		                 old.textureEntry,old.text,old.mediaUrl,System.currentTimeMillis());
+		                 old.textureEntry,old.text,old.mediaUrl,System.currentTimeMillis(),RotationEncoding.TERSE);
 	}
 	private static double packed(ByteBuffer b) { return (b.getShort()&65535)/65535.0*2-1; }
 	private static void skip(ByteBuffer b,int count) {

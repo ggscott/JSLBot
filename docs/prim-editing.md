@@ -718,6 +718,18 @@ nonempty text remain protected; snapshots and geometry-edit guards are unchanged
 These representation differences and the previous no-baseline refusal reproduce
 offline, but do not establish which observation caused a particular live failure.
 
+Full and compressed updates decode rotation from three F32 components and
+reconstruct positive W; terse updates decode four U16 components in [-1,1] and
+normalize. Fingerprints retain the observation's encoding and compare normalized
+quaternions with at most the U16 quantization bound when either observation is
+terse: each component's bin is `2/65535`, so four component errors have norm at
+most `4/65535`; the normalized quaternion chord bound is
+`2*sin(asin(4/65535)/2)` per terse observation. Full-to-full comparisons remain
+exact, quaternion signs are not equated, and position, scale and other fields
+are not relaxed. Numeric before/observed values for changed transform, flags,
+attachment state, parent, pcode or shape are included in drift escalations; text
+and other nonnumeric property values are not.
+
 On a matching warm operation:
 
 1. Preflight refreshes all prims' decoded fields and full properties/serials in
@@ -905,7 +917,7 @@ field is absent. This path no longer depends on that undocumented server behavio
 
 Success checks compiler acknowledgement, non-null `new_asset`, unchanged exact item/name/permissions/membership, and stopped running-state replies. A visible asset ID must match `new_asset`. Hidden/null/zero task asset IDs are **unknown**, including helper IDs: they are not evidence of identical source. A hidden readback returns phase `compiled-stopped-item-verified-asset-hidden`, `assetReadbackVerified:false` and explicit `identityLimitations`; asset binding then rests on the targeted CAPS acknowledgement, not an independent asset readback. No protected asset source is fetched or hidden identifier guessed. The known-asset phase is `compiled-stopped-exact-item-verified`.
 
-Failure returns root/prim/item, sanitized original/observed identities, acknowledged asset when available, phase, error class, safe `errorMessage`, performance/escalation evidence and stopped/running/unknown readback. Bot-generated guard messages identify the failed invariant and, for observed property drift, field names rather than values. Arbitrary dependency exception text is withheld because it may contain source/configuration. Descriptions are SHA256 hashes; raw compiler/source/configuration text and exception causes are not returned. Failed compilation may still update stored source; do not assume rollback. No automatic retry/reset/start occurs. If the simulator reports running despite the false request, the operation reports a **startup barrier violation**: callbacks may already have run. A later stop cannot undo them. No concurrent viewer saves, resets or root-controller starts are safe.
+Failure returns root/prim/item, sanitized original/observed identities, acknowledged asset when available, phase, error class, safe `errorMessage`, performance/escalation evidence and stopped/running/unknown readback. Guard messages identify the failed invariant and may include the numeric drift values described above, not text or property values. Arbitrary dependency exception text is withheld because it may contain source/configuration. Descriptions are SHA256 hashes; raw compiler/source/configuration text and exception causes are not returned. Failed compilation may still update stored source; do not assume rollback. No automatic retry/reset/start occurs. A failed root-target upload invalidates its process fingerprint; the next operation performs a fresh deep scope registration automatically, not a separate `hudCapture`. This does not resolve an uncertain prior upload: inspect exact item, running state and acknowledged asset limitations before deciding on another write. If the simulator reports running despite the false request, the operation reports a **startup barrier violation**: callbacks may already have run. A later stop cannot undo them. No concurrent viewer saves, resets or root-controller starts are safe.
 
 **A Modify object does not make its no-Modify scripts editable.** The in-place command cannot migrate protected HUD/FX/State/etc. Use the separately confirmed `hudScriptMigrate` workflow below instead; no protected source is read or compiled in place and no old masks are changed.
 

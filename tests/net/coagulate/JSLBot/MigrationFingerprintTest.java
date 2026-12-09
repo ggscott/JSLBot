@@ -21,13 +21,17 @@ class MigrationFingerprintTest {
 		final Map<Integer,Integer> crcs=new HashMap<>();
 		final Map<Integer,Short> serials=new HashMap<>();
 		final Map<Integer,Float> positions=new HashMap<>();
+		final Map<Integer,Float> rotations=new HashMap<>();
 		final Map<Integer,byte[]> extras=new HashMap<>();
 		final Map<Integer,byte[]> textures=new HashMap<>();
 		final Set<Integer> foreignOwned=new HashSet<>();
 		final Map<String,List<TaskInventory.Item>> childItems=new HashMap<>();
 		int rootReads,childReads,probes,bindingReads,rootSelects,childSelects,readPackets,stateReads;
 		boolean reordered,driftDuringUpload,serialDuringUpload,startSiblingDuringUpload;
-		boolean extrasDuringUpload;
+		boolean extrasDuringUpload,terseDuringUpload;
+		int terseX=32767,terseW=65535;
+		float tersePosition;
+		Layout.Rotation observedTerse;
 		Runnable afterColdBindings,afterRevalidationBindings;
 		int updateFlags;
 		boolean whiteEmptyText;
@@ -40,8 +44,9 @@ class MigrationFingerprintTest {
 			data.vcrc=new U32(crcs.getOrDefault(local,1000+local)); data.vscale=new LLVector3(1,1,1);
 			data.vupdateflags=new U32(updateFlags);
 			if (whiteEmptyText) { Arrays.fill(data.vtextcolor.values,0,3,(byte)255); }
-			data.vobjectdata.value=java.nio.ByteBuffer.allocate(60).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-				.putFloat(positions.getOrDefault(local,0f)).array();
+			var transform=java.nio.ByteBuffer.allocate(60).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+			transform.putFloat(positions.getOrDefault(local,0f)); transform.position(36);
+			transform.putFloat(rotations.getOrDefault(local,0f)); data.vobjectdata.value=transform.array();
 			if (extras.containsKey(local)) { data.vextraparams.value=extras.get(local); }
 			if (textures.containsKey(local)) { data.vtextureentry.value=textures.get(local); }
 			client.region.getObject(local).requested=true;
@@ -63,8 +68,19 @@ class MigrationFingerprintTest {
 			childReads++; return childItems.getOrDefault(selector,List.of());
 		}
 		@Override public boolean scriptRunning(String prim,String item) { stateReads++; return super.scriptRunning(prim,item); }
+		void terse() {
+			var data=new ImprovedTerseObjectUpdate_bObjectData();
+			data.vdata.value=java.nio.ByteBuffer.allocate(44).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+				.putInt(42).put((byte)0).put((byte)0).putFloat(tersePosition).putFloat(0).putFloat(0).put(new byte[12])
+				.putShort((short)terseX).putShort((short)32767).putShort((short)32767).putShort((short)terseW)
+				.put(new byte[6]).array();
+			var packet=new ImprovedTerseObjectUpdate(); packet.bobjectdata=List.of(data);
+			objects().improvedTerseObjectUpdateUDPImmediate(new UDPEvent(client,client.region,packet,"ImprovedTerseObjectUpdate"));
+			observedTerse=client.region.getObject(42).primState.rotation();
+		}
 		@Override protected LLSDMap uploadTaskScript(Regional region,LLSDMap body,byte[] source) throws IOException {
 			var result=super.uploadTaskScript(region,body,source);
+			if (terseDuringUpload) { terse(); }
 			if (driftDuringUpload) { positions.put(43,1f); update(43); }
 			if (serialDuringUpload) { serials.put(43,(short)11); }
 			if (extrasDuringUpload) { extras.put(43,extra(0x20,2)); update(43); }
@@ -129,6 +145,55 @@ class MigrationFingerprintTest {
 		assertFalse(result.getAsJsonObject("performance").getAsJsonObject("requests").has("deepScopeReads"));
 		assertTrue(service.sent.stream().noneMatch(p->p instanceof SetScriptRunning||p instanceof ScriptReset||p instanceof ScriptDialogReply));
 		assertFalse(result.toString().contains(StoppedScriptUploadTest.SOURCE));
+	}
+	@Test void identityTerseQuantizationDuringCompileDoesNotTriggerFingerprintDrift() throws Exception {
+		var service=fixture(); service.terseDuringUpload=true;
+		var result=service.compile();
+		double component=-1.0/65535.0,norm=Math.sqrt(1+3*component*component);
+		assertEquals(component/norm,service.observedTerse.x(),1e-15);
+		assertEquals(component/norm,service.observedTerse.y(),1e-15);
+		assertEquals(component/norm,service.observedTerse.z(),1e-15);
+		assertEquals(1/norm,service.observedTerse.w(),1e-15);
+		assertEquals(1,service.uploads);
+		assertEquals("compiled-stopped-exact-item-verified",result.get("phase").getAsString());
+		assertFalse(result.getAsJsonObject("performance").getAsJsonObject("requests").has("fingerprintEscalations"));
+		var before=fixture(); before.afterColdBindings=before::terse;
+		var beforeResult=before.compile();
+		assertEquals(1,before.uploads);
+		assertFalse(beforeResult.getAsJsonObject("performance").getAsJsonObject("requests").has("fingerprintEscalations"));
+		var rotated=fixture(); rotated.rotations.put(42,.5f); rotated.update(42);
+		rotated.terseDuringUpload=true; rotated.terseX=(int)Math.floor((1.5/2)*65535);
+		rotated.terseW=(int)Math.floor(((Math.sqrt(.75)+1)/2)*65535);
+		var rotatedResult=rotated.compile(); assertEquals(1,rotated.uploads);
+		assertFalse(rotatedResult.getAsJsonObject("performance").getAsJsonObject("requests").has("fingerprintEscalations"));
+	}
+	@Test void realRotationAndOtherFieldDriftStillEscalateWithNumericEvidence() throws Exception {
+		for (int scenario=0;scenario<3;scenario++) {
+			var service=fixture(); service.terseDuringUpload=true;
+			if (scenario==0) { service.terseX=32772; }
+			if (scenario==1) { service.terseW=0; }
+			if (scenario==2) { service.tersePosition=.00001f; }
+			var error=assertThrows(IOException.class,service::compile); var recovery=StoppedScriptUploadTest.recovery(error);
+			assertEquals("fingerprint-readback",recovery.phase()); assertEquals(1,service.uploads);
+			var performance=Layout.JSON.toJsonTree(recovery.performance()).getAsJsonObject();
+			String escalation=performance.getAsJsonArray("escalations").get(0).getAsString();
+			assertTrue(escalation.contains(scenario==2?"state.position":"state.rotation"),escalation);
+			assertTrue(escalation.contains("before=")); assertTrue(escalation.contains("observed="));
+			if (scenario!=2) { assertTrue(escalation.contains(Double.toString(service.observedTerse.x()))); }
+			assertFalse(escalation.contains(StoppedScriptUploadTest.SOURCE));
+		}
+		var full=fixture(); full.afterColdBindings=()->{ full.rotations.put(42,.00001f); full.update(42); };
+		var failure=assertThrows(IOException.class,full::compile);
+		assertEquals(0,full.uploads);
+		assertTrue(StoppedScriptUploadTest.recovery(failure).errorMessage().contains("rotation before="));
+	}
+	@Test void failedUploadDiscardsFingerprintAndNextOperationPerformsFreshDeepRegistration() throws Exception {
+		var service=fixture(); service.terseDuringUpload=true; service.terseX=32772;
+		assertThrows(IOException.class,service::compile); assertEquals(1,service.uploads);
+		service.terseDuringUpload=false; service.resetCounters();
+		var result=service.compile(); assertEquals(2,service.uploads);
+		var requests=result.getAsJsonObject("performance").getAsJsonObject("requests");
+		assertEquals(1,requests.get("deepScopeReads").getAsInt()); assertFalse(requests.has("fullCaptures"));
 	}
 	@Test void changedOrUnknownCrcReorderedLinksAndUnreportedPositionDriftFailBeforeCompile() throws Exception {
 		for (int scenario=0;scenario<7;scenario++) {
