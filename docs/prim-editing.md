@@ -199,6 +199,33 @@ changed folder baselines and foreign transaction evidence. Candidate UUIDs are
 for inspection only, not proof of attribution.
 Single-packet DeRez requests use `PacketCount=1`, `PacketNumber=0` (zero-based).
 
+### Move one inventory item to Trash
+
+```text
+inventoryDelete item <exact-inventory-item-UUID>
+inventoryDelete item <exact-inventory-item-UUID> execute true confirmDelete true
+```
+
+The first command previews the item name, source folder and system Trash UUID.
+The second moves that one item without renaming it. Use the **inventory item**
+UUID, not a name, asset UUID, in-world prim UUID or folder. Like the viewer's
+[Delete action](https://github.com/secondlife/viewer/blob/develop/indra/newview/llinventorybridge.cpp),
+this is recoverable: the item remains in inventory and can be restored in the
+viewer. An item already anywhere under Trash is refused; **there is no
+permanent-delete or empty-Trash mode**.
+
+The typed API is `Prims.deleteInventory(item, execute, confirmDelete)`.
+It requires a completed inventory download, a fresh bot-owned item, a known
+owned folder path and an unambiguous system Trash. It refuses links, worn
+objects, unknown attachment mappings, clothing/body parts (wear state is not
+tracked), and unsupported or inconsistent item types. No Copy or Modify
+permission is needed. No attachments are removed.
+
+Success requires a fresh `FetchInventory2` response for that exact item with
+Trash as its parent; a sent packet or missing item is not proof. Only the
+readback is polled, never the move. On an unverified result, use
+`inventoryInspect item <UUID>` and check the folder before trying again.
+
 ## Receive and explicitly wear an editable working copy
 
 Keep `Inventory`, `Objects`, `CnC` and `Prims` enabled and wait for the normal initial inventory download. No new handler/configuration or credentials are required. Have the owner offer a trusted, **modifiable object copy** to the bot through the viewer's agent-to-agent inventory offer. Existing scripts in an object may run when it is attached; this interface does not automatically install, inspect or pause them.
@@ -389,6 +416,14 @@ invisible anchor footprints are not glyph bounds, and future timer text can
 collide across the two FX columns depending on font/zoom/countdown length.
 
 ## Interrogate the HUD yourself through JSLBot
+
+To check what the bot is actually wearing, run `attachments` (no arguments) in the local console. Unlike `hudDiscover`, this includes body points, e.g. **2 = Skull**, and lists each observed root directly parented to the bot, not child prims, inventory search hits or Current Outfit Folder links. The prim worker requests fresh geometry and full properties; it does not require Modify rights, query task contents, change the outfit or read scripts.
+
+The compact JSON has `scope`, `observedAtMillis`, `complete`, `issues` and `roots`. Each root has `rootUuid`, unsigned `localId` and avatar `parentId`, decoded `attachmentPoint` and `pointName`, `name`, `attachmentItemId`, `geometryFresh`, `propertiesFresh` and `issues`. Inventory identity is the `AttachItemID` observed on that root, not an inventory lookup or a substitute root UUID. Unavailable fields are `null`; partial readback and unresolved parentage are flagged. An empty observation is **not** proof nothing is worn. A missing avatar or changed circuit returns an explicit error. Even a complete observation describes only the roots received in this circuit, not contents of the entire outfit or whether an observer rendered a mesh.
+
+To compare those roots with inventory, run `outfitInspect` (no arguments, local console) after inventory download. It reads the bot's type-46 **Current Outfit** folder, not every folder named "Current Outfit". `objectLinks` lists each direct object link's `link` UUID, `target` inventory item UUID, `linkName`, `targetName`, `resolution`, and `matchingRoots` (in-world UUIDs). A direct object has a null `link`. Wearables, gestures and folder links are not listed; a link whose target cannot be identified stays visible with `wear: "unknown"`. Only exact owned target metadata is used. The command starts no additional target fetches after a 30-second budget; a request already in flight has its normal CAPS timeout.
+
+`wear: "matched"` means one observed root reported the target's `AttachItemID`. `no-observed-match` means the target is in the outfit but no observed root reported that ID; it does **not** prove the item is unworn. Multiple matching roots produce `ambiguous-multiple-roots`; `duplicateCofLinks` flags links that share a target. Check `cofObservedAtMillis`, `folderVersion` (null if not supplied), `rootsObservedAtMillis`, `unmappedRoots`, `staleGeometryRoots` and `rootIssues`: these are successive observations, not an atomic snapshot. A missing, ambiguous or stale folder or a connection change yields an error, not an empty outfit. No matches use names, and neither a link nor a root proves the mesh rendered. This command never edits the COF, attempts restoration or exposes descriptions, ordinary asset IDs or script contents.
 
 After normal login/auto-attachment, wait for a stable expanded HUD and use:
 
@@ -662,13 +697,63 @@ their disappearance-only verification.
 
 ## Task inventory and scripts
 
+### Build one editable upload asset per HUD script
+
+For both new migration items and later in-place updates, upload **the original
+editor wrapper and its expansion as one Firestorm-format `.lsl` asset**. The
+wrapper is the exact input to the HUD build, not the contents of the included
+implementation file and not a filename inferred from the task item. For example,
+the editor input for `LSHUD_Inventory` is:
+
+```lsl
+#include "GPHUD/LSL/LSHUD_Inventory.lsl"
+```
+
+1. Keep that wrapper unchanged. Preprocess it with the existing HUD build using
+   the disk include root `Z:\src\SL-Lifestream\`, Firestorm's default optimizer,
+   lazy lists and switch support. Repeat with the actual wrapper for each root
+   or child script; for example the root `HUD` uses `LSHUD.lsl`, not `HUD.lsl`.
+2. As the final local build step, pass **that same wrapper** and **its successful
+   expansion from the same build** to the packager below. It does not resolve
+   includes or verify your build settings. If the expansion is already native
+   Firestorm output it checks the embedded wrapper and retains the file contents
+   byte-for-byte; an already reviewed native asset can also be uploaded directly.
+3. Use the resulting `.upload.lsl` as `file` in `primScriptUpload` /
+   `primTaskReplace`, `primScriptUploadStopped`, `primExperienceTestCreate`,
+   `hudRemainingScriptMigrate`, or each thorough/fast migration manifest entry.
+   Where a SHA256 is required, **hash the finished upload file**, not either
+   input. Rebuild and preview again if either changes.
+
+Example offline final step (PowerShell, from a JSLBot checkout, JDK 17+).
+Use UTF-8 files without BOM; choose a **new output path** in a private directory.
+The packager does not log the asset, log in, send a request or overwrite a file:
+
+```powershell
+java .\src\net\coagulate\JSLBot\Prims\FirestormScript.java "C:\hud\Inventory.wrapper.lsl" "C:\hud\Inventory.expanded.lsl" "C:\hud\LSHUD_Inventory.upload.lsl"
+if ($LASTEXITCODE -eq 0) { (Get-FileHash -Algorithm SHA256 "C:\hud\LSHUD_Inventory.upload.lsl").Hash.ToLowerInvariant() }
+```
+
+The [Firestorm encoder/decoder](https://github.com/FirestormViewer/phoenix-firestorm/blob/1c667e815b61786f8ae4c09018e4ba3163fe291b/indra/newview/fslslpreproc.cpp#L125-L205)
+stores the escaped editor input in a leading LSL block comment, then
+[appends the executable expansion](https://github.com/FirestormViewer/phoenix-firestorm/blob/1c667e815b61786f8ae4c09018e4ba3163fe291b/indra/newview/fslslpreproc.cpp#L1556-L1579).
+With the **LSL preprocessor enabled**, [reopening in Firestorm](https://github.com/FirestormViewer/phoenix-firestorm/blob/1c667e815b61786f8ae4c09018e4ba3163fe291b/indra/newview/llpreviewscript.cpp#L1103-L1136)
+shows the wrapper in **Script** and the asset in **Preprocessed**. The simulator
+receives one source upload: the wrapper is a comment, so only the expansion is
+compiled ([task upload](https://github.com/FirestormViewer/phoenix-firestorm/blob/1c667e815b61786f8ae4c09018e4ba3163fe291b/indra/newview/llpreviewscript.cpp#L3526-L3546)). Do not send a second save or upload the raw include. Other viewers
+or Firestorm with preprocessing disabled can show the full asset. The header
+does **not** hide expanded configuration from anyone with source access; keep
+both build inputs and the finished upload out of logs, source control and shared files.
+For configuration-bearing HUDs prefer the migration commands or `primScriptUploadStopped`
+for updates; the generic `primScriptUpload` / `primTaskReplace` can report compiler diagnostics.
+Ordinary already-expanded or handwritten LSL can still be uploaded unchanged.
+
 ```text
 inventoryFolders
 primTaskList target <prim-UUID>
 primTaskAdd target <prim-UUID> item <agent-inventory-item-UUID> execute true
 primScriptRunning target <prim-UUID> item <task-script-UUID>
 primScriptRunning target <prim-UUID> item <task-script-UUID> running false execute true
-primScriptUpload target <prim-UUID> item <task-script-UUID> file "C:\hud\preprocessed.lsl" execute true confirmReplace true
+primScriptUpload target <prim-UUID> item <task-script-UUID> file "C:\hud\LSHUD_Inventory.upload.lsl" execute true confirmReplace true
 primScriptReset target <prim-UUID> item <task-script-UUID> execute true confirmReset true
 primTaskRemove target <prim-UUID> item <task-item-UUID> execute true confirmRemove true
 primHelperRemove target <root-UUID> execute true confirmRemove true
@@ -866,7 +951,7 @@ Every header request/reply is bound to its original region, agent/session, prim 
 
 The [official viewer's legacy request](https://github.com/secondlife/viewer/blob/cf5868712b8a6cad93f7bdca550206a318f6c7fa/indra/newview/llviewerobject.cpp#L3061-L3088) sends `RequestTaskInventory` reliably. Its [reply handling](https://github.com/secondlife/viewer/blob/cf5868712b8a6cad93f7bdca550206a318f6c7fa/indra/newview/llviewerobject.cpp#L3358-L3422) documents unsolicited inventory notifications and serial-based delayed re-fetches: the reply has task UUID/serial/filename, **no request nonce**. [OpenSim also marks the reply reliable](https://github.com/opensim/opensim/blob/129310bdbd8e7ce1389caf4d6ab0e757ba1659cd/OpenSim/Region/ClientStack/Linden/UDP/LLClientView.cs#L2809-L2833); this is implementation evidence, not a guarantee about Linden's simulator. Transport ACKs do not prove that a matching application reply was generated or delivered to the waiter. A missing/exhausted/delayed reply or a rejected context can explain a one-shot timeout, but the live cause cannot be established without packet evidence. JSLBot dispatches the header to all handlers; Auditor does not consume it on Prims' behalf. A late or unsolicited reply for the same task cannot be distinguished by a wire nonce, so conflicting bindings are rejected rather than assumed fresh.
 
-Scripts copied from inventory start stopped. A no-copy item move additionally needs `allowNoCopy true`. Same-name replacement is never implicit. `primTaskReplace` aliases task-script source replacement through `primScriptUpload`; non-script replacements use separately confirmed removal and addition. Source must be preprocessed LSL; `#include`/`#define` input is rejected rather than silently compiled incorrectly. Upload defaults to stopped; add `running true` only intentionally. Reset is reported as submitted because the protocol has no reset-completion response.
+Scripts copied from inventory start stopped. A no-copy item move additionally needs `allowNoCopy true`. Same-name replacement is never implicit. `primTaskReplace` aliases task-script source replacement through `primScriptUpload`; non-script replacements use separately confirmed removal and addition. Raw `#include`/`#define` directives are rejected in compiler input; the encoded Firestorm editor comment is not compiler input. Upload defaults to stopped; add `running true` only intentionally. Reset is reported as submitted because the protocol has no reset-completion response.
 
 ### Stopped migration uploads and protected originals
 
@@ -875,10 +960,10 @@ Normal `primScriptUpload`/`primTaskReplace` already send `UpdateScriptTask` with
 For an **existing Modify script** on the standalone copy, use the additional migration-only command:
 
 ```text
-primScriptUploadStopped root <standalone-root-UUID> target <exact-containing-prim-UUID> item <exact-task-script-UUID> file "C:\hud\State.preprocessed.lsl"
-primScriptUploadStopped root <standalone-root-UUID> target <exact-containing-prim-UUID> item <exact-task-script-UUID> file "C:\hud\State.preprocessed.lsl" execute true confirmReplace true
-primScriptUploadStopped root <standalone-root-UUID> target <standalone-root-UUID> item <exact-task-script-UUID> file "C:\hud\HUD.preprocessed.lsl" experience <authorized-experience-UUID> execute true confirmReplace true
-primScriptUploadStopped root <standalone-root-UUID> target <standalone-root-UUID> item <exact-unbound-script-UUID> file "C:\hud\Layout.preprocessed.lsl" confirmUnbound true execute true confirmReplace true
+primScriptUploadStopped root <standalone-root-UUID> target <exact-containing-prim-UUID> item <exact-task-script-UUID> file "C:\hud\State.upload.lsl"
+primScriptUploadStopped root <standalone-root-UUID> target <exact-containing-prim-UUID> item <exact-task-script-UUID> file "C:\hud\State.upload.lsl" execute true confirmReplace true
+primScriptUploadStopped root <standalone-root-UUID> target <standalone-root-UUID> item <exact-task-script-UUID> file "C:\hud\HUD.upload.lsl" experience <authorized-experience-UUID> execute true confirmReplace true
+primScriptUploadStopped root <standalone-root-UUID> target <standalone-root-UUID> item <exact-unbound-script-UUID> file "C:\hud\Layout.upload.lsl" confirmUnbound true execute true confirmReplace true
 ```
 
 Preview makes no grid requests. Execute requires bot-owned Modify root/target, script Modify, complete helper-confirmed root/child membership, and **every runtime script already stopped** (only the unique root capture helper may run). It checks this scope before and after compilation; a running root controller blocks even when the target is stopped. It refuses helper replacement and never sends start, reset, or stop-after-upload commands. Read-only helper metadata probes do not install, replace or reset the helper.
@@ -930,7 +1015,7 @@ link, as the Experience reference:
 ```text
 primExperiencePreflight root 61f41e66-87cd-1467-9b6f-c2bf4c904f7a item <original-root-task-script-UUID>
 primExperienceTestCreate root 61f41e66-87cd-1467-9b6f-c2bf4c904f7a reference <original-root-task-script-UUID> experience <authorized-public-Experience-UUID> name JSLExpTest_State_01
-primExperienceTestCreate root 61f41e66-87cd-1467-9b6f-c2bf4c904f7a reference <original-root-task-script-UUID> experience <authorized-public-Experience-UUID> name JSLExpTest_State_01 file "<private-preprocessed-LSL-path>" execute true confirmCreate true
+primExperienceTestCreate root 61f41e66-87cd-1467-9b6f-c2bf4c904f7a reference <original-root-task-script-UUID> experience <authorized-public-Experience-UUID> name JSLExpTest_State_01 file "<private-upload.lsl>" execute true confirmCreate true
 ```
 
 Read-only preflight uses fresh owned standalone root/task metadata; **the reference
@@ -1017,8 +1102,8 @@ Provide the authorized source's SHA256, exact prim and original task-item UUID,
 and an existing owned folder for the backup:
 
 ```text
-hudRemainingScriptMigrate root <root-UUID> target <root-or-child-UUID> item <original-task-item-UUID> name "Floating text" file "<private-authorized-source.lsl>" sourceSha256 <source-SHA256> backupFolder <owned-backup-folder-UUID>
-hudRemainingScriptMigrate root <root-UUID> target <root-or-child-UUID> item <original-task-item-UUID> name "Floating text" file "<same-private-source.lsl>" sourceSha256 <same-source-SHA256> backupFolder <same-backup-folder-UUID> execute true confirmReplace true confirmNextOwner true previewHash <preview-SHA256> migrationFile "<new-private-journal-path>"
+hudRemainingScriptMigrate root <root-UUID> target <root-or-child-UUID> item <original-task-item-UUID> name "Floating text" file "<private-upload.lsl>" sourceSha256 <upload-file-SHA256> backupFolder <owned-backup-folder-UUID>
+hudRemainingScriptMigrate root <root-UUID> target <root-or-child-UUID> item <original-task-item-UUID> name "Floating text" file "<same-private-upload.lsl>" sourceSha256 <same-upload-file-SHA256> backupFolder <same-backup-folder-UUID> execute true confirmReplace true confirmNextOwner true previewHash <preview-SHA256> migrationFile "<new-private-journal-path>"
 ```
 
 For root scripts, use the root UUID for `target` and the exact `UI` or
@@ -1131,8 +1216,8 @@ Preview reads local files only. Omit `nextOwner` and `confirmNextOwner` for the 
   "baseline": "final-measured-reindexed-snapshot.json",
   "baselineSha256": "<exact-file-SHA256>",
   "scripts": [
-    {"name": "HUD", "item": "<original-task-item-UUID>", "file": "HUD.preprocessed.lsl", "sha256": "<source-file-SHA256>"},
-    {"name": "LSHUD_State", "item": "<original-task-item-UUID>", "file": "LSHUD_State.preprocessed.lsl", "sha256": "<source-file-SHA256>"}
+    {"name": "HUD", "item": "<original-task-item-UUID>", "file": "HUD.upload.lsl", "sha256": "<upload-file-SHA256>"},
+    {"name": "LSHUD_State", "item": "<original-task-item-UUID>", "file": "LSHUD_State.upload.lsl", "sha256": "<upload-file-SHA256>"}
   ]
 }
 ```

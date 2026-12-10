@@ -59,6 +59,7 @@ public class Objects extends Handler {
 				od.primError=e.getMessage();
 				log.log(java.util.logging.Level.WARNING,"Cannot decode complete prim "+obj.vid.value,e);
 			}
+			event.region().animations().observeObject(od);
 			//if (od.name!=null) { System.out.println("Updating object "+od.name); } else { System.out.println("Updating who knows what"); }
 			//System.out.println(obj.vnamevalue.toString());
 			if (!od.requested) {
@@ -74,6 +75,7 @@ public class Objects extends Handler {
 	public void killObjectUDPImmediate(@Nonnull final UDPEvent event) {
 		@Nonnull final KillObject killobject=(KillObject)event.body();
 		final List<KillObject_bObjectData> killlist=killobject.bobjectdata;
+		event.region().animations().beforeObjectsRemoved(killlist);
 		for (@Nonnull final KillObject_bObjectData kill: killlist) {
 			
 			final ObjectData object=event.region().getObject(kill.vid.value);
@@ -248,6 +250,7 @@ public class Objects extends Handler {
 				header.position(68); object.owner=new LLUUID(header);
 				object.updateOwner=object.owner;
 				object.agent=state.pcode()==47;
+				region.animations().observeObject(object);
 				object.scale=new LLVector3((float)state.scale().x(),(float)state.scale().y(),(float)state.scale().z());
 				object.position((float)state.position().x(),(float)state.position().y(),(float)state.position().z());
 				object.floattext=state.text().value();
@@ -260,6 +263,7 @@ public class Objects extends Handler {
 						ObjectData object=region.getObject(id);
 						object.primState=null; object.extraParams=null; object.noExtraParams=false;
 						object.completePrimAt=0; object.primError=e.getMessage();
+						if (object.fullid!=null&&object.parentid!=null) { region.animations().observeObject(object); }
 					}
 				}
 				log.log(java.util.logging.Level.WARNING,"Cannot decode compressed prim",e);

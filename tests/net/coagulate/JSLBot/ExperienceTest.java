@@ -132,18 +132,24 @@ class ExperienceTest {
 		}
 	}
 	static class WireService extends Prims implements AutoCloseable {
+		static final int WIRE_REPLY_TIMEOUT_MILLIS=2000;
 		final Service model;
 		final DatagramSocket receiver,sender;
 		final List<Message> wire=new ArrayList<>();
 		final List<Long> sendTimes=new ArrayList<>();
 		final List<Packet.Transmission> observed=new ArrayList<>();
 		boolean creating,loseGuardProperties,nestedStateRead,failGuard;
-		boolean delayNestedReply,delayedNestedReply;
+		java.util.function.IntPredicate delayStateReply=n->false;
+		int stateRequests;
+		boolean delayedStateReply;
 		String lateChange;
 		int guardInventoryReads;
 		WireService(Service model) throws Exception {
-			super(model.client,wireConfig()); this.model=model;
-			receiver=new DatagramSocket(0,InetAddress.getLoopbackAddress()); receiver.setSoTimeout(2000);
+			this(model,90);
+		}
+		WireService(Service model,int refreshTimeoutMillis) throws Exception {
+			super(model.client,wireConfig(refreshTimeoutMillis)); this.model=model;
+			receiver=new DatagramSocket(0,InetAddress.getLoopbackAddress()); receiver.setSoTimeout(WIRE_REPLY_TIMEOUT_MILLIS);
 			sender=new DatagramSocket() {
 				@Override public void send(DatagramPacket packet) throws IOException {
 					sendTimes.add(System.nanoTime());
@@ -155,8 +161,9 @@ class ExperienceTest {
 			field(circuit,Circuit.class,"address",new InetSocketAddress(InetAddress.getLoopbackAddress(),receiver.getLocalPort()));
 			field(model.client.region,Regional.class,"circuit",circuit);
 		}
-		static Configuration wireConfig() throws Exception {
-			Configuration config=HudReadTest.config(); config.put("spacingMillis","100"); config.put("refreshTimeoutMillis","90"); return config;
+		static Configuration wireConfig(int refreshTimeoutMillis) throws Exception {
+			Configuration config=HudReadTest.config(); config.put("spacingMillis","100");
+			config.put("refreshTimeoutMillis",Integer.toString(refreshTimeoutMillis)); return config;
 		}
 		static void field(Object object,Class<?> type,String name,Object value) throws Exception {
 			var field=type.getDeclaredField(name); field.setAccessible(true); field.set(object,value);
@@ -176,11 +183,10 @@ class ExperienceTest {
 					} catch (ReflectiveOperationException e) { throw new AssertionError(e); }
 				}
 				super.send(region,message);
-				if (creating&&delayNestedReply&&message instanceof GetScriptRunning) {
-					delayNestedReply=false;
+				if (message instanceof GetScriptRunning&&!delayedStateReply&&delayStateReply.test(++stateRequests)) {
 					try { Thread.sleep(200); }
 					catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IllegalStateException(e); }
-					delayedNestedReply=true;
+					delayedStateReply=true;
 				}
 				DatagramPacket datagram=new DatagramPacket(new byte[8192],8192);
 				receiver.receive(datagram);
@@ -340,8 +346,8 @@ class ExperienceTest {
 	@Test void delayedNestedReplyDoesNotAffectSenderPacingMeasurement() throws Exception {
 		Service model=fixture();
 		try (WireService service=new WireService(model)) {
-			service.nestedStateRead=true; service.delayNestedReply=true;
-			assertEquals(NEW,service.stage().id()); assertTrue(service.delayedNestedReply);
+			service.nestedStateRead=true; service.delayStateReply=n->service.creating;
+			assertEquals(NEW,service.stage().id()); assertTrue(service.delayedStateReply);
 			assertSendPacing(service);
 		}
 	}
@@ -359,13 +365,18 @@ class ExperienceTest {
 	}
 	@Test void productionCreationGuardFailureReturnsSanitizedRecoveryInsteadOfNullDiagnosticOrBlindRetry() throws Exception {
 		Service model=fixture();
-		try (WireService service=new WireService(model)) {
-			service.failGuard=true;
+		// Allow loopback replies the socket's full budget: this tests the send guard, not a read timeout.
+		try (WireService service=new WireService(model,WireService.WIRE_REPLY_TIMEOUT_MILLIS)) {
+			service.failGuard=true; service.delayStateReply=n->n==3; // First reply of the second, create-pending scope check.
 			IOException failure=assertThrows(IOException.class,()->service.createExperienceTest(ROOT,ORIGINAL,EXP,NAME,SOURCE,true,true));
-			assertTrue(failure.getMessage().contains("create-pending")); assertTrue(failure.getMessage().contains("StackOverflowError"));
+			assertTrue(service.delayedStateReply);
+			assertEquals(1,service.guardInventoryReads,"Must reach the injected send guard exactly once");
+			assertTrue(failure.getMessage().contains("create-pending"),"Missing creation recovery phase");
+			assertTrue(failure.getMessage().contains("StackOverflowError"),"Missing injected guard error code");
 			assertTrue(failure.getMessage().contains("inspect the unique test name/exact item")); assertTrue(failure.getMessage().contains("never blindly retry"));
 			assertFalse(failure.getMessage().contains(SOURCE)); assertFalse(failure.getMessage().contains(PRIVATE)); assertNull(failure.getCause());
 			assertNull(service.local("beforeSend")); assertNull(service.local("readOperation"));
+			assertTrue(service.wire.stream().noneMatch(p->p instanceof RezScript));
 			assertEquals(0,model.creates); assertEquals(0,model.uploads); noOriginalWrites(model);
 		}
 	}

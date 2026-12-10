@@ -80,7 +80,7 @@ public final class Circuit extends Thread implements Closeable {
 	private boolean disconnected;
 	private boolean hasrunconnect;
 	private boolean pinged;
-	private boolean firsthandshake=true;
+	private volatile boolean firsthandshake=true;
 	private int errors;
 	
 	/**
@@ -494,6 +494,8 @@ public final class Circuit extends Thread implements Closeable {
 	public JSLBot botNullable() {
 		return bot;
 	}
+
+	boolean handshakeComplete() { return !firsthandshake; }
 	
 	@Nonnull
 	public Regional regional() {
@@ -761,8 +763,6 @@ public final class Circuit extends Thread implements Closeable {
 				        new Object[] {regionname,r.bregioninfo3.vcpuclassid.value,r.bregioninfo3.vcpuratio.value,
 				                      r.bregioninfo3.vproductname.toString(),r.bregioninfo3.vproductsku.toString(),
 				                      r.bregioninfo3.vcoloname.toString()});
-				firsthandshake=false;
-				bot.setConnected();
 			}
 			@Nonnull final RegionHandshakeReply reply=new RegionHandshakeReply();
 			reply.bagentdata.vagentid=bot.getUUID();
@@ -774,6 +774,10 @@ public final class Circuit extends Thread implements Closeable {
 				send(replypacket);
 			} catch (final IOException e) {
 				throw new IllegalStateException("Circuit failed during handshake, this is probably fatal",e);
+			}
+			if (firsthandshake) {
+				firsthandshake=false;
+				bot.setConnected();
 			}
 			// open our eyes
 			bot.setMaxFOV();

@@ -66,7 +66,7 @@ class StoppedScriptUploadTest {
 			objects().objectUpdateUDPImmediate(new UDPEvent(client,client.region,update,"ObjectUpdate"));
 		}
 		@Override protected LLSDMap uploadTaskScript(Regional region,LLSDMap body,byte[] source) throws IOException {
-			uploads++; request=body;
+			uploads++; request=body; this.source=source;
 			assertEquals(ROOT.toLowerCase(Locale.ROOT),((LLSDUUID)body.get("task_id")).toLLUUID().toUUIDString().toLowerCase(Locale.ROOT));
 			assertEquals(ITEM.toLowerCase(Locale.ROOT),((LLSDUUID)body.get("item_id")).toLLUUID().toUUIDString().toLowerCase(Locale.ROOT));
 			assertFalse(((LLSDBoolean)body.get("is_script_running")).get(),"False must be sent before simulator compilation");
@@ -104,6 +104,14 @@ class StoppedScriptUploadTest {
 		assertEquals("compiled-stopped-exact-item-verified",result.phase()); assertEquals("stopped",result.runningState());
 		assertEquals(ASSET.toLowerCase(Locale.ROOT),result.compiledAsset()); assertEquals(ITEM,result.observed().id());
 		assertFalse(s.running); assertEquals(0,s.callbacks); assertEquals(helper,s.items.get(1)); noStartupPackets(s);
+	}
+	@Test void editableUpdateUploadsOneCombinedAssetAndPreservesObservedExperience() throws Exception {
+		Service s=fixture(); s.association=ExperienceTest.EXP;
+		String asset=FirestormScript.pack("#include \"GPHUD/LSL/LSHUD_State.lsl\"",SOURCE);
+		var result=Layout.JSON.fromJson(s.uploadStoppedScript(ROOT,ROOT,ITEM,asset,true,true),Prims.StoppedUploadRecovery.class);
+		assertArrayEquals(asset.getBytes(java.nio.charset.StandardCharsets.UTF_8),s.source);
+		assertEquals(1,s.uploads); assertEquals("stopped",result.runningState());
+		assertEquals(Reindex.id(ExperienceTest.EXP),result.experienceObserved()); noStartupPackets(s);
 	}
 	@Test void previewMissingConfirmationRunningSourceHelperAndWornTargetNeverUpload() throws Exception {
 		Service s=fixture(); assertTrue(s.uploadStoppedScript(ROOT,ROOT,ITEM,SOURCE,false,false).startsWith("Preview"));
@@ -279,6 +287,39 @@ class StoppedScriptUploadTest {
 				assertNull(service.metadataCaps.invokeCAPS("GetMetadata","",new LLSD(Experience.metadataRequest(ROOT,ITEM))));
 				assertEquals(new CAPS.MetadataDiagnostics("complete","read-error-observed","undefined"),trace.snapshot());
 			}
+			var failure=recovery(assertThrows(IOException.class,()->service.uploadStoppedScript(ROOT,ROOT,ITEM,SOURCE,true,true,null,true)));
+			assertEquals("experience-preflight",failure.phase()); assertEquals(0,service.uploads); noStartupPackets(service);
+			handler.get(5,java.util.concurrent.TimeUnit.SECONDS);
+		} finally { server.close(); executor.shutdownNow(); }
+	}
+	@Test void emptyMapWithSuppressedStreamErrorDoesNotAuthorizeUnboundUpload() throws Exception {
+		var server=new java.net.ServerSocket(0,1,java.net.InetAddress.getByName("127.0.0.1"));
+		server.setSoTimeout(5000);
+		var executor=java.util.concurrent.Executors.newSingleThreadExecutor();
+		var handler=executor.submit(()->{
+			try (var socket=server.accept()) {
+				socket.setSoTimeout(5000); var input=socket.getInputStream();
+				var header=new java.io.ByteArrayOutputStream(); int b;
+				while ((b=input.read())!=-1) {
+					header.write(b);
+					if (header.size()>16384) { throw new IOException("Oversized test request"); }
+					if (header.toString(java.nio.charset.StandardCharsets.ISO_8859_1).endsWith("\r\n\r\n")) { break; }
+				}
+				String headers=header.toString(java.nio.charset.StandardCharsets.ISO_8859_1);
+				var length=java.util.regex.Pattern.compile("(?im)^Content-Length:\\s*(\\d+)\\s*$").matcher(headers);
+				if (!length.find()) { throw new IOException("Missing test request length"); }
+				int requestLength=Integer.parseInt(length.group(1));
+				if (input.readNBytes(requestLength).length!=requestLength) { throw new IOException("Incomplete test request"); }
+				String xml="<llsd><map/></llsd>";
+				String wire="HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"+
+					Integer.toHexString(xml.length())+"\r\n"+xml+"\r\ninvalid\r\n";
+				socket.getOutputStream().write(wire.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+				socket.getOutputStream().flush();
+			}
+			return null;
+		});
+		try {
+			Service service=fixture(); metadataEndpoint(service,"http://127.0.0.1:"+server.getLocalPort()+"/metadata");
 			var failure=recovery(assertThrows(IOException.class,()->service.uploadStoppedScript(ROOT,ROOT,ITEM,SOURCE,true,true,null,true)));
 			assertEquals("experience-preflight",failure.phase()); assertEquals(0,service.uploads); noStartupPackets(service);
 			handler.get(5,java.util.concurrent.TimeUnit.SECONDS);

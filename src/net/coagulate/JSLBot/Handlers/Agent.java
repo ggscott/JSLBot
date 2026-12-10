@@ -52,6 +52,16 @@ public class Agent extends Handler {
 		grouptitle=adu.bagentdata.vgrouptitle.toString();
 		
 	}
+
+	public void avatarAnimationUDPImmediate(@Nonnull final UDPEvent event) {
+		event.region().animations().update((AvatarAnimation)event.body());
+	}
+
+	@Nonnull
+	@CmdHelp(description="List this avatar's signalled animations, sequence IDs and source objects")
+	public String animationsCommand(final CommandEvent command) {
+		return bot.getRegional().animations().describe();
+	}
 	
 	public void onlineNotificationUDPImmediate(@Nonnull final UDPEvent event) {
 		final List<OnlineNotification_bAgentBlock> agents=((OnlineNotification)event.body()).bagentblock;
@@ -225,8 +235,12 @@ public class Agent extends Handler {
 		}
 	}
 
-	 public void avatarSitResponseUDPImmediate(@Nonnull final UDPEvent event) {
-		log.info("Received AvatarSitResponse");
+	public void avatarSitResponseUDPImmediate(@Nonnull final UDPEvent event) {
+		AvatarSitResponse response=(AvatarSitResponse)event.body();
+		var transform=response.bsittransform;
+		log.info("AvatarSitResponse: SitObject="+response.bsitobject.vid.toUUIDString()+
+			" SitPosition="+transform.vsitposition+" SitRotation="+transform.vsitrotation+
+			" AutoPilot="+(transform.vautopilot.value!=0));
 		@Nonnull final AgentSit sit=new AgentSit(bot);
 		bot.send(sit);
 		log.info("Sent AgentSit");
@@ -245,24 +259,26 @@ public class Agent extends Handler {
 		sit.btargetobject.voffset=new LLVector3(0,0,0);
 		@Nonnull final Packet p=new Packet(sit);
 		p.setZeroCode(true);
-		p.setReliable(false);
+		p.setReliable(true);
+		bot.cancelHomeSeat();
 		bot.send(p);
 		log.info("AgentRequestSit sent for UUID " + uuid);
 		return "0 - Sit request sent";
 	}
 	
-	/* public void avatarSitResponseUDPImmediate(@Nonnull final UDPEvent event) {
-		@Nonnull final AgentSit sit=new AgentSit(bot);
-		bot.send(sit,true);
-	} */
-
 	@Nonnull
 	@CmdHelp(description="Have the avatar stand")
 	public String standCommand(final CommandEvent command) {
+		bot.cancelHomeSeat();
+		final Regional region=bot.getRegional();
 		final int controlflags=bot.controlflags;
-		bot.controlflags=bot.controlflags|0x00010000;
-		bot.forceAgentUpdate();
-		bot.controlflags=controlflags;
+		try {
+			bot.controlflags=controlflags|0x00010000;
+			bot.forceAgentUpdate();
+		} finally {
+			bot.controlflags=controlflags;
+		}
+		region.animations().stopSeatAnimations();
 		return "0 - Stand Agent Update sent";
 	}
 	

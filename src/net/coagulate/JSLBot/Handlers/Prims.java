@@ -614,13 +614,138 @@ public class Prims extends Handler {
 		return avatar;
 	}
 	private List<ObjectData> attachmentRoots(Connection connection) {
+		return attachmentRoots(connection,false);
+	}
+	private List<ObjectData> attachmentRoots(Connection connection,boolean requireComplete) {
 		ObjectData avatar=wearer(connection);
+		if (requireComplete&&!avatar.agent) { throw new IllegalStateException("Bot avatar identity unverified"); }
+		return scanAttachmentRoots(connection.region(),avatar,requireComplete).roots();
+	}
+	private record AttachmentScan(List<ObjectData> roots,int unresolved) {}
+	private AttachmentScan scanAttachmentRoots(Regional region,ObjectData avatar,boolean requireComplete) {
 		List<ObjectData> roots=new ArrayList<>();
-		for (int id: connection.region().getObjects()) {
-			ObjectData object=connection.region().getObject(id);
-			if (!object.agent&&object.fullid!=null&&object.parentid!=null&&object.parentid.value==avatar.id.value) { roots.add(object); }
+		int unresolved=0;
+		for (int id:region.getObjects()) {
+			ObjectData object=region.findObject(id);
+			if (object==null||object.agent) { continue; }
+			if (requireComplete&&(object.parentid==null||object.parentid.value==avatar.id.value&&(object.fullid==null||object.primState==null))) {
+				throw new IllegalStateException("Attachment tracking incomplete; cannot verify item is unworn");
+			}
+			if (object.parentid==null||object.parentid.value==avatar.id.value&&object.fullid==null) { unresolved++; }
+			if (object.fullid!=null&&object.parentid!=null&&object.parentid.value==avatar.id.value) { roots.add(object); }
 		}
-		return roots;
+		return new AttachmentScan(roots,unresolved);
+	}
+	// Viewer avatar_lad.xml, in simulator attachment-point order (not wire State nibble order).
+	private static final List<String> POINT_NAMES=List.of("Unknown","Chest","Skull","Left Shoulder","Right Shoulder",
+		"Left Hand","Right Hand","Left Foot","Right Foot","Spine","Pelvis","Mouth","Chin","Left Ear","Right Ear",
+		"Left Eyeball","Right Eyeball","Nose","R Upper Arm","R Forearm","L Upper Arm","L Forearm","Right Hip",
+		"R Upper Leg","R Lower Leg","Left Hip","L Upper Leg","L Lower Leg","Stomach","Left Pec","Right Pec",
+		"HUD Center 2","HUD Top Right","HUD Top","HUD Top Left","HUD Center","HUD Bottom Left","HUD Bottom",
+		"HUD Bottom Right","Neck","Avatar Center","Left Ring Finger","Right Ring Finger","Tail Base","Tail Tip",
+		"Left Wing","Right Wing","Jaw","Alt Left Ear","Alt Right Ear","Alt Left Eye","Alt Right Eye","Tongue",
+		"Groin","Left Hind Foot","Right Hind Foot");
+	private record WornRoot(String rootUuid,long localId,long parentId,Integer attachmentPoint,String pointName,
+	                        String name,String attachmentItemId,boolean geometryFresh,boolean propertiesFresh,List<String> issues) {}
+	private record WornObservation(String scope,long observedAtMillis,boolean complete,List<String> issues,List<WornRoot> roots) {}
+
+	@CmdHelp(description="Inspect observed worn body and HUD attachment roots (read-only, local console)")
+	public String attachmentsCommand(CommandEvent event) {
+		if (!event.localConsole()) { throw new IllegalArgumentException("Attachment inspection requires the local console"); }
+		return Layout.JSON.toJsonTree(observeWornRoots(connection())).toString();
+	}
+	private WornObservation observeWornRoots(Connection connection) {
+		Regional region=connection.region();
+		ObjectData avatar=wearer(connection);
+		if (!avatar.agent) { throw new IllegalStateException("Bot avatar identity unverified; cannot inspect worn roots"); }
+		List<ObjectData> roots=attachmentRoots(connection);
+		Map<Integer,RefreshTarget> before=new LinkedHashMap<>();
+		for (ObjectData root:roots) {
+			before.put(root.id.value,new RefreshTarget(root,root.fullid.toUUIDString(),root.id.value,
+				root.completePrimRevision,root.fullPropertiesRevision,null,0,0));
+		}
+		List<String> issues=new ArrayList<>();
+		if (!roots.isEmpty()) {
+			try { refreshTargets(region,List.copyOf(before.values())); }
+			catch (IncompleteRefresh timeout) {
+				issues.add("Bounded refresh incomplete; see per-root freshness");
+				if (timeout.getSuppressed().length>0) { issues.add("Temporary selection cleanup failed; see local log"); }
+			}
+		}
+		if (wearer(connection)!=avatar||!avatar.agent) { throw new IllegalStateException("Bot avatar changed during attachment inspection"); }
+		AttachmentScan scan=scanAttachmentRoots(region,avatar,false);
+		List<ObjectData> current=scan.roots();
+		if (scan.unresolved()>0) { issues.add("Unknown parentage or missing root UUID for "+scan.unresolved()+" tracked object(s)"); }
+		if (current.isEmpty()) { issues.add("No worn roots observed; this does not prove an empty outfit"); }
+		if (!new HashSet<>(roots).equals(new HashSet<>(current))) { issues.add("Worn membership changed during refresh"); }
+		List<WornRoot> rows=new ArrayList<>();
+		for (ObjectData object:current) {
+			String uuid=object.fullid.toUUIDString();
+			if (region.findObject(object.id.value)!=object||object.agent||object.parentid==null||object.parentid.value!=avatar.id.value) {
+				issues.add("Root membership changed during readback: "+uuid);
+				continue;
+			}
+			RefreshTarget old=before.get(object.id.value);
+			boolean same=old!=null&&old.object()==object&&old.sameIdentity();
+			boolean freshState=same&&!old.primStale();
+			var state=object.primState;
+			boolean geometry=freshState&&state!=null&&state.uuid().equalsIgnoreCase(uuid)&&
+				state.localId()==old.local()&&state.parentId()==avatar.id.value;
+			boolean properties=same&&!old.propertiesStale();
+			var props=object.fullProperties;
+			List<String> missing=new ArrayList<>();
+			Integer point=geometry?attachmentPoint(state.attachmentState()):null;
+			String pointName=point!=null&&point>0&&point<POINT_NAMES.size()?POINT_NAMES.get(point):null;
+			String name=properties?props.name():null;
+			String item=geometry?object.attachmentItemId:null;
+			if (!geometry) { missing.add("No fresh matching root geometry"); }
+			else if (pointName==null) { missing.add("Unrecognized attachment point"); }
+			if (name==null||name.isBlank()) { name=null; missing.add("Object name unavailable"); }
+			if (item==null||item.equalsIgnoreCase(uuid)) {
+				item=null;
+				missing.add("No verified inventory mapping (AttachItemID missing or not distinct from root)");
+			}
+			rows.add(new WornRoot(uuid,Integer.toUnsignedLong(object.id.value),Integer.toUnsignedLong(avatar.id.value),
+				point,pointName,name,item,geometry,properties,missing));
+		}
+		connected(connection);
+		rows.sort(Comparator.comparing(WornRoot::attachmentPoint,Comparator.nullsLast(Integer::compare)).thenComparing(WornRoot::localId));
+		return new WornObservation("observed direct roots in current circuit",System.currentTimeMillis(),
+			issues.isEmpty()&&rows.stream().allMatch(row->row.issues().isEmpty()),issues,rows);
+	}
+	private record OutfitMatch(String link,String target,String linkName,String targetName,String resolution,
+	                          boolean duplicateCofLinks,String wear,List<String> matchingRoots) {}
+	@CmdHelp(description="Compare fresh Current Outfit object links with observed attachment item IDs (local console)")
+	public String outfitInspectCommand(CommandEvent event) throws IOException {
+		if (!event.localConsole()) { throw new IllegalArgumentException("Outfit inspection requires the local console"); }
+		Connection connection=connection();
+		var outfit=inventory().readCurrentOutfit(()->connected(connection));
+		connected(connection);
+		WornObservation worn=observeWornRoots(connection);
+		Map<String,List<String>> matches=new HashMap<>();
+		for (WornRoot root:worn.roots()) {
+			if (root.attachmentItemId()!=null) {
+				matches.computeIfAbsent(root.attachmentItemId().toUpperCase(Locale.ROOT),k->new ArrayList<>()).add(root.rootUuid());
+			}
+		}
+		Map<String,Integer> links=new HashMap<>();
+		for (var entry:outfit.entries()) { if (entry.link()!=null) { links.merge(entry.target(),1,Integer::sum); } }
+		List<OutfitMatch> rows=new ArrayList<>();
+		for (var entry:outfit.entries()) {
+			boolean resolved=entry.resolution().equals("resolved")||entry.resolution().equals("direct-object");
+			List<String> roots=resolved?matches.getOrDefault(entry.target(),List.of()):List.of();
+			String wear=!resolved?"unknown":roots.isEmpty()?"no-observed-match":roots.size()>1?"ambiguous-multiple-roots":"matched";
+			rows.add(new OutfitMatch(entry.link(),entry.target(),entry.linkName(),entry.targetName(),entry.resolution(),
+				links.getOrDefault(entry.target(),0)>1,wear,roots));
+		}
+		connected(connection);
+		Map<String,Object> report=new LinkedHashMap<>();
+		report.put("folder",outfit.folder()); report.put("folderVersion",outfit.version()); report.put("cofObservedAtMillis",outfit.observedAtMillis());
+		report.put("rootsObservedAtMillis",worn.observedAtMillis()); report.put("observedRoots",worn.roots().size());
+		report.put("unmappedRoots",worn.roots().stream().filter(r->r.attachmentItemId()==null).count());
+		report.put("staleGeometryRoots",worn.roots().stream().filter(r->!r.geometryFresh()).count());
+		report.put("rootIssues",worn.issues()); report.put("objectLinks",rows);
+		return Layout.JSON.toJsonTree(report).toString();
 	}
 	private Map<String,Integer> attachmentMap(Connection connection) {
 		Map<String,Integer> result=new LinkedHashMap<>();
@@ -688,14 +813,60 @@ public class Prims extends Handler {
 		}
 	}
 	private void requireUnworn(Connection connection,String item) {
-		for (ObjectData root:attachmentRoots(connection)) {
+		requireUnworn(attachmentRoots(connection),item);
+	}
+	private void requireUnworn(List<ObjectData> roots,String item) {
+		for (ObjectData root:roots) {
 			// Viewer root-equals-item temporary-attachment sentinels are known mappings, not missing ones.
 			if (root.attachmentItemId==null) {
 				throw new IllegalStateException("Attachment inventory mapping unavailable: "+root.fullid.toUUIDString()+"; cannot verify source is unworn");
 			}
 			if (item.equalsIgnoreCase(root.attachmentItemId)) {
-				throw new IllegalArgumentException("Inventory item "+item+" is currently worn. The supported viewer rez path rejects worn items; no detach or rez sent");
+				throw new IllegalArgumentException("Inventory item "+item+" is currently worn; no change sent");
 			}
+		}
+	}
+
+	/** Move one exact inventory item to Trash. Never purge, detach, or resubmit a move. */
+	public synchronized String deleteInventory(String item,boolean execute,boolean confirmDelete) throws IOException {
+		LLUUID id=new LLUUID(InventoryHandoff.id(item));
+		if (execute) { require(confirmDelete,"confirmDelete"); }
+		Connection connection=connection();
+		Inventory inventory=inventory();
+		Inventory.InventoryItem source=inventory.refreshInventoryItem(id);
+		connected(connection);
+		source.requireTrashEligible();
+		LLUUID trash=inventory.trashDestination(source);
+		Runnable check=()->{
+			if (!trash.equals(inventory.trashDestination(source))) { throw new IllegalStateException("System Trash folder changed"); }
+			if (source.type==6) { requireUnworn(attachmentRoots(connection,true),item); }
+		};
+		check.run(); connected(connection);
+		String selection="item "+id.toUUIDString()+" ("+source.name+") from "+source.parent.toUUIDString()+" to Trash "+trash.toUUIDString();
+		if (!execute) { return "Preview: move "+selection+"; no move sent"; }
+
+		MoveInventoryItem packet=new MoveInventoryItem(bot);
+		packet.bagentdata.vstamp.value=1;
+		var data=new MoveInventoryItem_bInventoryData();
+		data.vitemid=id; data.vfolderid=trash; packet.binventorydata=List.of(data); // Empty NewName preserves the name.
+		try {
+			guardedSend(connection,packet,check,check);
+			long deadline=System.nanoTime()+handoffTimeoutMillis*1_000_000;
+			do {
+				connected(connection);
+				Inventory.InventoryItem found=inventory.refreshInventoryItem(id);
+				connected(connection);
+				if (System.nanoTime()>=deadline) { break; }
+				found.requireTrashEligible();
+				if (found.type!=source.type||found.invtype!=source.invtype) { throw new IOException("Item type changed"); }
+				if (trash.equals(found.parent)) { return "Confirmed: moved "+selection; }
+				if (!source.parent.equals(found.parent)) { throw new IOException("Item is in an unexpected folder"); }
+				long remaining=deadline-System.nanoTime();
+				if (remaining>0) { sleep(Math.min(250,(remaining+999_999)/1_000_000)); }
+			} while (System.nanoTime()<deadline);
+			throw new IOException("Timed out waiting for Trash parent readback");
+		} catch (IOException|RuntimeException failure) {
+			throw new IOException("Move to Trash unverified for "+selection+"; inspect inventoryInspect before repeating. "+failure.getMessage(),failure);
 		}
 	}
 	private Set<String> rezMembers(Connection connection,ObjectData root,Set<Integer> oldLocals,Set<String> oldUUIDs) {
@@ -943,6 +1114,12 @@ public class Prims extends Handler {
 		@Param(name="execute",description="Explicit true; default preview") String execute,
 		@Param(name="confirmAccept",description="Explicit acceptance confirmation") String confirm) throws IOException {
 		return acceptInventory(offer,item,folder,flag(execute),flag(confirm));
+	}
+	@CmdHelp(description="Preview or confirm moving one exact owned inventory item to Trash (never permanent)")
+	public String inventoryDeleteCommand(CommandEvent event,@Param(name="item",description="Exact bot-owned inventory item UUID") String item,
+		@Param(name="execute",description="Explicit true; default preview") String execute,
+		@Param(name="confirmDelete",description="Explicit true to move the item to Trash") String confirm) throws IOException {
+		return deleteInventory(item,flag(execute),flag(confirm));
 	}
 	@CmdHelp(description="Refresh and inspect one owned editable inventory object")
 	public String inventoryItemCommand(CommandEvent event,@Param(name="item",description="Inventory item UUID") String item) throws IOException {
@@ -1545,6 +1722,9 @@ public class Prims extends Handler {
 				try { response=experienceRequest(connection.region(),"GetMetadata","",Experience.metadataRequest(target,item)); }
 				catch (IOException failure) { throw new StoppedGuardFailure("Stopped upload Experience request failed; association unknown"); }
 				diagnostics=trace.snapshot();
+			}
+			if (diagnostics!=null&&"read-error-observed".equals(diagnostics.streamRead())) {
+				throw new StoppedGuardFailure("Stopped upload Experience response had a read error; association unknown");
 			}
 			observed=Experience.observeMetadata(response);
 			if ("metadata-field-missing".equals(observed.category())&&!response.keys().isEmpty()) {
@@ -2972,10 +3152,7 @@ public class Prims extends Handler {
 		}
 	}
 	private static void source(String source) {
-		if (source.isBlank()||source.getBytes(StandardCharsets.UTF_8).length>1_000_000||
-		    java.util.regex.Pattern.compile("(?m)^\\s*#\\s*(include|define)\\b").matcher(source).find()) {
-			throw new IllegalArgumentException("Supply bounded, preprocessed LSL without #include/#define");
-		}
+		FirestormScript.validate(source);
 	}
 	private static TaskInventory.Item requireScript(List<TaskInventory.Item> items,String id) {
 		return items.stream().filter(i->i.id().equalsIgnoreCase(id)&&i.script()).findFirst()
@@ -4378,10 +4555,13 @@ public class Prims extends Handler {
 			}
 		}
 	}
-	private static IllegalStateException incompleteRefresh(List<RefreshTarget> targets,int retries) {
+	private static final class IncompleteRefresh extends IllegalStateException {
+		IncompleteRefresh(String message) { super(message); }
+	}
+	private static IncompleteRefresh incompleteRefresh(List<RefreshTarget> targets,int retries) {
 		String prefix=targets.stream().anyMatch(t->t.faceCount()>0)?"Configured prim parameters not verified: ":
 			targets.stream().anyMatch(t->t.expected()!=null)?"Rezzed prim parameters not verified: ":"Fresh read incomplete: ";
-		return new IllegalStateException(prefix+String.join("; ",
+		return new IncompleteRefresh(prefix+String.join("; ",
 			targets.stream().filter(t->!t.complete()).map(RefreshTarget::stale).toList())+"; retries: "+retries);
 	}
 	void refresh(Regional region,List<ObjectData> objects) {
@@ -4391,9 +4571,11 @@ public class Prims extends Handler {
 		refresh(region,objects,expected,0,0);
 	}
 	private void refresh(Regional region,List<ObjectData> objects,Layout.Edit expected,int parent,int faceCount) {
+		refreshTargets(region,objects.stream().map(p->new RefreshTarget(p,p.fullid.toUUIDString(),p.id.value,p.completePrimRevision,p.fullPropertiesRevision,expected,parent,faceCount)).toList());
+	}
+	private void refreshTargets(Regional region,List<RefreshTarget> targets) {
 		safeWaitThread();
 		LLUUID session=bot.getSession();
-		List<RefreshTarget> targets=objects.stream().map(p->new RefreshTarget(p,p.fullid.toUUIDString(),p.id.value,p.completePrimRevision,p.fullPropertiesRevision,expected,parent,faceCount)).toList();
 		List<RefreshTarget> temporary=new ArrayList<>();
 		RuntimeException failure=null;
 		long deadline=System.nanoTime()+(refreshTimeoutMillis+spacingMillis*(9L*targets.size()+1))*1_000_000;

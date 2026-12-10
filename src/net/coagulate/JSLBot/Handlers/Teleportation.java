@@ -229,18 +229,8 @@ public class Teleportation extends Handler {
 		final boolean completed=waitTeleport();
 		log.info("Teleport home "+(completed?"completed":"FAILED"));
 		if (completed) {
-			if (!bot.getHomeSeat().isBlank()) {
-				if (!bot.getHomeSeat().isBlank()) {
-					@Nonnull final Map<String,String> args=new HashMap<>();
-					args.put("uuid",bot.getHomeSeat());
-					@Nonnull final CommandEvent sit=new CommandEvent(bot,
-					                                                 null,
-					                                                 "siton",
-					                                                 args,
-					                                                 new LLUUID(config.get("CnC.authorisation.owneruuid")));
-					bot.brain().queue(sit);
-					return "1 - Home sequence with sit complete";
-				}
+			if (bot.deferHomeSeat()) {
+				return "1 - Home sequence completed; sit pending region readiness";
 			}
 			return "1 - Home sequence completed";
 		} else {

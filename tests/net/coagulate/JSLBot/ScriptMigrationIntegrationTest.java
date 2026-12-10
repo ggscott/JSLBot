@@ -41,7 +41,7 @@ class ScriptMigrationIntegrationTest {
 	static class Service extends StoppedScriptUploadTest.Service {
 		final Folder folder; final List<TaskInventory.Item> children=new ArrayList<>();
 		final List<String> events=new ArrayList<>(); int compilations,captures; boolean failSecondCompile,lostCopy,driftHelper,startStage;
-		String runningItem;
+		String runningItem,expectedSource=SOURCE;
 		int permissionDrift;
 		int stagedStateReads;
 		int associations,authorizationReads,withdrawAt,failCaptureAt;
@@ -228,7 +228,7 @@ class ScriptMigrationIntegrationTest {
 			int index=-1;
 			for (int n=0;n<items.size();n++) { if (items.get(n).id().equalsIgnoreCase(id)) { index=n; } }
 			assertTrue(index>=0); var stage=items.get(index);
-			assertTrue(stage.name().startsWith("!!migration_")); assertEquals(SOURCE,new String(source,java.nio.charset.StandardCharsets.UTF_8));
+			assertTrue(stage.name().startsWith("!!migration_")); assertEquals(expectedSource,new String(source,java.nio.charset.StandardCharsets.UTF_8));
 			if (failSecondCompile&&compilations==2) { throw new IOException("compiler echoed "+DESCRIPTION+" "+SOURCE); }
 			String asset=UUID.randomUUID().toString();
 			items.set(index,copy(stage,stage.id(),stage.parent(),stage.name(),stage.description(),asset));
@@ -303,6 +303,23 @@ class ScriptMigrationIntegrationTest {
 		String preview=s.migrateScripts(m,InventoryHandoffTest.FOLDER,false,false,null,null,EXPERIENCE,nextOwnerBits,false);
 		assertTrue(s.events.isEmpty(),"Preview sends no inventory/script mutations");
 		return Layout.JSON.fromJson(preview,com.google.gson.JsonObject.class).get("previewHash").getAsString();
+	}
+	@Test void stagedHudItemUsesReviewedWrapperEvenWhenInventoryNameDiffersFromIncludedFile() throws Exception {
+		Service s=fixture(); s.expectedBackups=1;
+		var manifest=manifest(s); var hud=manifest.scripts().get(0);
+		String editor="#include \"GPHUD/LSL/LSHUD.lsl\"";
+		s.expectedSource=FirestormScript.pack(editor,SOURCE); Path upload=Path.of(hud.file());
+		Files.writeString(upload,s.expectedSource);
+		assertThrows(IllegalArgumentException.class,()->digest(s,manifest),"Expansion-only hash cannot authorize the combined upload");
+		var entry=new Prims.ScriptSource("HUD",hud.item(),hud.file(),ScriptMigration.hash(Files.readAllBytes(upload)));
+		var reviewed=new Prims.ScriptManifest(1,ROOT,manifest.baseline(),manifest.baselineSha256(),List.of(entry));
+		String preview=digest(s,reviewed); Path journal=files.resolve("paired.jsonl");
+		Files.writeString(upload,FirestormScript.pack(editor+"\n",SOURCE));
+		assertThrows(IllegalArgumentException.class,()->s.migrateScripts(reviewed,InventoryHandoffTest.FOLDER,true,true,preview,journal));
+		assertTrue(s.events.isEmpty(),"Changing only the wrapper must fail before staging");
+		Files.writeString(upload,s.expectedSource);
+		assertTrue(Layout.parse(s.migrateScripts(reviewed,InventoryHandoffTest.FOLDER,true,true,preview,journal),ScriptMigration.Recovery.class).complete());
+		assertEquals(1,s.compilations); assertFalse(Files.readString(journal).contains(editor));
 	}
 	Prims.ScriptManifest capturedManifest(Service s) throws Exception {
 		s.fingerprinted=true; s.observeCapture=true; s.expectedBackups=1; s.hoverText="Stopped HUD status";

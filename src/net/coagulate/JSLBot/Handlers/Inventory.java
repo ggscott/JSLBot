@@ -8,12 +8,15 @@ import net.coagulate.JSLBot.JSLBot.CmdHelp;
 import net.coagulate.JSLBot.LLSD.*;
 import net.coagulate.JSLBot.Packets.Messages.ImprovedInstantMessage;
 import net.coagulate.JSLBot.Packets.Messages.BulkUpdateInventory;
+import net.coagulate.JSLBot.Packets.Messages.RezMultipleAttachmentsFromInv;
 import net.coagulate.JSLBot.Packets.Messages.UpdateCreateInventoryItem;
 import net.coagulate.JSLBot.Packets.Block;
 import net.coagulate.JSLBot.UDPEvent;
 import net.coagulate.JSLBot.XMLEvent;
 import net.coagulate.JSLBot.Regional;
 import net.coagulate.JSLBot.Prims.TaskInventory;
+import net.coagulate.JSLBot.Prims.InventoryHandoff;
+import net.coagulate.JSLBot.Prims.PrimPackets;
 import net.coagulate.JSLBot.Packets.Types.*;
 
 import javax.annotation.Nonnull;
@@ -47,9 +50,11 @@ public class Inventory extends Handler implements Runnable {
 	@Override
 	public void loggedIn() {
 		copyReceipts.clear();
-		inventorytree.clear();
-		inventory.clear();
-		inventorycomplete=false;
+		synchronized(inventory) {
+			inventorycomplete=false;
+			inventorytree.clear();
+			inventory.clear();
+		}
 		downloadqueue.add(bot.getInventoryRoot());
 		@Nonnull final Thread t=new Thread(this);
 		t.setName("Inventory download thread");
@@ -63,13 +68,13 @@ public class Inventory extends Handler implements Runnable {
 	@Override
 	public void run() {
 		while (!downloadqueue.isEmpty()) {
-			@Nonnull final Iterator<LLUUID> i=downloadqueue.iterator();
 			@Nonnull final Set<LLUUID> download=new HashSet<>(downloadqueue);
 			downloadqueue.clear();
 			try {
 				fetchInventory(download);
 			} catch (@Nonnull final IOException e) {
-				log.log(SEVERE,"Inventory download gave IO exception",e);
+				log.log(SEVERE,"Inventory download incomplete",e);
+				return;
 			}
 			if (inventorytree.isEmpty()) {
 				log.fine("Inventory download complete - there is no inventory (?)");
@@ -254,17 +259,14 @@ public class Inventory extends Handler implements Runnable {
 	                         final LLSDMap metadata) {
 		InventoryItem item=new InventoryItem(id,parent,name,desc,assetid,type,invtype);
 		item.metadata=metadata;
-		InventoryAtom previous;
 		synchronized(inventory) {
-			previous=inventory.put(id,item);
-		}
-		if (previous instanceof InventoryItem old&&!old.parent.equals(parent)) {
-			synchronized(inventorytree) {
+			InventoryAtom previous=inventory.put(id,item);
+			if (previous instanceof InventoryItem old&&!old.parent.equals(parent)) {
 				Set<LLUUID> children=inventorytree.get(old.parent);
 				if (children!=null) { children.remove(id); }
 			}
+			addInventoryChild(parent,id);
 		}
-		addInventoryChild(parent,id);
 		return item;
 	}
 	
@@ -277,25 +279,18 @@ public class Inventory extends Handler implements Runnable {
 	                             final int version) {
 		synchronized(inventory) {
 			inventory.put(id,new InventoryCategory(type,agentid,id,parentid,name,version));
+			addInventoryChild(parentid,id);
 		}
-		addInventoryChild(parentid,id);
 	}
 	
 	private void addInventoryChild(final LLUUID parentid,final LLUUID id) {
-		synchronized(inventorytree) {
-			Set<LLUUID> children=inventorytree.get(parentid);
-			if (children==null) {
-				children=new HashSet<>();
-			}
-			children.add(id);
-			inventorytree.put(parentid,children);
-		}
+		inventorytree.computeIfAbsent(parentid,key->new HashSet<>()).add(id);
 	}
 	
 	@Nonnull
 	@CmdHelp(description="Dump inventory map to the console")
 	public String inventoryDumpCommand(final CommandEvent event) {
-		synchronized(inventorytree) {
+		synchronized(inventory) {
 			@Nonnull String map="";
 			map=map+inventoryDump(bot.getInventoryRoot(),"");
 			System.out.println(map);
@@ -494,34 +489,65 @@ public class Inventory extends Handler implements Runnable {
 			this.type=type;
 			this.invtype=invtype;
 		}
+
+		void requireTrashEligible() {
+			Atomic groupOwned=((LLSDMap)metadata.get("permissions")).get("is_owner_group");
+			if (groupOwned!=null&&(!(groupOwned instanceof LLSDBoolean flag)||flag.get())) {
+				throw new IllegalArgumentException("Group-owned item or invalid ownership metadata; no delete");
+			}
+			if (type==24||type==25) { throw new IllegalArgumentException("Inventory links are not deleted or followed"); }
+			if (type==5||type==13||invtype==18) { throw new IllegalArgumentException("Cannot verify wearable clothing/body parts are unworn"); }
+			// Only recognized item types. Never infer that a folder or an unknown type is unworn.
+			boolean supported=switch (type) {
+				case 0 -> invtype==0||invtype==15; // texture or snapshot
+				case 1,2,3,7,10 -> invtype==type; // sound, calling card, landmark, notecard, LSL
+				case 6 -> invtype==6||invtype==17; // object or attachment
+				case 20 -> invtype==19; // animation
+				case 49 -> invtype==22; // mesh
+				case 56,57,58,59 -> invtype==type-31; // settings, material, glTF
+				default -> false;
+			};
+			if (!supported) { throw new IllegalArgumentException("Unsupported or ambiguous inventory item type "+type+"/"+invtype); }
+		}
 	}
 
-		public net.coagulate.JSLBot.Prims.TaskInventory.Item primItem(LLUUID id) throws IOException {
-			InventoryItem item=inventoryFind(id);
-			if (item==null||item.metadata==null) {
-				item=cachePrimResponse(id,requestPrimItem(id));
-			}
-			LLSDMap data=item.metadata,p=(LLSDMap)data.get("permissions"),sale=(LLSDMap)data.get("sale_info");
-			if (p==null||sale==null) { throw new IOException("Agent inventory permission/sale metadata missing"); }
-			return new net.coagulate.JSLBot.Prims.TaskInventory.Item(id.toUUIDString(),item.parent.toUUIDString(),
-			       item.assetid.toUUIDString(),primUUID(p,"creator_id"),primUUID(p,"owner_id"),
-			       primUUID(p,"group_id"),integer(p,"base_mask"),integer(p,"owner_mask"),integer(p,"group_mask"),
-			       integer(p,"everyone_mask"),integer(p,"next_owner_mask"),
-			       p.get("is_owner_group") instanceof LLSDBoolean b&&b.get(),item.type,item.invtype,integer(data,"flags"),
-			       integer(sale,"sale_type"),integer(sale,"sale_price"),item.name,item.desc,integer(data,"created_at"));
+	public TaskInventory.Item primItem(LLUUID id) throws IOException {
+		InventoryItem item=inventoryFind(id);
+		if (item==null||item.metadata==null) {
+			item=cachePrimResponse(id,requestPrimItem(id));
 		}
+		return primItemDetails(item);
+	}
+	private static TaskInventory.Item primItemDetails(InventoryItem item) throws IOException {
+		LLSDMap data=item.metadata,p=(LLSDMap)data.get("permissions"),sale=(LLSDMap)data.get("sale_info");
+		if (p==null||sale==null) { throw new IOException("Agent inventory permission/sale metadata missing"); }
+		return new TaskInventory.Item(item.id.toUUIDString(),item.parent.toUUIDString(),
+		       item.assetid.toUUIDString(),primUUID(p,"creator_id"),primUUID(p,"owner_id"),
+		       primUUID(p,"group_id"),integer(p,"base_mask"),integer(p,"owner_mask"),integer(p,"group_mask"),
+		       integer(p,"everyone_mask"),integer(p,"next_owner_mask"),
+		       p.get("is_owner_group") instanceof LLSDBoolean b&&b.get(),item.type,item.invtype,integer(data,"flags"),
+		       integer(sale,"sale_type"),integer(sale,"sale_price"),item.name,item.desc,integer(data,"created_at"));
+	}
 	public static class ItemUnavailableException extends IOException {
 			public ItemUnavailableException(String message) { super(message); }
 	}
-	public net.coagulate.JSLBot.Prims.TaskInventory.Item refreshPrimItem(LLUUID id) throws IOException {
-			net.coagulate.JSLBot.Prims.InventoryHandoff.id(id.toUUIDString());
-			inventoryFind(id); // Preserve the initial-download readiness gate.
-			LLUUID session=bot.getSession();
-			var region=bot.getRegional();
-			LLSDMap response=requestPrimItem(id);
-			if (!session.equals(bot.getSession())||region!=bot.getRegional()) { throw new IOException("Connection changed during inventory refresh"); }
-			cachePrimResponse(id,response);
-			return primItem(id);
+	public TaskInventory.Item refreshPrimItem(LLUUID id) throws IOException {
+		return primItemDetails(refreshInventoryItem(id));
+	}
+	InventoryItem refreshInventoryItem(LLUUID id) throws IOException {
+		net.coagulate.JSLBot.Prims.InventoryHandoff.id(id.toUUIDString());
+		synchronized(inventory) {
+			if (!inventorycomplete) { throw new IllegalStateException("Inventory download incomplete"); }
+			if (inventory.get(id) instanceof InventoryCategory) { throw new IOException("UUID identifies an inventory folder, not an item"); }
+		}
+		LLUUID session=bot.getSession();
+		var region=bot.getRegional();
+		LLSDMap response=requestPrimItem(id);
+		synchronized(inventory) {
+			if (session==null||!session.equals(bot.getSession())||region!=bot.getRegional()||!inventorycomplete) { throw new IOException("Connection changed during inventory refresh"); }
+			if (inventory.get(id) instanceof InventoryCategory) { throw new IOException("Inventory item/category identity collision"); }
+			return cachePrimResponse(id,response);
+		}
 	}
 	public TaskInventory.Item refreshOfferItem(LLUUID id) throws IOException {
 		refreshPrimItem(id); return checkedOfferItem(id);
@@ -547,14 +573,191 @@ public class Inventory extends Handler implements Runnable {
 	private InventoryItem cachePrimResponse(LLUUID id,LLSDMap reply) throws IOException {
 			if (reply==null||!(reply.get("items") instanceof LLSDArray found)) { throw new IOException("Invalid FetchInventory2 response"); }
 			if (found.get().isEmpty()) { throw new ItemUnavailableException("Inventory item not delivered/available: "+id.toUUIDString()); }
-			if (found.get().size()!=1||!(found.get().get(0) instanceof LLSDMap data)) { throw new IOException("Unexpected inventory item response"); }
-			if (!id.equals(new LLUUID(primUUID(data,"item_id")))) { throw new IOException("FetchInventory2 returned a different item; cache unchanged"); }
-			if (!(data.get("permissions") instanceof LLSDMap permissions)||
-			    !bot.getUUID().equals(new LLUUID(primUUID(permissions,"owner_id")))) {
-				throw new IOException("Returned inventory item is not owned by the bot; cache unchanged");
+			LLSDMap data=null;
+			LLUUID companion=null;
+			for (Atomic raw:found.get()) {
+				if (!(raw instanceof LLSDMap row)) { throw new IOException("Malformed FetchInventory2 item"); }
+				requireAgentItem(row);
+				LLUUID returned=new LLUUID(primUUID(row,"item_id"));
+				if (id.equals(returned)&&data==null) { data=row; }
+				else if (!id.equals(returned)&&companion==null) { companion=returned; }
+				else { throw new IOException("Unexpected/duplicate inventory item response; cache unchanged"); }
 			}
-			return processItem(id,new LLUUID(primUUID(data,"parent_id")),data.get("name").toString(),
-				new LLUUID(primUUID(data,"asset_id")),integer(data,"type"),integer(data,"inv_type"),data.get("desc").toString(),data);
+			// A link fetch may also carry its target, in either order. Never cache or substitute the companion.
+			if (data==null||companion!=null&&(integer(data,"type")!=24||companion.equals(new LLUUID())||
+			    !companion.equals(new LLUUID(primUUID(data,"asset_id"))))) {
+				throw new IOException("FetchInventory2 returned a different item; cache unchanged");
+			}
+			if (!(data.get("name") instanceof LLSDString name)||!(data.get("desc") instanceof LLSDString desc)) {
+				throw new IOException("Returned inventory item is missing labels; cache unchanged");
+			}
+			return processItem(id,new LLUUID(primUUID(data,"parent_id")),name.toString(),
+				new LLUUID(primUUID(data,"asset_id")),integer(data,"type"),integer(data,"inv_type"),desc.toString(),data);
+	}
+	private void requireAgentItem(LLSDMap row) throws IOException {
+		if (!(row.get("permissions") instanceof LLSDMap permissions)||
+		    !bot.getUUID().equals(new LLUUID(primUUID(permissions,"owner_id")))) {
+			throw new IOException("Returned inventory item is not owned by the bot; cache unchanged");
+		}
+	}
+
+	private InventoryCategory currentOutfitFolder() throws IOException {
+		synchronized(inventory) {
+			if (!inventorycomplete) { throw new IOException("Inventory download incomplete; Current Outfit unknown"); }
+			LLUUID root=bot.getInventoryRoot();
+			if (root==null||root.equals(new LLUUID())) { throw new IOException("Inventory root unavailable"); }
+			InventoryCategory cof=null;
+			for (InventoryAtom atom:inventory.values()) {
+				if (atom instanceof InventoryCategory folder&&folder.type==46&&bot.getUUID().equals(folder.agentid)) {
+					if (cof!=null||!folder.parentid.equals(root)||folder.id.equals(root)||folder.id.equals(new LLUUID())) {
+						throw new IOException("Ambiguous or invalid system Current Outfit folder");
+					}
+					cof=folder;
+				}
+			}
+			if (cof==null) { throw new IOException("Bot-owned system Current Outfit folder unavailable"); }
+			return cof;
+		}
+	}
+	record OutfitEntry(String link,String target,String linkName,String targetName,String resolution) {}
+	record Outfit(String folder,Integer version,long observedAtMillis,List<OutfitEntry> entries) {}
+	private record OutfitTarget(int type,String name,String status,LLSDMap data) {
+		OutfitTarget(String failure) { this(-1,null,failure,null); }
+	}
+
+	public boolean downloadComplete() { return inventorycomplete; }
+	public record LoginAdds(Map<String,RezMultipleAttachmentsFromInv> adds,List<String> skipped) {}
+	public LoginAdds prepareLoginAdds(PrimPackets.Identity identity,Runnable checkConnection) throws IOException {
+		Map<String,LLSDMap> targets=new HashMap<>();
+		var outfit=readCurrentOutfit(checkConnection,targets);
+		Map<String,RezMultipleAttachmentsFromInv> adds=new LinkedHashMap<>();
+		Set<String> seen=new HashSet<>();
+		List<String> skipped=new ArrayList<>();
+		for (var entry:outfit.entries()) {
+			if (entry.link()==null||!entry.resolution().equals("resolved")) {
+				skipped.add((entry.link()==null?entry.target():entry.link())+":"+entry.resolution()); continue;
+			}
+			if (!seen.add(entry.target())) { continue; }
+			try {
+				var item=metadataItem(targets.get(entry.target()),false);
+				if (!item.id().equalsIgnoreCase(entry.target())) { throw new IOException("Target changed"); }
+				adds.put(entry.target(),InventoryHandoff.loginAdd(identity,item));
+			} catch (IOException|IllegalArgumentException e) { skipped.add(entry.target()+":invalid-or-unavailable-object"); }
+		}
+		checkConnection.run();
+		return new LoginAdds(Collections.unmodifiableMap(adds),List.copyOf(skipped));
+	}
+
+	Outfit readCurrentOutfit(Runnable checkConnection) throws IOException {
+		return readCurrentOutfit(checkConnection,null);
+	}
+	private Outfit readCurrentOutfit(Runnable checkConnection,Map<String,LLSDMap> objectTargets) throws IOException {
+		checkConnection.run();
+		InventoryCategory cof=currentOutfitFolder();
+		LLSDMap response;
+		try { response=requestPrimFolder(cof.id); }
+		catch (IOException e) { throw new IOException("Current Outfit folder request failed; no fresh listing"); }
+		checkConnection.run();
+		LLSDMap folder=exactPrimFolder(cof.id,response);
+		long observedAt=System.currentTimeMillis();
+		long deadline=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(30);
+		if (folder.get("owner_id")!=null&&!bot.getUUID().equals(new LLUUID(primUUID(folder,"owner_id")))) {
+			throw new IOException("Current Outfit folder reply owner mismatch");
+		}
+		Map<String,LLSDMap> direct=new LinkedHashMap<>(),bundled=new HashMap<>();
+		Set<String> ids=new HashSet<>(),linked=new HashSet<>();
+		for (Atomic raw:((LLSDArray)folder.get("items")).get()) {
+			if (!(raw instanceof LLSDMap row)) { throw new IOException("Malformed Current Outfit item"); }
+			String id=primUUID(row,"item_id");
+			if (!ids.add(id)||new LLUUID(id).equals(new LLUUID())) { throw new IOException("Ambiguous Current Outfit item identity"); }
+			requireAgentItem(row);
+			if (cof.id.equals(new LLUUID(primUUID(row,"parent_id")))) {
+				direct.put(id,row);
+				if (integer(row,"type")==24) { linked.add(primUUID(row,"asset_id")); }
+			} else { bundled.put(id,row); }
+		}
+		if (!linked.containsAll(bundled.keySet())) { throw new IOException("Unexpected nonmember in Current Outfit reply"); }
+		Integer version=folder.get("version")==null?null:integer(folder,"version");
+		int subfolders=0;
+		for (Atomic category:((LLSDArray)folder.get("categories")).get()) {
+			if (!(category instanceof LLSDMap row)) { throw new IOException("Malformed Current Outfit subfolder"); }
+			if (cof.id.equals(new LLUUID(primUUID(row,"parent_id")))) { subfolders++; }
+		}
+		if (version!=null&&(version<0||version<cof.version)) {
+			throw new IOException("Stale Current Outfit version "+version+" (cached "+cof.version+")");
+		}
+		if (folder.get("descendents")!=null) {
+			int expected=integer(folder,"descendents"),actual=direct.size()+subfolders;
+			if (expected!=actual) { throw new IOException("Incomplete Current Outfit listing: expected "+expected+" direct members, received "+actual); }
+		}
+		Map<String,OutfitTarget> targets=new HashMap<>();
+		List<OutfitEntry> entries=new ArrayList<>();
+		for (var member:direct.entrySet()) {
+			String id=member.getKey(); LLSDMap row=member.getValue(); int type=integer(row,"type");
+			if (type!=24&&type!=6) { continue; } // Do not traverse folder links or report non-object direct members.
+			if (!(row.get("name") instanceof LLSDString name)) { throw new IOException("Missing Current Outfit item name"); }
+			if (type==6) { entries.add(new OutfitEntry(null,id,null,name.toString(),"direct-object")); continue; }
+			String target=primUUID(row,"asset_id");
+			OutfitTarget resolved=targets.get(target);
+			if (resolved==null) {
+				checkConnection.run();
+				resolved=resolveOutfitTarget(new LLUUID(target),bundled.getOrDefault(target,direct.get(target)),deadline);
+				targets.put(target,resolved);
+			}
+			String status=switch (resolved.type()) {
+				case 6 -> "resolved";
+				case 24,25 -> "nested-link-not-followed";
+				case -1 -> resolved.status().equals("resolved")?"unknown-target-type":resolved.status();
+				default -> null;
+			};
+			if (status!=null) {
+				entries.add(new OutfitEntry(id,target,name.toString(),resolved.name(),status));
+				if (objectTargets!=null&&resolved.type()==6) { objectTargets.put(target,resolved.data()); }
+			}
+		}
+		checkConnection.run();
+		var current=currentOutfitFolder();
+		if (!current.id.equals(cof.id)||current.version!=cof.version) { throw new IOException("Current Outfit folder changed during inspection"); }
+		return new Outfit(cof.id.toUUIDString(),version,observedAt,List.copyOf(entries));
+	}
+	private OutfitTarget resolveOutfitTarget(LLUUID id,LLSDMap included,long deadline) throws IOException {
+		if (id.equals(new LLUUID())) { return new OutfitTarget("missing-target-id"); }
+		if (included!=null) {
+			if (!(included.get("name") instanceof LLSDString label)) { throw new IOException("Missing bundled target name"); }
+			return new OutfitTarget(integer(included,"type"),label.toString(),"resolved",included);
+		}
+		if (System.nanoTime()-deadline>=0) { return new OutfitTarget("target-read-budget-expired"); }
+		try {
+			InventoryItem exact=refreshInventoryItem(id);
+			return new OutfitTarget(exact.type,exact.name,"resolved",exact.metadata);
+		} catch (ItemUnavailableException e) { return new OutfitTarget("target-unavailable"); }
+		catch (IOException e) { return new OutfitTarget("target-read-unverified"); }
+	}
+	/** Resolve only the authenticated agent's system Trash. Reject stale or already trashed sources. */
+	LLUUID trashDestination(InventoryItem source) {
+		synchronized(inventory) {
+			if (!inventorycomplete||inventory.get(source.id)!=source) { throw new IllegalStateException("Inventory changed during delete preflight"); }
+			LLUUID root=bot.getInventoryRoot(),agent=bot.getUUID(),trash=null;
+			if (root==null||root.equals(new LLUUID())) { throw new IllegalStateException("Inventory root unavailable"); }
+			for (InventoryAtom atom:inventory.values()) {
+				if (atom instanceof InventoryCategory folder&&folder.type==14&&agent.equals(folder.agentid)) {
+					if (trash!=null||!folder.parentid.equals(root)||folder.id.equals(root)||folder.id.equals(new LLUUID())) {
+						throw new IllegalStateException("Ambiguous or invalid system Trash folder");
+					}
+					trash=folder.id;
+				}
+			}
+			if (trash==null) { throw new IllegalStateException("Bot-owned system Trash folder unavailable"); }
+			Set<LLUUID> seen=new HashSet<>();
+			for (LLUUID parent=source.parent;!parent.equals(root);) {
+				if (parent.equals(trash)) { throw new IllegalArgumentException("Item is already in Trash; permanent deletion is not supported"); }
+				if (!seen.add(parent)||!(inventory.get(parent) instanceof InventoryCategory folder)||!agent.equals(folder.agentid)) {
+					throw new IllegalStateException("Cannot verify item's bot-owned folder path");
+				}
+				parent=folder.parentid;
+			}
+			return trash;
+		}
 	}
 	public void requireOwnedFolder(LLUUID id) {
 			inventoryFind(id);
@@ -811,15 +1014,18 @@ public class Inventory extends Handler implements Runnable {
 		}
 	}
 	private static TaskInventory.Item metadataItem(LLSDMap data) throws IOException {
+		return metadataItem(data,true);
+	}
+	private static TaskInventory.Item metadataItem(LLSDMap data,boolean requireGroupFlag) throws IOException {
 		if (!(data.get("permissions") instanceof LLSDMap p)||!(data.get("sale_info") instanceof LLSDMap sale)||
-		    !(p.get("is_owner_group") instanceof LLSDBoolean groupOwned)||
+		    ((requireGroupFlag||p.get("is_owner_group")!=null)&&!(p.get("is_owner_group") instanceof LLSDBoolean))||
 		    !(data.get("name") instanceof LLSDString name)||!(data.get("desc") instanceof LLSDString description)) {
 			throw new IOException("Inventory update permissions/sale/labels unavailable");
 		}
 		return new TaskInventory.Item(new LLUUID(primUUID(data,"item_id")).toUUIDString(),new LLUUID(primUUID(data,"parent_id")).toUUIDString(),
 			new LLUUID(primUUID(data,"asset_id")).toUUIDString(),
 			primUUID(p,"creator_id"),primUUID(p,"owner_id"),primUUID(p,"group_id"),integer(p,"base_mask"),integer(p,"owner_mask"),
-			integer(p,"group_mask"),integer(p,"everyone_mask"),integer(p,"next_owner_mask"),groupOwned.get(),
+			integer(p,"group_mask"),integer(p,"everyone_mask"),integer(p,"next_owner_mask"),p.get("is_owner_group") instanceof LLSDBoolean g&&g.get(),
 			integer(data,"type"),integer(data,"inv_type"),integer(data,"flags"),integer(sale,"sale_type"),integer(sale,"sale_price"),
 			name.toString(),description.toString(),integer(data,"created_at"));
 	}

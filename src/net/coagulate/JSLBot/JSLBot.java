@@ -1,6 +1,7 @@
 package net.coagulate.JSLBot;
 
 import net.coagulate.JSLBot.Packets.Message;
+import net.coagulate.JSLBot.Handlers.Inventory;
 import net.coagulate.JSLBot.Packets.Messages.*;
 import net.coagulate.JSLBot.Packets.Packet;
 import net.coagulate.JSLBot.Packets.Types.*;
@@ -11,6 +12,7 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.lang.annotation.*;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Logger;
 
@@ -64,7 +66,21 @@ public class JSLBot extends Thread {
 	/**
 	 * Primary circuit, as in where the agent presence *is*
 	 */
-	@Nullable private Circuit primary;
+	@Nullable private volatile Circuit primary;
+	private static final class HomeSeat {
+		final Circuit circuit;
+		final String uuid;
+		long start=System.nanoTime();
+		Set<String> requestedAttachments=Set.of();
+		long revision=-1,quietSince;
+		HomeSeat(Circuit circuit,String uuid) { this.circuit=circuit; this.uuid=uuid; }
+	}
+	private final Object homeSeatLock=new Object();
+	@Nullable private volatile HomeSeat pendingHomeSeat;
+	private static final int HOME_SEAT_HANDSHAKE_MILLIS=15000;
+	private final int homeSeatQuietMillis,homeSeatMaxWaitMillis;
+	private final boolean reconcileLoginAttachments;
+	@Nullable private volatile LoginAttachments loginAttachments;
 	private           float   x;
 	private           float   y;
 	private           float   z;
@@ -81,6 +97,16 @@ public class JSLBot extends Thread {
 	 */
 	
 	public JSLBot(@Nonnull final Configuration conf) {
+		String reconcile=conf.get("reconcileLoginAttachments","true");
+		if (!reconcile.equalsIgnoreCase("true")&&!reconcile.equalsIgnoreCase("false")) {
+			throw new IllegalArgumentException("reconcileLoginAttachments must be true or false");
+		}
+		reconcileLoginAttachments=Boolean.parseBoolean(reconcile);
+		homeSeatQuietMillis=Integer.parseInt(conf.get("homeSeatQuietMillis","5000"));
+		homeSeatMaxWaitMillis=Integer.parseInt(conf.get("homeSeatMaxWaitMillis","30000"));
+		if (homeSeatQuietMillis<1||homeSeatMaxWaitMillis<homeSeatQuietMillis||homeSeatMaxWaitMillis>300000) {
+			throw new IllegalArgumentException("Require 1 <= homeSeatQuietMillis <= homeSeatMaxWaitMillis <= 300000");
+		}
 		log=Logger.getLogger("net.coagulate.JSLBot."+conf.get("firstname")+" "+conf.get("lastname"));
 		brain=new Brain(this);
 		loadConf(conf);
@@ -524,8 +550,13 @@ public class JSLBot extends Thread {
 	 * @param c The new primary circuit.
 	 */
 	public void setPrimaryCircuit(final Circuit c) {
-		primary=c;
+		synchronized(homeSeatLock) {
+			if (loginAttachments!=null&&c!=loginAttachments.circuit) { cancelLoginAttachments("left-login-region"); }
+			primary=c;
+		}
 	}
+
+	boolean isPrimary(final Circuit c) { return primary==c; }
 	
 	/**
 	 * Resolve a UUID into a firstname, either via cache or via lookup
@@ -938,24 +969,101 @@ public class JSLBot extends Thread {
 		performLogin(firstname,lastname,password,loginlocation,loginuri);
 		if (!quit) {
 			brain.loggedIn();
+			beginLoginAttachments();
+			deferHomeSeat();
 		}
-		if (!config.get("homeseat","").isBlank()) {
-			@Nonnull final Map<String,String> args=new HashMap<>();
-			args.put("uuid",config.get("homeseat"));
-			@Nonnull final CommandEvent sit=
-					new CommandEvent(this,null,"siton",args,new LLUUID(config.get("CnC.authorisation.owneruuid")));
-			brain.execute(sit);
-		}
-		while (!quit) {
-			//agentUpdate();
-			brain.think();
+		try {
+			while (!quit) {
+				dispatchDeferredActions(System.nanoTime());
+				brain.think();
+			}
+		} finally {
+			synchronized(homeSeatLock) { cancelLoginAttachments("disconnected"); }
 		}
 		log.warning("Bot exited: "+quitreason);
+	}
+	private void cancelLoginAttachments(String reason) {
+		if (loginAttachments!=null) { loginAttachments.skip(reason); loginAttachments=null; }
+	}
+	void beginLoginAttachments() {
+		if (!reconcileLoginAttachments) {
+			log.info("Login COF add-only: candidates=unknown, already-worn=unknown, requested=[], skipped=disabled"); return;
+		}
+		try {
+			getHandler("Objects");
+			synchronized(homeSeatLock) {
+				loginAttachments=new LoginAttachments(this,(Inventory)getHandler("Inventory"),homeSeatQuietMillis,homeSeatMaxWaitMillis);
+			}
+		} catch (IllegalArgumentException e) {
+			log.info("Login COF add-only: candidates=unknown, already-worn=unknown, requested=[], skipped=Objects-or-Inventory-handler-unavailable");
+		}
 	}
 	
 	@Nonnull
 	public String getHomeSeat() {
 		return config.get("homeseat","");
+	}
+
+	public boolean deferHomeSeat() {
+		String uuid=getHomeSeat();
+		if (uuid.isBlank()) { return false; }
+		synchronized(homeSeatLock) {
+			pendingHomeSeat=new HomeSeat(circuit(),uuid);
+		}
+		log.info("Home sit waiting for region handshake, own avatar, and stable animations and attachment roots"+
+			" (quiet="+homeSeatQuietMillis+" ms, max="+homeSeatMaxWaitMillis+" ms)");
+		return true;
+	}
+
+	public void cancelHomeSeat() {
+		synchronized(homeSeatLock) { pendingHomeSeat=null; }
+	}
+
+	void dispatchDeferredActions(long now) {
+		if (loginAttachments==null&&pendingHomeSeat==null) { return; }
+		synchronized(homeSeatLock) {
+			HomeSeat seat=pendingHomeSeat;
+			if (loginAttachments!=null) {
+				var requested=loginAttachments.poll(now);
+				if (requested!=null) {
+					if (!requested.isEmpty()&&seat!=null&&seat.circuit==loginAttachments.circuit) {
+						seat.start=now; seat.revision=-1; seat.requestedAttachments=requested;
+					}
+					loginAttachments=null;
+				}
+			}
+			if (seat==null) { return; }
+			boolean current=isPrimary(seat.circuit)&&!quitting();
+			boolean handshake=seat.circuit.handshakeComplete();
+			var activity=seat.circuit.regional().animations().activity();
+			long elapsed=TimeUnit.NANOSECONDS.toMillis(now-seat.start);
+			long quiet=0;
+			boolean addsObserved=seat.requestedAttachments.isEmpty()||seat.circuit.regional().animations().wornItems().containsAll(seat.requestedAttachments);
+			boolean observed=handshake&&activity.avatar()&&activity.animationSnapshot()&&activity.attachmentRoots()>0&&addsObserved;
+			if (observed) {
+				if (seat.revision!=activity.revision()) {
+					seat.quietSince=now;
+					seat.revision=activity.revision();
+				}
+				quiet=TimeUnit.NANOSECONDS.toMillis(now-seat.quietSince);
+			} else { seat.revision=-1; }
+			boolean settled=observed&&quiet>=homeSeatQuietMillis;
+			if (current&&handshake&&loginAttachments!=null) { return; }
+			if (current&&!settled&&elapsed<homeSeatMaxWaitMillis&&(handshake||elapsed<HOME_SEAT_HANDSHAKE_MILLIS)) { return; }
+			pendingHomeSeat=null;
+			String readiness="after "+elapsed+" ms: region handshake="+handshake+", own avatar object="+activity.avatar()+
+				", animation snapshot="+activity.animationSnapshot()+", animations="+activity.animations()+
+				", attachment roots="+activity.attachmentRoots()+", quiet="+quiet+"/"+homeSeatQuietMillis+
+				" ms, max="+homeSeatMaxWaitMillis+" ms"+(seat.requestedAttachments.isEmpty()?"":", requested attachments observed="+addsObserved);
+			if (!current||!handshake) {
+				log.warning("Home sit cancelled ("+(current?"handshake timeout":"left destination")+") "+readiness);
+				return;
+			}
+			log.info("Home sit "+(settled?"settled ":"using timeout fallback ")+readiness);
+			String result=brain.execute(new CommandEvent(this,seat.circuit.regional(),"siton",Map.of("uuid",seat.uuid),
+				new LLUUID(config.get("CnC.authorisation.owneruuid"))));
+			if (result==null||!result.startsWith("0 - ")) { log.warning("Home sit: "+result); }
+		}
 	}
 	
 	public Configuration getConfig() {
