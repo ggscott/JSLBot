@@ -1498,7 +1498,8 @@ public class Prims extends Handler {
 	                                    ScriptMigration.Identity observed,String compiledAsset,boolean assetReadbackVerified,
 	                                    String runningState,List<String> identityLimitations,String error,
 	                                    String experienceBefore,String experienceRequested,String experienceObserved,boolean experienceVerified,
-	                                    String errorMessage,boolean confirmUnbound,String experienceBeforeObservation,
+	                                    String errorMessage,boolean confirmUnbound,boolean confirmExperienceAssignment,
+	                                    String experienceBeforeObservation,
 	                                    String experienceReadbackObservation,Map<String,Object> performance) {}
 	private static class StoppedGuardFailure extends IllegalStateException {
 		StoppedGuardFailure(String message) { super(message); }
@@ -1526,12 +1527,21 @@ public class Prims extends Handler {
 	}
 	public synchronized String uploadStoppedScript(String root,String target,String item,String source,
 	                                              boolean execute,boolean confirmReplace,String experience,boolean confirmUnbound) throws IOException {
+		return uploadStoppedScript(root,target,item,source,execute,confirmReplace,experience,confirmUnbound,false);
+	}
+	public synchronized String uploadStoppedScript(String root,String target,String item,String source,
+	                                              boolean execute,boolean confirmReplace,String experience,boolean confirmUnbound,
+	                                              boolean confirmExperienceAssignment) throws IOException {
 		if (experience!=null) {
 			experience=Reindex.id(experience);
 			if (experience.equals(Experience.ZERO)) { throw new IllegalArgumentException("Explicit Experience must be nonzero; omission preserves current association"); }
 			if (confirmUnbound) { throw new IllegalArgumentException("Select an authorized Experience or confirmUnbound, not both"); }
 		}
-		if (!execute) { return uploadStoppedScript(root,target,item,source,false,confirmReplace,false,experience,null,confirmUnbound); }
+		if (confirmExperienceAssignment&&(experience==null||confirmUnbound)) {
+			throw new IllegalArgumentException("confirmExperienceAssignment requires an explicit Experience and cannot be combined with confirmUnbound");
+		}
+		if (!execute) { return uploadStoppedScript(root,target,item,source,false,confirmReplace,false,experience,null,confirmUnbound,
+			confirmExperienceAssignment); }
 		ReadOperation previous=readOperation.get(),operation=new ReadOperation(connection());
 		operation.scopedMigration=root.equalsIgnoreCase(target); operation.boundary=true; operation.mutableInventoryRoot=Reindex.id(root);
 		operation.stoppedInPlace=true;
@@ -1540,7 +1550,8 @@ public class Prims extends Handler {
 		readOperation.set(operation);
 		boolean complete=false;
 		try {
-			String result=uploadStoppedScript(root,target,item,source,true,confirmReplace,false,experience,null,confirmUnbound);
+			String result=uploadStoppedScript(root,target,item,source,true,confirmReplace,false,experience,null,confirmUnbound,
+				confirmExperienceAssignment);
 			var receipt=Layout.JSON.fromJson(result,com.google.gson.JsonObject.class);
 			receipt.add("fingerprint",Layout.JSON.toJsonTree(migrationTag(operation)));
 			receipt.add("performance",Layout.JSON.toJsonTree(operation.metrics.snapshot()));
@@ -1562,10 +1573,21 @@ public class Prims extends Handler {
 	private String uploadStoppedScript(String root,String target,String item,String source,
 	                                   boolean execute,boolean confirmReplace,boolean migrationPrivate,String experience,
 	                                   Map<String,TaskInventory.Item> verifiedScope,boolean confirmUnbound) throws IOException {
+		return uploadStoppedScript(root,target,item,source,execute,confirmReplace,migrationPrivate,experience,verifiedScope,
+			confirmUnbound,false);
+	}
+	private String uploadStoppedScript(String root,String target,String item,String source,
+	                                   boolean execute,boolean confirmReplace,boolean migrationPrivate,String experience,
+	                                   Map<String,TaskInventory.Item> verifiedScope,boolean confirmUnbound,
+	                                   boolean confirmExperienceAssignment) throws IOException {
 		source(source); root=Reindex.id(root); target=Reindex.id(target); item=Reindex.id(item);
+		if (confirmExperienceAssignment&&(migrationPrivate||experience==null||confirmUnbound)) {
+			throw new IllegalArgumentException("confirmExperienceAssignment requires an explicit Experience on a non-private upload");
+		}
 		if (!execute) { return "Preview: exact-item UpdateScriptTask is_script_running=false; source must already be stopped; root="+
 			root+" target="+target+" item="+item+" experience="+(confirmUnbound?"confirmed-unbound-with-readback":
-				experience==null?"preserve-fresh-observed-association":experience); }
+				experience==null?"preserve-fresh-observed-association":experience)+
+			" confirmExperienceAssignment="+confirmExperienceAssignment; }
 		require(confirmReplace,"confirmReplace"); Connection connection=connection();
 		checkStoppedUploadTarget(connection,root,target);
 		TaskInventory.Item before=requireScript(taskList(target),item);
@@ -1585,7 +1607,7 @@ public class Prims extends Handler {
 		TaskInventory.Item observed=null;
 		try {
 			if (!migrationPrivate) {
-				beforeMetadata=stoppedExperience(connection,target,item,confirmUnbound);
+				beforeMetadata=stoppedExperience(connection,target,item,confirmUnbound,confirmExperienceAssignment);
 				experienceBefore=beforeMetadata.experience();
 				if (selectedExperience==null) { selectedExperience=experienceBefore; }
 				if (!selectedExperience.equals(Experience.ZERO)) { requireAuthorizedExperience(connection,selectedExperience); }
@@ -1605,7 +1627,8 @@ public class Prims extends Handler {
 			request.put("target",new LLSDString("mono")); request.put("is_script_running",new LLSDBoolean(false));
 			if (selectedExperience!=null) {
 				if (!selectedExperience.equals(Experience.ZERO)) { requireAuthorizedExperience(connection,selectedExperience); }
-				if (!migrationPrivate&&!experienceBefore.equals(stoppedExperience(connection,target,item,confirmUnbound).experience())) {
+				if (!migrationPrivate&&!Objects.equals(experienceBefore,
+					stoppedExperience(connection,target,item,confirmUnbound,confirmExperienceAssignment).experience())) {
 					throw new StoppedGuardFailure("Experience association changed before upload; no source sent");
 				}
 				request.put("experience",new LLSDUUID(new LLUUID(selectedExperience)));
@@ -1613,7 +1636,8 @@ public class Prims extends Handler {
 			MigrationCache presendCache=readOperation.get()==null?null:readOperation.get().migration;
 			checkMigrationBeforeWrite();
 			if (!migrationPrivate&&readOperation.get().migration!=presendCache) {
-				if (!experienceBefore.equals(stoppedExperience(connection,target,item,confirmUnbound).experience())) {
+				if (!Objects.equals(experienceBefore,
+					stoppedExperience(connection,target,item,confirmUnbound,confirmExperienceAssignment).experience())) {
 					throw new StoppedGuardFailure("Experience association changed during cold revalidation; no source sent");
 				}
 				if (!selectedExperience.equals(Experience.ZERO)) { requireAuthorizedExperience(connection,selectedExperience); }
@@ -1672,7 +1696,7 @@ public class Prims extends Handler {
 				"compiled-stopped-item-verified-asset-hidden",root,target,item,ScriptMigration.identity(before),ScriptMigration.identity(observed),asset,assetReadbackVerified,
 				"stopped",List.copyOf(limitations),null,
 				experienceBefore,selectedExperience,experienceObserved,!migrationPrivate&&"observed".equals(observedMetadata.category()),
-				null,confirmUnbound,beforeMetadata==null?null:beforeMetadata.category(),
+				null,confirmUnbound,confirmExperienceAssignment,beforeMetadata==null?null:beforeMetadata.category(),
 				observedMetadata==null?null:observedMetadata.category(),null));
 		} catch (IOException|RuntimeException failure) {
 			String runningState="unknown";
@@ -1686,6 +1710,7 @@ public class Prims extends Handler {
 					observed==null?null:ScriptMigration.identity(observed),asset,assetReadbackVerified,
 					runningState,uploadIdentityLimitations(scope,assetReadbackVerified),failure.getClass().getSimpleName(),
 					experienceBefore,selectedExperience,experienceObserved,false,stoppedFailureMessage(failure,phase),confirmUnbound,
+					confirmExperienceAssignment,
 					beforeMetadata==null?null:beforeMetadata.category(),observedMetadata==null?null:observedMetadata.category(),
 					readOperation.get()==null||readOperation.get().metrics==null?null:readOperation.get().metrics.snapshot()));
 		}
@@ -1713,6 +1738,10 @@ public class Prims extends Handler {
 		connected(connection); return id;
 	}
 	private Experience.MetadataObservation stoppedExperience(Connection connection,String target,String item,boolean confirmUnbound) throws IOException {
+		return stoppedExperience(connection,target,item,confirmUnbound,false);
+	}
+	private Experience.MetadataObservation stoppedExperience(Connection connection,String target,String item,boolean confirmUnbound,
+	                                                          boolean confirmExperienceAssignment) throws IOException {
 		Experience.MetadataObservation observed=null;
 		CAPS.MetadataDiagnostics diagnostics=null;
 		for (int attempt=0;attempt<3;attempt++) {
@@ -1746,6 +1775,10 @@ public class Prims extends Handler {
 		if (confirmUnbound&&observed!=null&&"metadata-response-missing".equals(observed.category())&&
 		    new CAPS.MetadataDiagnostics("complete","no-read-error-observed","undefined").equals(diagnostics)) {
 			return new Experience.MetadataObservation(Experience.ZERO,"confirmed-unbound-metadata-undefined");
+		}
+		if (confirmExperienceAssignment&&observed!=null&&"metadata-response-missing".equals(observed.category())&&
+		    new CAPS.MetadataDiagnostics("complete","no-read-error-observed","undefined").equals(diagnostics)) {
+			return observed;
 		}
 		throw new StoppedGuardFailure("Stopped upload Experience unavailable: "+(observed==null?"metadata-response-missing":observed.category())+
 			"; association unknown or unsupported for the selected mode");
@@ -4978,9 +5011,10 @@ public class Prims extends Handler {
 		@Param(name="execute",description="Explicit true to upload; otherwise preview") String execute,
 		@Param(name="confirmReplace",description="Explicit true replacement confirmation") String confirm,
 		@Param(name="experience",description="Optional authorized nonzero Experience UUID; omission preserves freshly observed association") String experience,
-		@Param(name="confirmUnbound",description="Explicit unbound mode: reject bound association; accept observed zero, empty map or fully read top-level undefined metadata") String confirmUnbound) throws IOException {
+		@Param(name="confirmUnbound",description="Explicit unbound mode: reject bound association; accept observed zero, empty map or fully read top-level undefined metadata") String confirmUnbound,
+		@Param(name="confirmExperienceAssignment",description="Explicitly assign the selected authorized Experience when prior metadata is exactly a complete undefined response") String confirmExperienceAssignment) throws IOException {
 		localFile(event); return uploadStoppedScript(root,target,item,Files.readString(Path.of(file)),flag(execute),flag(confirm),
-			experience==null||experience.isBlank()?null:experience,flag(confirmUnbound));
+			experience==null||experience.isBlank()?null:experience,flag(confirmUnbound),flag(confirmExperienceAssignment));
 	}
 	@CmdHelp(description="Read-only original task script Experience association and fresh creator/contributor compile authorization; no source")
 	public String primExperiencePreflightCommand(CommandEvent event,

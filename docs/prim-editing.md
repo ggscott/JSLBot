@@ -963,6 +963,7 @@ For an **existing Modify script** on the standalone copy, use the additional mig
 primScriptUploadStopped root <standalone-root-UUID> target <exact-containing-prim-UUID> item <exact-task-script-UUID> file "C:\hud\State.upload.lsl"
 primScriptUploadStopped root <standalone-root-UUID> target <exact-containing-prim-UUID> item <exact-task-script-UUID> file "C:\hud\State.upload.lsl" execute true confirmReplace true
 primScriptUploadStopped root <standalone-root-UUID> target <standalone-root-UUID> item <exact-task-script-UUID> file "C:\hud\HUD.upload.lsl" experience <authorized-experience-UUID> execute true confirmReplace true
+primScriptUploadStopped root <standalone-root-UUID> target <standalone-root-UUID> item <exact-task-script-UUID> file "C:\hud\Layout.upload.lsl" experience <authorized-experience-UUID> confirmExperienceAssignment true execute true confirmReplace true
 primScriptUploadStopped root <standalone-root-UUID> target <standalone-root-UUID> item <exact-unbound-script-UUID> file "C:\hud\Layout.upload.lsl" confirmUnbound true execute true confirmReplace true
 ```
 
@@ -975,6 +976,20 @@ preserves it. Any nonzero association requires fresh creator/contributor
 authorization; changed/unknown pre-send metadata or mismatched postcompile
 `GetMetadata` refuses success. Receipts include requested, before and observed
 Experience plus `experienceVerified`. Explicit zero is not a clearing shortcut.
+
+When the pre-upload association is not independently observable, an explicit
+nonzero `experience` may be assigned only with
+`confirmExperienceAssignment true`. This opt-in accepts only a fully read
+top-level `<undef/>` response with diagnostics `complete`,
+`no-read-error-observed`, and `undefined`; the prior association remains
+`null`/unknown in the receipt, never inferred as zero. The selected Experience
+must still appear in the fresh authorized creator/contributor list, and the
+postcompile metadata must positively report that exact nonzero UUID.
+No-values/empty, non-map, multiple-value, malformed, error, interrupted,
+transport, or read-error responses remain refusals. The flag requires an
+explicit Experience and cannot be combined with `confirmUnbound`. Without the
+flag, the existing unknown-association refusal is unchanged.
+
 Successful empty `GetMetadata` maps are retried at most twice (three reads total,
 100 ms between reads); requests, retries and all other failures remain bounded.
 Transport, malformed, error, invalid or nonempty field-missing responses

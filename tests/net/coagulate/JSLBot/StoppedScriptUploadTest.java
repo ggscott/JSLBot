@@ -171,6 +171,78 @@ class StoppedScriptUploadTest {
 			assertEquals(3,s.metadataReads); assertEquals(1,s.uploads); noStartupPackets(s);
 		}
 	}
+	@Test void explicitExperienceAssignmentOptInAllowsOnlyUndefinedPriorMetadataAndNeedsPositiveReadback() throws Exception {
+		var server=com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1",0),0);
+		var body=new java.util.concurrent.atomic.AtomicReference<>("<llsd><undef/></llsd>");
+		server.createContext("/metadata",exchange->{
+			exchange.getRequestBody().readAllBytes(); byte[] bytes=body.get().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+			exchange.sendResponseHeaders(200,bytes.length); exchange.getResponseBody().write(bytes); exchange.close();
+		});
+		server.start();
+		try {
+			String url="http://127.0.0.1:"+server.getAddress().getPort()+"/metadata";
+			Service noConsent=fixture(); metadataEndpoint(noConsent,url);
+			var refused=recovery(assertThrows(IOException.class,()->noConsent.uploadStoppedScript(ROOT,ROOT,ITEM,SOURCE,
+				true,true,ExperienceTest.EXP,false)));
+			assertEquals("experience-preflight",refused.phase()); assertFalse(refused.confirmExperienceAssignment());
+			assertEquals(0,noConsent.uploads); noStartupPackets(noConsent);
+
+			Service unauthorized=fixture(); unauthorized.denyExperience=true; metadataEndpoint(unauthorized,url);
+			var unauthorizedFailure=recovery(assertThrows(IOException.class,()->unauthorized.uploadStoppedScript(ROOT,ROOT,ITEM,SOURCE,
+				true,true,ExperienceTest.EXP,false,true)));
+			assertEquals("experience-preflight",unauthorizedFailure.phase());
+			assertEquals("metadata-response-missing",unauthorizedFailure.experienceBeforeObservation());
+			assertEquals(0,unauthorized.uploads); noStartupPackets(unauthorized);
+
+			Service accepted=fixture(); metadataEndpoint(accepted,url);
+			accepted.uploadHook=()->body.set(new LLSD(ExperienceTest.association(ExperienceTest.EXP)).toXML()
+				.replaceAll(">\\s+<","><"));
+			var preview=accepted.uploadStoppedScript(ROOT,ROOT,ITEM,SOURCE,false,true,ExperienceTest.EXP,false,true);
+			assertTrue(preview.contains("confirmExperienceAssignment=true"));
+			assertTrue(accepted.sent.isEmpty()); assertEquals(0,accepted.metadataReads);
+			var result=Layout.JSON.fromJson(accepted.uploadStoppedScript(ROOT,ROOT,ITEM,SOURCE,true,true,
+				ExperienceTest.EXP,false,true),Prims.StoppedUploadRecovery.class);
+			assertNull(result.experienceBefore());
+			assertEquals("metadata-response-missing",result.experienceBeforeObservation());
+			assertEquals(Reindex.id(ExperienceTest.EXP),result.experienceRequested());
+			assertEquals(Reindex.id(ExperienceTest.EXP),result.experienceObserved());
+			assertEquals("observed",result.experienceReadbackObservation());
+			assertTrue(result.experienceVerified()); assertTrue(result.confirmExperienceAssignment());
+			assertFalse(result.confirmUnbound()); assertEquals(new LLUUID(ExperienceTest.EXP),
+				((LLSDUUID)accepted.request.get("experience")).toLLUUID());
+			assertEquals(1,accepted.uploads); assertFalse(accepted.running); noStartupPackets(accepted);
+		} finally { server.stop(0); }
+	}
+	@Test void explicitExperienceAssignmentStillRejectsOtherUnknownMetadataAndUnverifiedReadback() throws Exception {
+		var server=com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1",0),0);
+		var body=new java.util.concurrent.atomic.AtomicReference<>("<llsd/>");
+		server.createContext("/metadata",exchange->{
+			exchange.getRequestBody().readAllBytes(); byte[] bytes=body.get().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+			exchange.sendResponseHeaders(200,bytes.length); exchange.getResponseBody().write(bytes); exchange.close();
+		});
+		server.start();
+		try {
+			String url="http://127.0.0.1:"+server.getAddress().getPort()+"/metadata";
+			for (String invalid:new String[]{"<llsd/>","<llsd><array/></llsd>","<llsd><undef/><undef/></llsd>",
+					"<llsd><map><key>error</key><string>private</string></map></llsd>","<llsd><map>"}) {
+				body.set(invalid);
+				Service refused=fixture(); metadataEndpoint(refused,url);
+				var failure=recovery(assertThrows(IOException.class,()->refused.uploadStoppedScript(ROOT,ROOT,ITEM,SOURCE,
+					true,true,ExperienceTest.EXP,false,true)));
+				assertEquals("experience-preflight",failure.phase()); assertEquals(0,refused.uploads); noStartupPackets(refused);
+			}
+			for (String after:new String[]{"<llsd/>","<llsd><undef/></llsd>",
+					new LLSD(ExperienceTest.association(ROOT)).toXML().replaceAll(">\\s+<","><")}) {
+				body.set("<llsd><undef/></llsd>");
+				Service refused=fixture(); metadataEndpoint(refused,url);
+				refused.uploadHook=()->body.set(after);
+				var failure=recovery(assertThrows(IOException.class,()->refused.uploadStoppedScript(ROOT,ROOT,ITEM,SOURCE,
+					true,true,ExperienceTest.EXP,false,true)));
+				assertEquals("experience-readback",failure.phase()); assertFalse(failure.experienceVerified());
+				assertTrue(failure.confirmExperienceAssignment()); assertEquals(1,refused.uploads); noStartupPackets(refused);
+			}
+		} finally { server.stop(0); }
+	}
 	@Test void unknownUnauthorizedOrIncorrectExperienceCannotBecomeAConfirmedCompile() throws Exception {
 		for (int scenario=0;scenario<3;scenario++) {
 			Service s=fixture(); s.association=ExperienceTest.EXP;
@@ -257,7 +329,7 @@ class StoppedScriptUploadTest {
 		server.setSoTimeout(5000);
 		var executor=java.util.concurrent.Executors.newSingleThreadExecutor();
 		var handler=executor.submit(()->{
-			for (int i=0;i<2;i++) {
+			for (int i=0;i<3;i++) {
 				try (var socket=server.accept()) {
 					socket.setSoTimeout(5000); var input=socket.getInputStream();
 					var header=new java.io.ByteArrayOutputStream(); int b;
@@ -289,6 +361,12 @@ class StoppedScriptUploadTest {
 			}
 			var failure=recovery(assertThrows(IOException.class,()->service.uploadStoppedScript(ROOT,ROOT,ITEM,SOURCE,true,true,null,true)));
 			assertEquals("experience-preflight",failure.phase()); assertEquals(0,service.uploads); noStartupPackets(service);
+			Service assignment=fixture(); metadataEndpoint(assignment,"http://127.0.0.1:"+server.getLocalPort()+"/metadata");
+			var assignmentFailure=recovery(assertThrows(IOException.class,()->assignment.uploadStoppedScript(ROOT,ROOT,ITEM,SOURCE,
+				true,true,ExperienceTest.EXP,false,true)));
+			assertEquals("experience-preflight",assignmentFailure.phase());
+			assertTrue(assignmentFailure.confirmExperienceAssignment()); assertEquals(0,assignment.uploads);
+			noStartupPackets(assignment);
 			handler.get(5,java.util.concurrent.TimeUnit.SECONDS);
 		} finally { server.close(); executor.shutdownNow(); }
 	}
