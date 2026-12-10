@@ -26,7 +26,9 @@ public final class SeatAnimations {
 	private final Regional region;
 	private Map<Playback,Set<LLUUID>> playing=new LinkedHashMap<>();
 	private final Set<Playback> stopRequested=new HashSet<>();
-	private final Map<Integer,LLUUID> attachments=new HashMap<>();
+	private record Attachment(LLUUID root,String item,boolean geometry) {}
+	private final Map<Integer,Attachment> attachments=new HashMap<>();
+	private long attachmentsChangedAt;
 	private int avatarLocalId;
 	private long activityRevision;
 	private Integer parent;
@@ -85,12 +87,21 @@ public final class SeatAnimations {
 	synchronized Activity activity() {
 		return new Activity(hasOwnAvatar(),received,playing.size(),attachments.size(),activityRevision);
 	}
+	synchronized boolean attachmentsSettled(long now,long quietNanos) {
+		return hasOwnAvatar()&&now-attachmentsChangedAt>=quietNanos&&attachments.values().stream().allMatch(Attachment::geometry);
+	}
+	synchronized Set<String> wornItems() {
+		Set<String> items=new HashSet<>();
+		for (Attachment root:attachments.values()) { if (root.item!=null) { items.add(root.item); } }
+		return items;
+	}
 
 	public synchronized void observeObject(ObjectData object) {
 		int local=object.id.value;
 		if (object.agent&&object.fullid.equals(region.circuit().bot().getUUID())) {
 			if (local!=avatarLocalId) {
 				avatarLocalId=local;
+				attachmentsChangedAt=System.nanoTime();
 				activityRevision++;
 				attachments.clear();
 				// Login object updates can deliver attachment roots before their wearer.
@@ -109,9 +120,16 @@ public final class SeatAnimations {
 	private void trackAttachment(ObjectData object) {
 		int local=object.id.value;
 		if (!object.agent&&object.fullid!=null&&object.parentid!=null&&object.parentid.value==avatarLocalId) {
-			LLUUID previous=attachments.put(local,object.fullid);
-			if (previous==null||!previous.equals(object.fullid)) { activityRevision++; }
-		} else if (attachments.remove(local)!=null) { activityRevision++; }
+			String item=object.attachmentItemId;
+			if (item!=null&&item.equalsIgnoreCase(object.fullid.toUUIDString())) { item=null; }
+			Attachment next=new Attachment(object.fullid,item==null?null:item.toUpperCase(Locale.ROOT),object.primState!=null);
+			Attachment previous=attachments.put(local,next);
+			if (!next.equals(previous)) { attachmentsChangedAt=System.nanoTime(); }
+			if (previous==null||!previous.root.equals(next.root)) { activityRevision++; }
+		} else { removeAttachment(local); }
+	}
+	private void removeAttachment(int local) {
+		if (attachments.remove(local)!=null) { attachmentsChangedAt=System.nanoTime(); activityRevision++; }
 	}
 
 	private void forgetAvatar() {
@@ -134,7 +152,7 @@ public final class SeatAnimations {
 		}
 		for (var obj:removed) {
 			if (avatarLocalId!=0&&obj.vid.value==avatarLocalId) { forgetAvatar(); }
-			else if (attachments.remove(obj.vid.value)!=null) { activityRevision++; }
+			else { removeAttachment(obj.vid.value); }
 		}
 	}
 

@@ -39,7 +39,6 @@ public class Objects extends Handler {
 			od.clickaction=obj.vclickaction;
 			od.parentid=obj.vparentid;
 			od.agent=(obj.vpcode.value&255)==47;
-			event.region().animations().observeObject(od);
 			od.updateOwner=obj.vownerid;
 			try {
 				od.attachmentItemId=net.coagulate.JSLBot.Prims.InventoryHandoff.attachmentItem(
@@ -60,6 +59,7 @@ public class Objects extends Handler {
 				od.primError=e.getMessage();
 				log.log(java.util.logging.Level.WARNING,"Cannot decode complete prim "+obj.vid.value,e);
 			}
+			event.region().animations().observeObject(od);
 			//if (od.name!=null) { System.out.println("Updating object "+od.name); } else { System.out.println("Updating who knows what"); }
 			//System.out.println(obj.vnamevalue.toString());
 			if (!od.requested) {
@@ -263,6 +263,7 @@ public class Objects extends Handler {
 						ObjectData object=region.getObject(id);
 						object.primState=null; object.extraParams=null; object.noExtraParams=false;
 						object.completePrimAt=0; object.primError=e.getMessage();
+						if (object.fullid!=null&&object.parentid!=null) { region.animations().observeObject(object); }
 					}
 				}
 				log.log(java.util.logging.Level.WARNING,"Cannot decode compressed prim",e);

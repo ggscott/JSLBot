@@ -1,6 +1,7 @@
 package net.coagulate.JSLBot;
 
 import net.coagulate.JSLBot.Packets.Message;
+import net.coagulate.JSLBot.Handlers.Inventory;
 import net.coagulate.JSLBot.Packets.Messages.*;
 import net.coagulate.JSLBot.Packets.Packet;
 import net.coagulate.JSLBot.Packets.Types.*;
@@ -69,7 +70,8 @@ public class JSLBot extends Thread {
 	private static final class HomeSeat {
 		final Circuit circuit;
 		final String uuid;
-		final long start=System.nanoTime();
+		long start=System.nanoTime();
+		Set<String> requestedAttachments=Set.of();
 		long revision=-1,quietSince;
 		HomeSeat(Circuit circuit,String uuid) { this.circuit=circuit; this.uuid=uuid; }
 	}
@@ -77,6 +79,8 @@ public class JSLBot extends Thread {
 	@Nullable private volatile HomeSeat pendingHomeSeat;
 	private static final int HOME_SEAT_HANDSHAKE_MILLIS=15000;
 	private final int homeSeatQuietMillis,homeSeatMaxWaitMillis;
+	private final boolean reconcileLoginAttachments;
+	@Nullable private volatile LoginAttachments loginAttachments;
 	private           float   x;
 	private           float   y;
 	private           float   z;
@@ -93,6 +97,11 @@ public class JSLBot extends Thread {
 	 */
 	
 	public JSLBot(@Nonnull final Configuration conf) {
+		String reconcile=conf.get("reconcileLoginAttachments","true");
+		if (!reconcile.equalsIgnoreCase("true")&&!reconcile.equalsIgnoreCase("false")) {
+			throw new IllegalArgumentException("reconcileLoginAttachments must be true or false");
+		}
+		reconcileLoginAttachments=Boolean.parseBoolean(reconcile);
 		homeSeatQuietMillis=Integer.parseInt(conf.get("homeSeatQuietMillis","5000"));
 		homeSeatMaxWaitMillis=Integer.parseInt(conf.get("homeSeatMaxWaitMillis","30000"));
 		if (homeSeatQuietMillis<1||homeSeatMaxWaitMillis<homeSeatQuietMillis||homeSeatMaxWaitMillis>300000) {
@@ -542,6 +551,7 @@ public class JSLBot extends Thread {
 	 */
 	public void setPrimaryCircuit(final Circuit c) {
 		synchronized(homeSeatLock) {
+			if (loginAttachments!=null&&c!=loginAttachments.circuit) { cancelLoginAttachments("left-login-region"); }
 			primary=c;
 		}
 	}
@@ -959,13 +969,34 @@ public class JSLBot extends Thread {
 		performLogin(firstname,lastname,password,loginlocation,loginuri);
 		if (!quit) {
 			brain.loggedIn();
+			beginLoginAttachments();
 			deferHomeSeat();
 		}
-		while (!quit) {
-			dispatchHomeSeat(System.nanoTime());
-			brain.think();
+		try {
+			while (!quit) {
+				dispatchDeferredActions(System.nanoTime());
+				brain.think();
+			}
+		} finally {
+			synchronized(homeSeatLock) { cancelLoginAttachments("disconnected"); }
 		}
 		log.warning("Bot exited: "+quitreason);
+	}
+	private void cancelLoginAttachments(String reason) {
+		if (loginAttachments!=null) { loginAttachments.skip(reason); loginAttachments=null; }
+	}
+	void beginLoginAttachments() {
+		if (!reconcileLoginAttachments) {
+			log.info("Login COF add-only: candidates=unknown, already-worn=unknown, requested=[], skipped=disabled"); return;
+		}
+		try {
+			getHandler("Objects");
+			synchronized(homeSeatLock) {
+				loginAttachments=new LoginAttachments(this,(Inventory)getHandler("Inventory"),homeSeatQuietMillis,homeSeatMaxWaitMillis);
+			}
+		} catch (IllegalArgumentException e) {
+			log.info("Login COF add-only: candidates=unknown, already-worn=unknown, requested=[], skipped=Objects-or-Inventory-handler-unavailable");
+		}
 	}
 	
 	@Nonnull
@@ -988,17 +1019,27 @@ public class JSLBot extends Thread {
 		synchronized(homeSeatLock) { pendingHomeSeat=null; }
 	}
 
-	void dispatchHomeSeat(long now) {
-		HomeSeat seat=pendingHomeSeat;
-		if (seat==null) { return; }
+	void dispatchDeferredActions(long now) {
+		if (loginAttachments==null&&pendingHomeSeat==null) { return; }
 		synchronized(homeSeatLock) {
-			if (pendingHomeSeat!=seat) { return; }
+			HomeSeat seat=pendingHomeSeat;
+			if (loginAttachments!=null) {
+				var requested=loginAttachments.poll(now);
+				if (requested!=null) {
+					if (!requested.isEmpty()&&seat!=null&&seat.circuit==loginAttachments.circuit) {
+						seat.start=now; seat.revision=-1; seat.requestedAttachments=requested;
+					}
+					loginAttachments=null;
+				}
+			}
+			if (seat==null) { return; }
 			boolean current=isPrimary(seat.circuit)&&!quitting();
 			boolean handshake=seat.circuit.handshakeComplete();
 			var activity=seat.circuit.regional().animations().activity();
 			long elapsed=TimeUnit.NANOSECONDS.toMillis(now-seat.start);
 			long quiet=0;
-			boolean observed=handshake&&activity.avatar()&&activity.animationSnapshot()&&activity.attachmentRoots()>0;
+			boolean addsObserved=seat.requestedAttachments.isEmpty()||seat.circuit.regional().animations().wornItems().containsAll(seat.requestedAttachments);
+			boolean observed=handshake&&activity.avatar()&&activity.animationSnapshot()&&activity.attachmentRoots()>0&&addsObserved;
 			if (observed) {
 				if (seat.revision!=activity.revision()) {
 					seat.quietSince=now;
@@ -1007,12 +1048,13 @@ public class JSLBot extends Thread {
 				quiet=TimeUnit.NANOSECONDS.toMillis(now-seat.quietSince);
 			} else { seat.revision=-1; }
 			boolean settled=observed&&quiet>=homeSeatQuietMillis;
+			if (current&&handshake&&loginAttachments!=null) { return; }
 			if (current&&!settled&&elapsed<homeSeatMaxWaitMillis&&(handshake||elapsed<HOME_SEAT_HANDSHAKE_MILLIS)) { return; }
 			pendingHomeSeat=null;
 			String readiness="after "+elapsed+" ms: region handshake="+handshake+", own avatar object="+activity.avatar()+
 				", animation snapshot="+activity.animationSnapshot()+", animations="+activity.animations()+
 				", attachment roots="+activity.attachmentRoots()+", quiet="+quiet+"/"+homeSeatQuietMillis+
-				" ms, max="+homeSeatMaxWaitMillis+" ms";
+				" ms, max="+homeSeatMaxWaitMillis+" ms"+(seat.requestedAttachments.isEmpty()?"":", requested attachments observed="+addsObserved);
 			if (!current||!handshake) {
 				log.warning("Home sit cancelled ("+(current?"handshake timeout":"left destination")+") "+readiness);
 				return;

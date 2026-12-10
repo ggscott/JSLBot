@@ -4,6 +4,9 @@ import net.coagulate.JSLBot.Packets.Message;
 import net.coagulate.JSLBot.Packets.Messages.*;
 import net.coagulate.JSLBot.Packets.Packet;
 import net.coagulate.JSLBot.Packets.Types.*;
+import net.coagulate.JSLBot.Handlers.Inventory;
+import net.coagulate.JSLBot.Prims.InventoryHandoff;
+import net.coagulate.JSLBot.Prims.PrimPackets;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -21,6 +24,7 @@ class SeatTest {
 	private final List<Packet> sent=new ArrayList<>();
 	private HudReadTest.OfflineBot bot;
 	private Circuit circuit;
+	private Inventory loginInventory;
 	private DatagramSocket socket;
 
 	@BeforeEach void setup() throws Exception {
@@ -38,7 +42,11 @@ class SeatTest {
 	private void configure(Configuration config) throws Exception {
 		config.put("handlers","CnC,Objects,Agent");
 		config.put("homeseat",chair.toUUIDString());
-		bot=new HudReadTest.OfflineBot(config);
+		bot=new HudReadTest.OfflineBot(config) {
+			@Override public Handler getHandler(String name) {
+				return name.equals("Inventory")&&loginInventory!=null?loginInventory:super.getHandler(name);
+			}
+		};
 		circuit=bot.region.circuit();
 		bot.setPrimaryCircuit(circuit);
 		bot.brain().prepare();
@@ -54,10 +62,14 @@ class SeatTest {
 		return new CommandEvent(bot,bot.region,name,Map.of(),null).execute();
 	}
 	private void object(int local,LLUUID uuid,int parent,boolean avatar) {
+		object(local,uuid,parent,avatar,null);
+	}
+	private void object(int local,LLUUID uuid,int parent,boolean avatar,String item) {
 		bot.region.getObject(local).requested=true;
 		var block=new ObjectUpdate_bObjectData();
 		block.vid=new U32(local); block.vfullid=uuid; block.vparentid=new U32(parent);
 		block.vpcode=new U8(avatar?47:9); block.vobjectdata.value=new byte[avatar?76:60];
+		if (item!=null) { block.vnamevalue=new Variable2("AttachItemID STRING RW SV "+item); }
 		ObjectUpdate update=new ObjectUpdate(); update.bobjectdata=List.of(block); event(update);
 	}
 	private void poseSnapshot(LLUUID sender,List<LLUUID> ids,List<LLUUID> sources,int sequence) {
@@ -79,7 +91,7 @@ class SeatTest {
 		sent.clear();
 	}
 	private void later() { poll(System.nanoTime(),31000); }
-	private void poll(long start,int millis) { bot.dispatchHomeSeat(start+TimeUnit.MILLISECONDS.toNanos(millis)); }
+	private void poll(long start,int millis) { bot.dispatchDeferredActions(start+TimeUnit.MILLISECONDS.toNanos(millis)); }
 	private LLUUID stopped(Packet packet) {
 		assertTrue(packet.getReliable());
 		var stop=assertInstanceOf(AgentAnimation.class,packet.message());
@@ -87,6 +99,65 @@ class SeatTest {
 		assertEquals(1,stop.banimationlist.size()); assertEquals(0,stop.banimationlist.get(0).vstartanim.value);
 		assertEquals(1,stop.bphysicalavatareventlist.size()); assertEquals(0,stop.bphysicalavatareventlist.get(0).vtypedata.value.length);
 		return stop.banimationlist.get(0).vanimid;
+	}
+
+	private java.util.concurrent.CountDownLatch loginPlan() {
+		var read=new java.util.concurrent.CountDownLatch(1);
+		loginInventory=new Inventory(bot,HudReadTest.config()) {
+			@Override public boolean downloadComplete() { return true; }
+			@Override public LoginAdds prepareLoginAdds(PrimPackets.Identity identity,Runnable guard) {
+				guard.run();
+				var item=InventoryHandoffTest.item(HudReadTest.WEARER,0);
+				var adds=new LoginAdds(Map.of(item.id(),InventoryHandoff.loginAdd(identity,item)),List.of());
+				read.countDown(); return adds;
+			}
+		};
+		return read;
+	}
+	private void pollUntilSent(long now) throws InterruptedException {
+		long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(3);
+		while (sent.isEmpty()&&System.nanoTime()<end) { bot.dispatchDeferredActions(now); Thread.sleep(2); }
+		assertFalse(sent.isEmpty());
+	}
+	@Test void loginAddPrecedesSitAndStartsAFreshQuietWindowOnlyAfterTheRequestedRootArrives() throws Exception {
+		var read=loginPlan(); bot.beginLoginAttachments(); bot.deferHomeSeat();
+		handshake(); object(2,bot.getUUID(),0,true); object(4,attachment,2,false); // Unmapped temporary root.
+		poseSnapshot(bot.getUUID(),List.of(STAND),List.of(),3);
+		long start=System.nanoTime(); poll(start,4700);
+		assertEquals(1,read.getCount()); assertTrue(sent.isEmpty());
+		poll(start,5100); assertTrue(read.await(3,TimeUnit.SECONDS));
+		pollUntilSent(start+TimeUnit.MILLISECONDS.toNanos(5200));
+		assertEquals(1,sent.size()); assertTrue(sent.get(0).getReliable());
+		var add=assertInstanceOf(RezMultipleAttachmentsFromInv.class,sent.get(0).message());
+		assertEquals(0,add.bheaderdata.vfirstdetachall.value); assertEquals(0x80,add.bobjectdata.get(0).vattachmentpt.value&255);
+		assertEquals(new LLUUID(InventoryHandoffTest.ITEM),add.bobjectdata.get(0).vitemid);
+		poll(start,13000); assertEquals(1,sent.size(),"No early sit before the requested target is observed");
+		object(5,LLUUID.random(),2,false,InventoryHandoffTest.ITEM);
+		poll(start,14000); poll(start,18999); assertEquals(1,sent.size());
+		poll(start,19000); later(); assertEquals(2,sent.size()); assertInstanceOf(AgentRequestSit.class,sent.get(1).message());
+	}
+	@Test void lateServerRezWinsBeforeSendAndOptOutRunsNoInventoryRead() throws Exception {
+		var read=loginPlan(); bot.beginLoginAttachments(); bot.deferHomeSeat();
+		handshake(); object(2,bot.getUUID(),0,true); poseSnapshot(bot.getUUID(),List.of(),List.of(),0);
+		long start=System.nanoTime(); poll(start,5100); assertTrue(read.await(3,TimeUnit.SECONDS));
+		object(4,attachment,2,false,InventoryHandoffTest.ITEM);
+		poll(start,5300); pollUntilSent(start+TimeUnit.MILLISECONDS.toNanos(11000));
+		assertEquals(1,sent.size()); assertInstanceOf(AgentRequestSit.class,sent.get(0).message());
+		var cfg=HudReadTest.config(); cfg.put("reconcileLoginAttachments","false"); configure(cfg);
+		read=loginPlan(); bot.beginLoginAttachments(); handshake(); object(2,bot.getUUID(),0,true);
+		poll(System.nanoTime(),6000); later(); assertEquals(1,read.getCount()); assertTrue(sent.isEmpty());
+	}
+
+	@Test void loginWithoutSeatCanAddButNeverUsesAnExpiredOrDepartedCircuit() throws Exception {
+		var read=loginPlan(); bot.beginLoginAttachments(); handshake(); object(2,bot.getUUID(),0,true);
+		long now=System.nanoTime(); poll(now,5100); assertTrue(read.await(3,TimeUnit.SECONDS));
+		bot.setPrimaryCircuit(new Circuit(bot,"127.0.0.1",0,2L,null)); bot.setPrimaryCircuit(circuit);
+		poll(now,6000); assertTrue(sent.isEmpty());
+		read=loginPlan(); bot.beginLoginAttachments(); now=System.nanoTime(); poll(now,5100); assertTrue(read.await(3,TimeUnit.SECONDS));
+		poll(now,31000); assertTrue(sent.isEmpty());
+		read=loginPlan(); bot.beginLoginAttachments(); now=System.nanoTime(); poll(now,5100); assertTrue(read.await(3,TimeUnit.SECONDS));
+		pollUntilSent(now+TimeUnit.MILLISECONDS.toNanos(5200)); later();
+		assertEquals(1,sent.size()); assertInstanceOf(RezMultipleAttachmentsFromInv.class,sent.get(0).message());
 	}
 
 	@Test void standStopsOnlyUnambiguousSeatSourcesAndDoesNotInventAnimationState() {
@@ -135,7 +206,7 @@ class SeatTest {
 		object(4,attachment,2,false); // Sent before its wearer.
 		object(2,bot.getUUID(),0,true);
 		poseSnapshot(bot.getUUID(),List.of(STAND),List.of(),3);
-		bot.dispatchHomeSeat(System.nanoTime());
+		bot.dispatchDeferredActions(System.nanoTime());
 		assertTrue(sent.isEmpty());
 		handshake(); long start=System.nanoTime(); poll(start,0);
 		object(4,attachment,2,false); // Duplicate update.

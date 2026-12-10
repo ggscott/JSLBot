@@ -8,12 +8,15 @@ import net.coagulate.JSLBot.JSLBot.CmdHelp;
 import net.coagulate.JSLBot.LLSD.*;
 import net.coagulate.JSLBot.Packets.Messages.ImprovedInstantMessage;
 import net.coagulate.JSLBot.Packets.Messages.BulkUpdateInventory;
+import net.coagulate.JSLBot.Packets.Messages.RezMultipleAttachmentsFromInv;
 import net.coagulate.JSLBot.Packets.Messages.UpdateCreateInventoryItem;
 import net.coagulate.JSLBot.Packets.Block;
 import net.coagulate.JSLBot.UDPEvent;
 import net.coagulate.JSLBot.XMLEvent;
 import net.coagulate.JSLBot.Regional;
 import net.coagulate.JSLBot.Prims.TaskInventory;
+import net.coagulate.JSLBot.Prims.InventoryHandoff;
+import net.coagulate.JSLBot.Prims.PrimPackets;
 import net.coagulate.JSLBot.Packets.Types.*;
 
 import javax.annotation.Nonnull;
@@ -618,9 +621,37 @@ public class Inventory extends Handler implements Runnable {
 	}
 	record OutfitEntry(String link,String target,String linkName,String targetName,String resolution) {}
 	record Outfit(String folder,Integer version,long observedAtMillis,List<OutfitEntry> entries) {}
-	private record OutfitTarget(int type,String name,String status) {}
+	private record OutfitTarget(int type,String name,String status,LLSDMap data) {
+		OutfitTarget(String failure) { this(-1,null,failure,null); }
+	}
+
+	public boolean downloadComplete() { return inventorycomplete; }
+	public record LoginAdds(Map<String,RezMultipleAttachmentsFromInv> adds,List<String> skipped) {}
+	public LoginAdds prepareLoginAdds(PrimPackets.Identity identity,Runnable checkConnection) throws IOException {
+		Map<String,LLSDMap> targets=new HashMap<>();
+		var outfit=readCurrentOutfit(checkConnection,targets);
+		Map<String,RezMultipleAttachmentsFromInv> adds=new LinkedHashMap<>();
+		Set<String> seen=new HashSet<>();
+		List<String> skipped=new ArrayList<>();
+		for (var entry:outfit.entries()) {
+			if (entry.link()==null||!entry.resolution().equals("resolved")) {
+				skipped.add((entry.link()==null?entry.target():entry.link())+":"+entry.resolution()); continue;
+			}
+			if (!seen.add(entry.target())) { continue; }
+			try {
+				var item=metadataItem(targets.get(entry.target()),false);
+				if (!item.id().equalsIgnoreCase(entry.target())) { throw new IOException("Target changed"); }
+				adds.put(entry.target(),InventoryHandoff.loginAdd(identity,item));
+			} catch (IOException|IllegalArgumentException e) { skipped.add(entry.target()+":invalid-or-unavailable-object"); }
+		}
+		checkConnection.run();
+		return new LoginAdds(Collections.unmodifiableMap(adds),List.copyOf(skipped));
+	}
 
 	Outfit readCurrentOutfit(Runnable checkConnection) throws IOException {
+		return readCurrentOutfit(checkConnection,null);
+	}
+	private Outfit readCurrentOutfit(Runnable checkConnection,Map<String,LLSDMap> objectTargets) throws IOException {
 		checkConnection.run();
 		InventoryCategory cof=currentOutfitFolder();
 		LLSDMap response;
@@ -681,6 +712,7 @@ public class Inventory extends Handler implements Runnable {
 			};
 			if (status!=null) {
 				entries.add(new OutfitEntry(id,target,name.toString(),resolved.name(),status));
+				if (objectTargets!=null&&resolved.type()==6) { objectTargets.put(target,resolved.data()); }
 			}
 		}
 		checkConnection.run();
@@ -689,17 +721,17 @@ public class Inventory extends Handler implements Runnable {
 		return new Outfit(cof.id.toUUIDString(),version,observedAt,List.copyOf(entries));
 	}
 	private OutfitTarget resolveOutfitTarget(LLUUID id,LLSDMap included,long deadline) throws IOException {
-		if (id.equals(new LLUUID())) { return new OutfitTarget(-1,null,"missing-target-id"); }
+		if (id.equals(new LLUUID())) { return new OutfitTarget("missing-target-id"); }
 		if (included!=null) {
 			if (!(included.get("name") instanceof LLSDString label)) { throw new IOException("Missing bundled target name"); }
-			return new OutfitTarget(integer(included,"type"),label.toString(),"resolved");
+			return new OutfitTarget(integer(included,"type"),label.toString(),"resolved",included);
 		}
-		if (System.nanoTime()-deadline>=0) { return new OutfitTarget(-1,null,"target-read-budget-expired"); }
+		if (System.nanoTime()-deadline>=0) { return new OutfitTarget("target-read-budget-expired"); }
 		try {
 			InventoryItem exact=refreshInventoryItem(id);
-			return new OutfitTarget(exact.type,exact.name,"resolved");
-		} catch (ItemUnavailableException e) { return new OutfitTarget(-1,null,"target-unavailable"); }
-		catch (IOException e) { return new OutfitTarget(-1,null,"target-read-unverified"); }
+			return new OutfitTarget(exact.type,exact.name,"resolved",exact.metadata);
+		} catch (ItemUnavailableException e) { return new OutfitTarget("target-unavailable"); }
+		catch (IOException e) { return new OutfitTarget("target-read-unverified"); }
 	}
 	/** Resolve only the authenticated agent's system Trash. Reject stale or already trashed sources. */
 	LLUUID trashDestination(InventoryItem source) {
@@ -982,15 +1014,18 @@ public class Inventory extends Handler implements Runnable {
 		}
 	}
 	private static TaskInventory.Item metadataItem(LLSDMap data) throws IOException {
+		return metadataItem(data,true);
+	}
+	private static TaskInventory.Item metadataItem(LLSDMap data,boolean requireGroupFlag) throws IOException {
 		if (!(data.get("permissions") instanceof LLSDMap p)||!(data.get("sale_info") instanceof LLSDMap sale)||
-		    !(p.get("is_owner_group") instanceof LLSDBoolean groupOwned)||
+		    ((requireGroupFlag||p.get("is_owner_group")!=null)&&!(p.get("is_owner_group") instanceof LLSDBoolean))||
 		    !(data.get("name") instanceof LLSDString name)||!(data.get("desc") instanceof LLSDString description)) {
 			throw new IOException("Inventory update permissions/sale/labels unavailable");
 		}
 		return new TaskInventory.Item(new LLUUID(primUUID(data,"item_id")).toUUIDString(),new LLUUID(primUUID(data,"parent_id")).toUUIDString(),
 			new LLUUID(primUUID(data,"asset_id")).toUUIDString(),
 			primUUID(p,"creator_id"),primUUID(p,"owner_id"),primUUID(p,"group_id"),integer(p,"base_mask"),integer(p,"owner_mask"),
-			integer(p,"group_mask"),integer(p,"everyone_mask"),integer(p,"next_owner_mask"),groupOwned.get(),
+			integer(p,"group_mask"),integer(p,"everyone_mask"),integer(p,"next_owner_mask"),p.get("is_owner_group") instanceof LLSDBoolean g&&g.get(),
 			integer(data,"type"),integer(data,"inv_type"),integer(data,"flags"),integer(sale,"sale_type"),integer(sale,"sale_price"),
 			name.toString(),description.toString(),integer(data,"created_at"));
 	}

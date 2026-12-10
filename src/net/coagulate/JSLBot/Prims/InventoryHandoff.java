@@ -168,4 +168,19 @@ public final class InventoryHandoff {
 		var data=new ObjectDetach_bObjectData(); data.vobjectlocalid=new U32(localId); packet.bobjectdata=List.of(data);
 		return packet;
 	}
+
+	/** One independent compound per add, including when labels approach the wire string limit. */
+	public static RezMultipleAttachmentsFromInv loginAdd(PrimPackets.Identity identity,TaskInventory.Item item) {
+		if (item.groupOwned()||!item.owner().equalsIgnoreCase(identity.agent())||item.type()!=6||
+		    (item.inventoryType()!=6&&item.inventoryType()!=17)) { throw new IllegalArgumentException("Expected agent-owned object item"); }
+		var packet=new RezMultipleAttachmentsFromInv();
+		packet.bagentdata.vagentid=new LLUUID(identity.agent()); packet.bagentdata.vsessionid=new LLUUID(identity.session());
+		packet.bheaderdata.vcompoundmsgid=LLUUID.random(); packet.bheaderdata.vtotalobjects=new U8(1);
+		packet.bheaderdata.vfirstdetachall.value=0;
+		var d=new RezMultipleAttachmentsFromInv_bObjectData();
+		d.vitemid=new LLUUID(id(item.id())); d.vownerid=new LLUUID(item.owner()); d.vattachmentpt=new U8(0x80);
+		d.vitemflags=new U32(item.flags()); d.vgroupmask=new U32(item.groupMask()); d.veveryonemask=new U32(item.everyoneMask());
+		d.vnextownermask=new U32(item.nextOwnerMask()); d.vname=PrimPackets.text(item.name()); d.vdescription=PrimPackets.text(item.description());
+		packet.bobjectdata=List.of(d); return packet;
+	}
 }

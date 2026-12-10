@@ -125,4 +125,21 @@ class OutfitInspectTest {
 			f.store.items=bad; assertThrows(IOException.class,()->f.store.refreshPrimItem(id));
 		}
 	}
+	@Test void loginAddsOnlyResolvedOwnedObjectLinksOnceWithoutRequiringModifyCopyOrAnEmptyPoint() throws Exception {
+		var f=new Fixture(cof(COF,OWNER));
+		var target=item(ITEM); target.put("inv_type",new LLSDInteger(17));
+		var perms=(LLSDMap)target.get("permissions"); perms.put("owner_mask",new LLSDInteger(0));
+		String direct=LLUUID.random().toUUIDString(),group=LLUUID.random().toUUIDString(),missing=LLUUID.random().toUUIDString();
+		var nonlink=item(direct); nonlink.put("parent_id",new LLSDString(COF));
+		var groupItem=item(group); ((LLSDMap)groupItem.get("permissions")).put("is_owner_group",new LLSDBoolean(true));
+		f.store.folder=folderReply(COF,List.of(link(LINK,ITEM),link(LINK2,ITEM),target,nonlink,
+			link(LLUUID.random().toUUIDString(),group),groupItem,link(LLUUID.random().toUUIDString(),missing)),List.of());
+		var plan=f.store.prepareLoginAdds(new net.coagulate.JSLBot.Prims.PrimPackets.Identity(OWNER,OTHER),()->{});
+		assertEquals(Set.of(new LLUUID(ITEM).toUUIDString()),plan.adds().keySet()); assertEquals(3,plan.skipped().size());
+		var p=plan.adds().values().iterator().next();
+		assertEquals(1,p.bheaderdata.vtotalobjects.value); assertEquals(0,p.bheaderdata.vfirstdetachall.value);
+		assertNotEquals(new LLUUID(),p.bheaderdata.vcompoundmsgid); assertEquals(1,p.bobjectdata.size());
+		var row=p.bobjectdata.get(0); assertEquals(0x80,row.vattachmentpt.value&255);
+		assertEquals(new LLUUID(ITEM),row.vitemid); assertEquals(new LLUUID(OWNER),row.vownerid); assertNull(f.bot.sent);
+	}
 }
