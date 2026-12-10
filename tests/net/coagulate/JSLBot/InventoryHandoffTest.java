@@ -65,6 +65,8 @@ class InventoryHandoffTest {
 		final List<Message> sent=new ArrayList<>();
 		boolean attachReply=true,detachReply=true,missingItemMapping,removeOriginal,changeSession;
 		int resultPoint=37;
+		int ownerMask=0xe000,skipPropertiesAt=-1,skipGeometryAt=-1;
+		String privateMetadata="";
 		Service(Bot bot,Configuration config) { super(bot,config); client=bot; }
 		void root(String uuid,int local,int point,String owner,String item) {
 			var object=client.region.getObject(local); object.requested=true;
@@ -72,7 +74,7 @@ class InventoryHandoffTest {
 			data.vid=new U32(local); data.vfullid=new LLUUID(uuid); data.vpcode=new U8(9); data.vparentid=new U32(7);
 			data.vstate=new U8(((point&15)<<4)|((point&0xf0)>>4)); data.vownerid=new LLUUID(owner);
 			data.vscale=new LLVector3(1,1,1); data.vobjectdata.value=new byte[60];
-			data.vnamevalue=new Variable2(item==null?"":"AttachItemID STRING RW SV "+item);
+			data.vnamevalue=new Variable2((item==null?"":"AttachItemID STRING RW SV "+item)+"\n"+privateMetadata);
 			var packet=new ObjectUpdate(); packet.bobjectdata=List.of(data);
 			objects().objectUpdateUDPImmediate(new UDPEvent(client,client.region,packet,"ObjectUpdate"));
 		}
@@ -81,6 +83,7 @@ class InventoryHandoffTest {
 			sent.add(message);
 			if (message instanceof RequestMultipleObjects request) {
 				for (var d:request.bobjectdata) {
+					if (d.vid.value==skipGeometryAt) { continue; }
 					ObjectData o=region.getObject(d.vid.value);
 					root(o.fullid.toUUIDString(),o.id.value,(o.primState.attachmentState()&15)*16+(o.primState.attachmentState()>>4),
 						o.updateOwner.toUUIDString(),o.attachmentItemId);
@@ -88,9 +91,11 @@ class InventoryHandoffTest {
 			}
 			if (message instanceof ObjectSelect select) {
 				for (var d:select.bobjectdata) {
+					if (d.vobjectlocalid.value==skipPropertiesAt) { continue; }
 					ObjectData o=region.getObject(d.vobjectlocalid.value);
 					var p=new ObjectProperties_bObjectData(); p.vobjectid=o.fullid; p.vownerid=o.updateOwner;
-					p.vownermask=new U32(0xe000); p.vname=new Variable1(o.id.value==42?"LSCS":"HUD copy");
+					p.vownermask=new U32(ownerMask); p.vname=new Variable1(o.id.value==42?"LSCS":"HUD copy");
+					p.vdescription=new Variable1(privateMetadata);
 					var reply=new ObjectProperties(); reply.bobjectdata=List.of(p);
 					objects().objectPropertiesUDPImmediate(new UDPEvent(client,region,reply,"ObjectProperties"));
 				}
@@ -104,6 +109,10 @@ class InventoryHandoffTest {
 		}
 	}
 	record Fixture(Bot bot,Service service) {}
+	private static CommandEvent attachments(Fixture f) {
+		CommandEvent event=new CommandEvent(f.bot,f.bot.region,"attachments",Map.of(),null);
+		event.localConsole(true); return event;
+	}
 	static Fixture fixture() throws Exception {
 		LLCATruster.doNotUse(); Configuration config=HudReadTest.config(); config.put("handoffTimeoutMillis","500");
 		Bot bot=new Bot(config);
@@ -112,6 +121,65 @@ class InventoryHandoffTest {
 		ObjectData avatar=bot.region.getObject(7); avatar.agent=true; avatar.fullid=new LLUUID(HudReadTest.WEARER);
 		service.root(HudReadTest.ROOT,42,38,HudReadTest.OWNER,null);
 		return new Fixture(bot,service);
+	}
+	@Test void attachmentDiagnosticRefreshesOnlyDirectWornRootsAndOmitsPrivateFields() throws Exception {
+		Fixture f=fixture();
+		assertTrue(f.bot.brain().getCommands().contains("attachmentscommand"));
+		assertTrue(Prims.needsWorker("attachmentsCommand"));
+		f.service.ownerMask=0x2000; // No Modify; observation does not require it.
+		f.service.privateMetadata="Config STRING RW SV PRIVATE-HUD-SETTING";
+		f.service.root(COPY,-3,2,HudReadTest.WEARER,ITEM);
+		f.service.root(HudReadTest.ROOT,42,38,HudReadTest.OWNER,OFFER);
+		for (int[] other:List.of(new int[]{10,0},new int[]{11,10},new int[]{12,-3})) {
+			ObjectData o=f.bot.region.getObject(other[0]); o.fullid=LLUUID.random(); o.parentid=new U32(other[1]);
+			o.agent=other[0]==10;
+		}
+		String result=f.service.attachmentsCommand(attachments(f));
+		assertFalse(result.contains("PRIVATE-HUD-SETTING")); assertFalse(result.contains("STRING RW SV"));
+		var report=com.google.gson.JsonParser.parseString(result).getAsJsonObject();
+		assertTrue(report.get("complete").getAsBoolean()); assertTrue(report.get("observedAtMillis").getAsLong()>0);
+		var roots=report.getAsJsonArray("roots"); assertEquals(2,roots.size());
+		var skull=roots.get(0).getAsJsonObject(); var hud=roots.get(1).getAsJsonObject();
+		assertEquals(Set.of("rootUuid","localId","parentId","attachmentPoint","pointName","name","attachmentItemId",
+			"geometryFresh","propertiesFresh","issues"),skull.keySet());
+		assertEquals("Skull",skull.get("pointName").getAsString()); assertEquals(2,skull.get("attachmentPoint").getAsInt());
+		assertEquals(COPY,skull.get("rootUuid").getAsString()); assertEquals(Integer.toUnsignedLong(-3),skull.get("localId").getAsLong());
+		assertEquals(7,skull.get("parentId").getAsLong()); assertEquals("HUD copy",skull.get("name").getAsString());
+		assertEquals(ITEM.toLowerCase(Locale.ROOT),skull.get("attachmentItemId").getAsString());
+		assertTrue(skull.get("geometryFresh").getAsBoolean()); assertTrue(skull.get("propertiesFresh").getAsBoolean());
+		assertEquals(38,hud.get("attachmentPoint").getAsInt()); assertEquals(HudReadTest.ROOT,hud.get("rootUuid").getAsString());
+		assertTrue(f.service.sent.stream().allMatch(m->m instanceof RequestMultipleObjects||m instanceof ObjectSelect||m instanceof ObjectDeselect));
+		assertEquals(0,f.bot.inventory.queries);
+	}
+	@Test void attachmentDiagnosticReportsPartialReadbackAndNeverSubstitutesStaleOrRootIds() throws Exception {
+		Fixture f=fixture(); f.service.root(COPY,43,2,HudReadTest.WEARER,COPY);
+		f.service.skipPropertiesAt=43; f.service.skipGeometryAt=42;
+		f.bot.region.getObject(43).name="STALE-NAME";
+		f.bot.region.getObject(42).attachmentItemId=ITEM; // Stale without refreshed geometry.
+		f.bot.region.getObject(99); // Unresolved parentage, not a confirmed attachment.
+		String result=f.service.attachmentsCommand(attachments(f));
+		var report=com.google.gson.JsonParser.parseString(result).getAsJsonObject();
+		assertFalse(report.get("complete").getAsBoolean()); assertFalse(result.contains("STALE-NAME")); assertFalse(result.contains(ITEM));
+		assertTrue(report.get("issues").toString().contains("Unknown parentage")); assertTrue(report.get("issues").toString().contains("refresh incomplete"));
+		var rows=report.getAsJsonArray("roots"); assertEquals(2,rows.size());
+		var skull=rows.get(0).getAsJsonObject(); var hud=rows.get(1).getAsJsonObject();
+		assertTrue(skull.get("geometryFresh").getAsBoolean()); assertFalse(skull.get("propertiesFresh").getAsBoolean());
+		assertTrue(skull.get("attachmentItemId").isJsonNull()); assertTrue(skull.get("name").isJsonNull());
+		assertTrue(hud.get("attachmentPoint").isJsonNull()); assertTrue(hud.get("attachmentItemId").isJsonNull());
+		assertFalse(hud.get("geometryFresh").getAsBoolean()); assertTrue(hud.get("propertiesFresh").getAsBoolean());
+	}
+	@Test void attachmentDiagnosticDoesNotClaimAnEmptyOrUnverifiedOutfit() throws Exception {
+		Fixture f=fixture(); CommandEvent event=attachments(f); event.localConsole(false);
+		assertThrows(IllegalArgumentException.class,()->f.service.attachmentsCommand(event)); assertTrue(f.service.sent.isEmpty());
+		event.localConsole(true);
+		var missing=com.google.gson.JsonParser.parseString(f.service.attachmentsCommand(event)).getAsJsonObject();
+		assertTrue(missing.getAsJsonArray("roots").get(0).getAsJsonObject().get("attachmentItemId").isJsonNull());
+		assertFalse(missing.get("complete").getAsBoolean());
+		f.bot.region.killObject(42);
+		var empty=com.google.gson.JsonParser.parseString(f.service.attachmentsCommand(event)).getAsJsonObject();
+		assertFalse(empty.get("complete").getAsBoolean()); assertEquals(0,empty.getAsJsonArray("roots").size());
+		f.bot.region.killObject(7);
+		assertTrue(assertThrows(IllegalStateException.class,()->f.service.attachmentsCommand(event)).getMessage().contains("avatar unavailable"));
 	}
 	@Test void inspectionRefreshesNoModifyNoCopyMetadataWithoutWeakeningEditableObjectGuard() throws Exception {
 		Fixture f=fixture();

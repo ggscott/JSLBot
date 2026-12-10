@@ -417,6 +417,10 @@ collide across the two FX columns depending on font/zoom/countdown length.
 
 ## Interrogate the HUD yourself through JSLBot
 
+To check what the bot is actually wearing, run `attachments` (no arguments) in the local console. Unlike `hudDiscover`, this includes body points, e.g. **2 = Skull**, and lists each observed root directly parented to the bot, not child prims, inventory search hits or Current Outfit Folder links. The prim worker requests fresh geometry and full properties; it does not require Modify rights, query task contents, change the outfit or read scripts.
+
+The compact JSON has `scope`, `observedAtMillis`, `complete`, `issues` and `roots`. Each root has `rootUuid`, unsigned `localId` and avatar `parentId`, decoded `attachmentPoint` and `pointName`, `name`, `attachmentItemId`, `geometryFresh`, `propertiesFresh` and `issues`. Inventory identity is the `AttachItemID` observed on that root, not an inventory lookup or a substitute root UUID. Unavailable fields are `null`; partial readback and unresolved parentage are flagged. An empty observation is **not** proof nothing is worn. A missing avatar or changed circuit returns an explicit error. Even a complete observation describes only the roots received in this circuit, not contents of the entire outfit or whether an observer rendered a mesh.
+
 After normal login/auto-attachment, wait for a stable expanded HUD and use:
 
 ```text

@@ -55,7 +55,7 @@ public class Regional {
 	public SeatAnimations animations() { return animations; }
 
 	@Nullable
-	ObjectData findObject(int id) {
+	public ObjectData findObject(int id) {
 		synchronized(objects) { return objects.get(id); }
 	}
 	
