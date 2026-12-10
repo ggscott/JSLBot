@@ -6,7 +6,7 @@ import net.coagulate.JSLBot.Packets.Types.LLUUID;
 
 import java.util.*;
 
-/** The simulator's signalled playbacks for our avatar on one circuit. */
+/** The simulator's signalled playbacks and attachment roots for our avatar on one circuit. */
 public final class SeatAnimations {
 	private static final LLUUID NULL_ID=new LLUUID();
 	// Common posture animations from the viewer's llanimationstates.cpp.
@@ -26,6 +26,9 @@ public final class SeatAnimations {
 	private final Regional region;
 	private Map<Playback,Set<LLUUID>> playing=new LinkedHashMap<>();
 	private final Set<Playback> stopRequested=new HashSet<>();
+	private final Map<Integer,LLUUID> attachments=new HashMap<>();
+	private int avatarLocalId;
+	private long activityRevision;
 	private Integer parent;
 	private boolean received;
 
@@ -43,6 +46,7 @@ public final class SeatAnimations {
 				if (!source.equals(NULL_ID)) { sources.add(source); }
 			}
 		}
+		if (!received||!playing.equals(next)) { activityRevision++; }
 		playing=next;
 		stopRequested.retainAll(next.keySet());
 		received=true;
@@ -74,14 +78,63 @@ public final class SeatAnimations {
 		}
 	}
 
+	record Activity(boolean avatar,boolean animationSnapshot,int animations,int attachmentRoots,long revision) {}
+
 	public synchronized boolean hasOwnAvatar() { return parent!=null; }
 
+	synchronized Activity activity() {
+		return new Activity(hasOwnAvatar(),received,playing.size(),attachments.size(),activityRevision);
+	}
+
+	public synchronized void observeObject(ObjectData object) {
+		int local=object.id.value;
+		if (object.agent&&object.fullid.equals(region.circuit().bot().getUUID())) {
+			if (local!=avatarLocalId) {
+				avatarLocalId=local;
+				activityRevision++;
+				attachments.clear();
+				// Login object updates can deliver attachment roots before their wearer.
+				for (int id:region.getObjects()) {
+					ObjectData known=region.findObject(id);
+					if (known!=null) { trackAttachment(known); }
+				}
+			}
+			observeParent(object.parentid.value);
+		} else if (avatarLocalId!=0) {
+			if (local==avatarLocalId) { forgetAvatar(); } // Reused simulator local ID.
+			else { trackAttachment(object); }
+		}
+	}
+
+	private void trackAttachment(ObjectData object) {
+		int local=object.id.value;
+		if (!object.agent&&object.fullid!=null&&object.parentid!=null&&object.parentid.value==avatarLocalId) {
+			LLUUID previous=attachments.put(local,object.fullid);
+			if (previous==null||!previous.equals(object.fullid)) { activityRevision++; }
+		} else if (attachments.remove(local)!=null) { activityRevision++; }
+	}
+
+	private void forgetAvatar() {
+		avatarLocalId=0;
+		parent=null;
+		attachments.clear();
+		received=false;
+		playing.clear();
+		stopRequested.clear();
+		activityRevision++;
+	}
+
 	public synchronized void beforeObjectsRemoved(List<KillObject_bObjectData> removed) {
-		if (parent==null||parent==0) { return; }
-		int seatRoot=root(region.findObject(parent));
-		if (removed.stream().anyMatch(obj->obj.vid.value==parent||(seatRoot!=0&&obj.vid.value==seatRoot))) {
-			// The sources are still resolvable here, before the linkset's local IDs disappear or get reused.
-			observeParent(0);
+		if (parent!=null&&parent!=0) {
+			int seatRoot=root(region.findObject(parent));
+			if (removed.stream().anyMatch(obj->obj.vid.value==parent||(seatRoot!=0&&obj.vid.value==seatRoot))) {
+				// The sources are still resolvable here, before the linkset's local IDs disappear or get reused.
+				observeParent(0);
+			}
+		}
+		for (var obj:removed) {
+			if (avatarLocalId!=0&&obj.vid.value==avatarLocalId) { forgetAvatar(); }
+			else if (attachments.remove(obj.vid.value)!=null) { activityRevision++; }
 		}
 	}
 

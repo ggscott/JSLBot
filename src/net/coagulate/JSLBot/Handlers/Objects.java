@@ -39,9 +39,7 @@ public class Objects extends Handler {
 			od.clickaction=obj.vclickaction;
 			od.parentid=obj.vparentid;
 			od.agent=(obj.vpcode.value&255)==47;
-			if (od.agent&&obj.vfullid.equals(bot.getUUID())) {
-				event.region().animations().observeParent(obj.vparentid.value);
-			}
+			event.region().animations().observeObject(od);
 			od.updateOwner=obj.vownerid;
 			try {
 				od.attachmentItemId=net.coagulate.JSLBot.Prims.InventoryHandoff.attachmentItem(
@@ -252,9 +250,7 @@ public class Objects extends Handler {
 				header.position(68); object.owner=new LLUUID(header);
 				object.updateOwner=object.owner;
 				object.agent=state.pcode()==47;
-				if (object.agent&&object.fullid.equals(bot.getUUID())) {
-					region.animations().observeParent(state.parentId());
-				}
+				region.animations().observeObject(object);
 				object.scale=new LLVector3((float)state.scale().x(),(float)state.scale().y(),(float)state.scale().z());
 				object.position((float)state.position().x(),(float)state.position().y(),(float)state.position().z());
 				object.floattext=state.text().value();

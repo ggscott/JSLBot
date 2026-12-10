@@ -66,10 +66,17 @@ public class JSLBot extends Thread {
 	 * Primary circuit, as in where the agent presence *is*
 	 */
 	@Nullable private volatile Circuit primary;
-	private record HomeSeat(Circuit circuit,String uuid,long start) {}
+	private static final class HomeSeat {
+		final Circuit circuit;
+		final String uuid;
+		final long start=System.nanoTime();
+		long revision=-1,quietSince;
+		HomeSeat(Circuit circuit,String uuid) { this.circuit=circuit; this.uuid=uuid; }
+	}
 	private final Object homeSeatLock=new Object();
 	@Nullable private volatile HomeSeat pendingHomeSeat;
-	private static final long HOME_SEAT_WAIT_SECONDS=15;
+	private static final int HOME_SEAT_HANDSHAKE_MILLIS=15000;
+	private final int homeSeatQuietMillis,homeSeatMaxWaitMillis;
 	private           float   x;
 	private           float   y;
 	private           float   z;
@@ -86,6 +93,11 @@ public class JSLBot extends Thread {
 	 */
 	
 	public JSLBot(@Nonnull final Configuration conf) {
+		homeSeatQuietMillis=Integer.parseInt(conf.get("homeSeatQuietMillis","5000"));
+		homeSeatMaxWaitMillis=Integer.parseInt(conf.get("homeSeatMaxWaitMillis","30000"));
+		if (homeSeatQuietMillis<1||homeSeatMaxWaitMillis<homeSeatQuietMillis||homeSeatMaxWaitMillis>300000) {
+			throw new IllegalArgumentException("Require 1 <= homeSeatQuietMillis <= homeSeatMaxWaitMillis <= 300000");
+		}
 		log=Logger.getLogger("net.coagulate.JSLBot."+conf.get("firstname")+" "+conf.get("lastname"));
 		brain=new Brain(this);
 		loadConf(conf);
@@ -965,9 +977,10 @@ public class JSLBot extends Thread {
 		String uuid=getHomeSeat();
 		if (uuid.isBlank()) { return false; }
 		synchronized(homeSeatLock) {
-			pendingHomeSeat=new HomeSeat(circuit(),uuid,System.nanoTime());
+			pendingHomeSeat=new HomeSeat(circuit(),uuid);
 		}
-		log.info("Home sit waiting for region handshake and own avatar object (up to "+HOME_SEAT_WAIT_SECONDS+" s)");
+		log.info("Home sit waiting for region handshake, own avatar, and stable animations and attachment roots"+
+			" (quiet="+homeSeatQuietMillis+" ms, max="+homeSeatMaxWaitMillis+" ms)");
 		return true;
 	}
 
@@ -982,16 +995,29 @@ public class JSLBot extends Thread {
 			if (pendingHomeSeat!=seat) { return; }
 			boolean current=isPrimary(seat.circuit)&&!quitting();
 			boolean handshake=seat.circuit.handshakeComplete();
-			boolean avatar=seat.circuit.regional().animations().hasOwnAvatar();
+			var activity=seat.circuit.regional().animations().activity();
 			long elapsed=TimeUnit.NANOSECONDS.toMillis(now-seat.start);
-			if (current&&!(handshake&&avatar)&&elapsed<TimeUnit.SECONDS.toMillis(HOME_SEAT_WAIT_SECONDS)) { return; }
+			long quiet=0;
+			boolean observed=handshake&&activity.avatar()&&activity.animationSnapshot()&&activity.attachmentRoots()>0;
+			if (observed) {
+				if (seat.revision!=activity.revision()) {
+					seat.quietSince=now;
+					seat.revision=activity.revision();
+				}
+				quiet=TimeUnit.NANOSECONDS.toMillis(now-seat.quietSince);
+			} else { seat.revision=-1; }
+			boolean settled=observed&&quiet>=homeSeatQuietMillis;
+			if (current&&!settled&&elapsed<homeSeatMaxWaitMillis&&(handshake||elapsed<HOME_SEAT_HANDSHAKE_MILLIS)) { return; }
 			pendingHomeSeat=null;
-			String readiness="after "+elapsed+" ms: region handshake="+handshake+", own avatar object="+avatar;
+			String readiness="after "+elapsed+" ms: region handshake="+handshake+", own avatar object="+activity.avatar()+
+				", animation snapshot="+activity.animationSnapshot()+", animations="+activity.animations()+
+				", attachment roots="+activity.attachmentRoots()+", quiet="+quiet+"/"+homeSeatQuietMillis+
+				" ms, max="+homeSeatMaxWaitMillis+" ms";
 			if (!current||!handshake) {
 				log.warning("Home sit cancelled ("+(current?"handshake timeout":"left destination")+") "+readiness);
 				return;
 			}
-			log.info("Home sit "+(avatar?"ready ":"using timeout fallback ")+readiness);
+			log.info("Home sit "+(settled?"settled ":"using timeout fallback ")+readiness);
 			String result=brain.execute(new CommandEvent(this,seat.circuit.regional(),"siton",Map.of("uuid",seat.uuid),
 				new LLUUID(config.get("CnC.authorisation.owneruuid"))));
 			if (result==null||!result.startsWith("0 - ")) { log.warning("Home sit: "+result); }

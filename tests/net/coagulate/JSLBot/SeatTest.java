@@ -25,13 +25,6 @@ class SeatTest {
 
 	@BeforeEach void setup() throws Exception {
 		LLCATruster.doNotUse();
-		Configuration config=HudReadTest.config();
-		config.put("handlers","CnC,Objects,Agent");
-		config.put("homeseat",chair.toUUIDString());
-		bot=new HudReadTest.OfflineBot(config);
-		circuit=bot.region.circuit();
-		bot.setPrimaryCircuit(circuit);
-		bot.brain().prepare();
 		// Exercise the real encoder, reliability flags and decoder without sending any traffic.
 		socket=new DatagramSocket((SocketAddress)null) {
 			@Override public void send(DatagramPacket p) {
@@ -39,6 +32,16 @@ class SeatTest {
 				sent.add(Objects.requireNonNull(decoded));
 			}
 		};
+		configure(HudReadTest.config());
+	}
+
+	private void configure(Configuration config) throws Exception {
+		config.put("handlers","CnC,Objects,Agent");
+		config.put("homeseat",chair.toUUIDString());
+		bot=new HudReadTest.OfflineBot(config);
+		circuit=bot.region.circuit();
+		bot.setPrimaryCircuit(circuit);
+		bot.brain().prepare();
 		var sock=Circuit.class.getDeclaredField("socket"); sock.setAccessible(true); sock.set(circuit,socket);
 		var addr=Circuit.class.getDeclaredField("address"); addr.setAccessible(true);
 		addr.set(circuit,new InetSocketAddress(InetAddress.getLoopbackAddress(),12345));
@@ -75,7 +78,8 @@ class SeatTest {
 		assertTrue(circuit.handshakeComplete());
 		sent.clear();
 	}
-	private void later() { bot.dispatchHomeSeat(System.nanoTime()+TimeUnit.SECONDS.toNanos(16)); }
+	private void later() { poll(System.nanoTime(),31000); }
+	private void poll(long start,int millis) { bot.dispatchHomeSeat(start+TimeUnit.MILLISECONDS.toNanos(millis)); }
 	private LLUUID stopped(Packet packet) {
 		assertTrue(packet.getReliable());
 		var stop=assertInstanceOf(AgentAnimation.class,packet.message());
@@ -128,14 +132,59 @@ class SeatTest {
 
 	@Test void homeSeatWaitsForHandshakeEvenIfAvatarArrivedFirstThenSendsOneReliableZeroOffsetRequest() throws Exception {
 		assertTrue(bot.deferHomeSeat());
+		object(4,attachment,2,false); // Sent before its wearer.
 		object(2,bot.getUUID(),0,true);
+		poseSnapshot(bot.getUUID(),List.of(STAND),List.of(),3);
 		bot.dispatchHomeSeat(System.nanoTime());
 		assertTrue(sent.isEmpty());
-		handshake(); bot.dispatchHomeSeat(System.nanoTime()); later();
+		handshake(); long start=System.nanoTime(); poll(start,0);
+		object(4,attachment,2,false); // Duplicate update.
+		poseSnapshot(bot.getUUID(),List.of(STAND),List.of(),3);
+		poseSnapshot(LLUUID.random(),List.of(LLUUID.random()),List.of(),8);
+		object(5,LLUUID.random(),0,true); object(6,LLUUID.random(),5,false); // Another wearer's root.
+		poll(start,4999); assertTrue(sent.isEmpty());
+		poll(start,5000); later();
 		assertEquals(1,sent.size()); assertTrue(sent.get(0).getReliable()); assertTrue(sent.get(0).getZeroCode());
 		var sit=assertInstanceOf(AgentRequestSit.class,sent.get(0).message());
 		assertEquals(chair,sit.btargetobject.vtargetid);
 		assertEquals("<0.0,0.0,0.0>",sit.btargetobject.voffset.toString());
+	}
+
+	@Test void playbackRestartAndAttachmentChurnEachRestartTheQuietWindow() throws Exception {
+		handshake(); object(2,bot.getUUID(),0,true); object(4,attachment,2,false);
+		poseSnapshot(bot.getUUID(),List.of(STAND),List.of(),3);
+		assertTrue(bot.deferHomeSeat());
+		long start=System.nanoTime(); poll(start,0);
+		poseSnapshot(bot.getUUID(),List.of(STAND),List.of(),4);
+		poll(start,4800); poll(start,5100); assertTrue(sent.isEmpty());
+		// Even a detach/reattach between polls that restores the identical set is activity.
+		var removed=new KillObject(); var root=new KillObject_bObjectData(); root.vid=new U32(4);
+		removed.bobjectdata=List.of(root); event(removed); object(4,attachment,2,false);
+		poll(start,9600); poll(start,11000); assertTrue(sent.isEmpty());
+		object(7,LLUUID.random(),4,false); // An attachment child, not another worn root.
+		poll(start,14599); assertTrue(sent.isEmpty());
+		poll(start,14600); assertEquals(1,sent.size()); assertInstanceOf(AgentRequestSit.class,sent.get(0).message());
+	}
+
+	@Test void configuredDeadlineBoundsContinuousChurnAndMissingAttachmentEvidence() throws Exception {
+		Configuration config=HudReadTest.config();
+		config.put("homeSeatQuietMillis","125"); config.put("homeSeatMaxWaitMillis","1000"); configure(config);
+		handshake(); object(2,bot.getUUID(),0,true);
+		object(4,attachment,2,false); bot.deferHomeSeat();
+		long start=System.nanoTime(); poll(start,0); poll(start,200); assertTrue(sent.isEmpty()); // No self snapshot yet.
+		poseSnapshot(bot.getUUID(),List.of(),List.of(),0);
+		poll(start,210); poll(start,334); assertTrue(sent.isEmpty());
+		poll(start,335); assertEquals(1,sent.size()); sent.clear();
+
+		bot.deferHomeSeat(); start=System.nanoTime();
+		for (int i=0;i<1000;i+=100) {
+			poseSnapshot(bot.getUUID(),List.of(STAND),List.of(),i); poll(start,i);
+			assertTrue(sent.isEmpty());
+		}
+		poll(start,1000); later(); assertEquals(1,sent.size()); sent.clear();
+		object(4,attachment,0,false); // Detached, and no new attachment has been observed.
+		bot.deferHomeSeat(); start=System.nanoTime(); poll(start,0); poll(start,500);
+		assertTrue(sent.isEmpty()); poll(start,1000); later(); assertEquals(1,sent.size());
 	}
 
 	@Test void removingTheSeatStopsItsChildPoseBeforeTheLocalIdsAreReused() {
@@ -155,9 +204,9 @@ class SeatTest {
 	}
 
 	@Test void homeSeatTimeoutFallsBackOnlyOnTheOriginalHandshakenCircuit() throws Exception {
-		bot.deferHomeSeat(); later(); handshake(); later();
+		bot.deferHomeSeat(); poll(System.nanoTime(),15000); handshake(); later();
 		assertTrue(sent.isEmpty()); // Expired without a handshake, no delayed retry.
-		bot.deferHomeSeat(); bot.dispatchHomeSeat(System.nanoTime());
+		bot.deferHomeSeat(); poll(System.nanoTime(),16000);
 		assertTrue(sent.isEmpty()); // Handshake alone doesn't trigger an early sit.
 		later(); later();
 		assertEquals(1,sent.size()); assertInstanceOf(AgentRequestSit.class,sent.get(0).message());
