@@ -41,6 +41,7 @@ class CodecTest {
 		p.vtext=new Variable1("status"); p.vtextcolor.values[0]=(byte)255;
 		p.vtextcolor.values[2]=(byte)128; p.vtextcolor.values[3]=(byte)64;
 		var state=PrimTracking.full(p);
+		assertEquals(PrimTracking.RotationEncoding.FULL,state.rotationEncoding());
 		assertEquals(new Layout.Vec(1,2,3),state.position());
 		assertEquals(new Layout.Rotation(0,0,0,1),state.rotation());
 		assertEquals(256,state.shape().get("vprofilehollow"));
@@ -66,6 +67,7 @@ class CodecTest {
 		ObjectUpdateCompressed_bObjectData packet=new ObjectUpdateCompressed_bObjectData();
 		packet.vdata.value=java.util.Arrays.copyOf(b.array(),b.position());
 		var state=PrimTracking.compressed(packet);
+		assertEquals(PrimTracking.RotationEncoding.COMPRESSED,state.rotationEncoding());
 		assertEquals(7,state.parentId()); assertEquals("hi",state.text().value());
 		assertEquals(191/255.0,state.text().alpha()); assertEquals("u",state.mediaUrl());
 		assertEquals(256,state.shape().get("vprofilehollow"));
@@ -79,6 +81,7 @@ class CodecTest {
 		b.putInt(42).put((byte)0x13).put((byte)0).putFloat(3).putFloat(4).putFloat(5).put(new byte[12]);
 		b.putShort((short)32768).putShort((short)32768).putShort((short)32768).putShort((short)65535).put(new byte[6]);
 		var got=PrimTracking.terse(old,b.array(),new byte[0]);
+		assertEquals(PrimTracking.RotationEncoding.TERSE,got.rotationEncoding());
 		assertEquals(new Layout.Vec(3,4,5),got.position()); assertEquals(0x13,got.attachmentState());
 		assertEquals(1,got.rotation().w(),.0001);
 		assertEquals(old.shape(),got.shape()); assertEquals(old.text(),got.text()); assertEquals(old.textureEntry(),got.textureEntry());

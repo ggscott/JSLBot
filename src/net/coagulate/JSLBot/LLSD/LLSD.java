@@ -5,6 +5,8 @@ import org.w3c.dom.Element;
 import org.w3c.dom.Node;
 import org.w3c.dom.NodeList;
 import org.xml.sax.SAXException;
+import org.xml.sax.SAXParseException;
+import org.xml.sax.helpers.DefaultHandler;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
@@ -44,9 +46,18 @@ public class LLSD extends Container {
 	 * @param read The XML/LLSD document as a String
 	 */
 	public LLSD(@Nonnull final String read) {
+		this(read,false);
+	}
+	public LLSD(@Nonnull final String read,boolean suppressParserDiagnostics) {
 		try {
 			// blah blah parse it
 			final DocumentBuilder builder=DocumentBuilderFactory.newInstance().newDocumentBuilder();
+			if (suppressParserDiagnostics) {
+				builder.setErrorHandler(new DefaultHandler() {
+					@Override public void error(SAXParseException e) throws SAXException { throw e; }
+					@Override public void fatalError(SAXParseException e) throws SAXException { throw e; }
+				});
+			}
 			final Document doc=builder.parse(new ByteArrayInputStream(read.getBytes(StandardCharsets.UTF_8)));
 			// get top of the document (<llsd>...</llsd>)
 			final Element root=doc.getDocumentElement();

@@ -25,6 +25,18 @@ import static java.util.logging.Level.SEVERE;
  * @author Iain Price
  */
 public final class CAPS extends Thread {
+	public record MetadataDiagnostics(String phase,String streamRead,String llsdShape) {}
+	private static final ThreadLocal<MetadataTrace> metadataTrace=new ThreadLocal<>();
+	public static final class MetadataTrace implements AutoCloseable {
+		private String phase="not-invoked",streamRead="not-read",llsdShape="not-parsed";
+		private MetadataTrace() {}
+		public MetadataDiagnostics snapshot() { return new MetadataDiagnostics(phase,streamRead,llsdShape); }
+		@Override public void close() { metadataTrace.remove(); }
+	}
+	public static MetadataTrace traceMetadata() {
+		if (metadataTrace.get()!=null) { throw new IllegalStateException("Metadata trace already active"); }
+		MetadataTrace trace=new MetadataTrace(); metadataTrace.set(trace); return trace;
+	}
 	private final          Logger     log;
 	// caps URL
 	private final          String     caps;
@@ -115,6 +127,8 @@ public final class CAPS extends Thread {
 
 	@Nullable
 	private LLSDMap invokeXML(@Nullable final String url,@Nullable final LLSD content,boolean singleValue) throws IOException {
+		MetadataTrace trace=singleValue?metadataTrace.get():null;
+		if (trace!=null) { trace.phase="request"; }
 		if (url==null||url.isEmpty()) {
 			throw new IllegalArgumentException("Null or empty URL passed.");
 		}
@@ -140,24 +154,41 @@ public final class CAPS extends Thread {
 			}
 		}
 		try {
+			if (trace!=null) { trace.phase="opening-response"; }
 			@Nonnull final Scanner s=new Scanner(connection.getInputStream()).useDelimiter("\\A");
-			final String read=s.next();
-			return parseResponse(read,singleValue);
+			if (trace!=null) { trace.phase="reading-response"; }
+			final String read=readResponse(s,trace);
+			if (trace!=null) { trace.phase="parsing-response"; }
+			LLSDMap response=parseResponse(read,singleValue);
+			if (trace!=null) { trace.phase="complete"; }
+			return response;
 		} catch (final IOException e) {
 			final InputStream errorStream=connection.getErrorStream();
 			if (errorStream==null) {
 				System.out.println("Error stream is null");
 			} else {
 				@Nonnull final Scanner errs=new Scanner(errorStream).useDelimiter("\\A");
-				throw new IOException(((LLSDMap)(new LLSD(errs.next()).getFirst())).get("error").toString(),e);
+				throw new IOException(((LLSDMap)(new LLSD(errs.next(),singleValue).getFirst())).get("error").toString(),e);
 			}
 
 			throw e;
 		}
 	}
 
+	static String readResponse(Scanner scanner,MetadataTrace trace) {
+		try { return scanner.next(); }
+		finally {
+			if (trace!=null) { trace.streamRead=scanner.ioException()==null?"no-read-error-observed":"read-error-observed"; }
+		}
+	}
 	static LLSDMap parseResponse(String read,boolean singleValue) throws IOException {
-		LLSD response=new LLSD(read);
+		LLSD response=new LLSD(read,singleValue);
+		MetadataTrace trace=singleValue?metadataTrace.get():null;
+		if (trace!=null) {
+			trace.llsdShape=response.valueCount()>1?"multiple-values":
+				response.getFirst() instanceof LLSDMap?"map":response.getFirst()!=null?"non-map":
+				response.valueCount()==0?"no-values":"undefined";
+		}
 		if (singleValue&&response.valueCount()>1) { throw new IOException("Malformed metadata response"); }
 		return (LLSDMap)response.getFirst();
 	}

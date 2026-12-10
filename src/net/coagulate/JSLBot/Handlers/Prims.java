@@ -51,20 +51,21 @@ public class Prims extends Handler {
 			    connection.region().getObject(local)!=object||connection.region().getObject(new LLUUID(uuid))!=object||
 			    object.primState==null||!object.primState.uuid().equals(uuid)||object.fullProperties==null||
 			    object.completePrimRevision<prim||object.fullPropertiesRevision<properties) {
-				throw new IllegalStateException("Batched read target identity/freshness changed: "+uuid+" local:"+Integer.toUnsignedString(local));
+				throw new StoppedGuardFailure("Batched read target identity/freshness changed: "+uuid+" local:"+Integer.toUnsignedString(local));
 			}
 		}
 	}
 	private record ReadBatch(Connection connection,Map<String,FreshPrim> prims) {}
 	private record InventoryRead(FreshPrim prim,short serial,List<TaskInventory.Item> items) {}
-	private record MigrationPrim(FreshPrim identity,int crc,Short serial,String state,String properties,
-	                             PrimTracking.ExtraParams extraParams) {}
+	private record MigrationPrim(FreshPrim identity,int crc,Short serial,PrimTracking.State state,ObjectData.Properties properties,
+	                             PrimTracking.ExtraParams extraParams,PrimTracking.RotationEncoding rotationEncoding) {}
 	private static final class MigrationCache {
 		final Connection connection;
 		final String root;
 		final Map<String,MigrationPrim> prims;
 		List<WarmEdits.Binding> bindings;
 		Map<String,TaskInventory.Item> otherRootItems=Map.of();
+		Map<String,TaskInventory.Item> otherTaskItems=Map.of();
 		Map<String,TaskInventory.Item> scripts;
 		Layout.Snapshot baseline;
 		String baselineSha256;
@@ -108,7 +109,10 @@ public class Prims extends Handler {
 		boolean forceInventory;
 		boolean scopedMigration,boundary;
 		MigrationCache migration;
+		MigrationCache coldRegistration;
+		boolean stoppedInPlace,uploadAttempted,coldRevalidated;
 		Map<String,TaskInventory.Item> otherRootItems=Map.of();
+		Map<String,TaskInventory.Item> otherTaskItems=Map.of();
 		final Set<String> inventoryAnomalies=new HashSet<>();
 		ReadOperation(Connection connection) { this.connection=connection; }
 	}
@@ -416,7 +420,7 @@ public class Prims extends Handler {
 	private void connected(Connection connection) {
 		if (bot.quitting()||bot.getRegional()!=connection.region()||bot.getSession()==null||bot.getUUID()==null||
 		    !connection.session().equalsIgnoreCase(bot.getSession().toUUIDString())||
-		    !connection.agent().equalsIgnoreCase(bot.getUUID().toUUIDString())) { throw new IllegalStateException("Connection changed during inventory/attachment operation"); }
+		    !connection.agent().equalsIgnoreCase(bot.getUUID().toUUIDString())) { throw new StoppedGuardFailure("Connection changed during inventory/attachment operation"); }
 	}
 	private ReadBatch readBatch(Connection connection,List<ObjectData> objects) {
 		Map<String,FreshPrim> prims=new HashMap<>();
@@ -1493,7 +1497,16 @@ public class Prims extends Handler {
 	public record StoppedUploadRecovery(String phase,String root,String target,String item,ScriptMigration.Identity before,
 	                                    ScriptMigration.Identity observed,String compiledAsset,boolean assetReadbackVerified,
 	                                    String runningState,List<String> identityLimitations,String error,
-	                                    String experienceBefore,String experienceRequested,String experienceObserved,boolean experienceVerified) {}
+	                                    String experienceBefore,String experienceRequested,String experienceObserved,boolean experienceVerified,
+	                                    String errorMessage,boolean confirmUnbound,String experienceBeforeObservation,
+	                                    String experienceReadbackObservation,Map<String,Object> performance) {}
+	private static class StoppedGuardFailure extends IllegalStateException {
+		StoppedGuardFailure(String message) { super(message); }
+	}
+	private static String stoppedFailureMessage(Throwable failure,String phase) {
+		return failure instanceof StoppedGuardFailure?failure.getMessage():
+			"Dependency failed during "+phase+"; untrusted exception text withheld";
+	}
 	public static final class StoppedUploadFailure extends IOException {
 		private final StoppedUploadRecovery recovery;
 		public StoppedUploadFailure(StoppedUploadRecovery recovery) {
@@ -1509,19 +1522,25 @@ public class Prims extends Handler {
 	}
 	public synchronized String uploadStoppedScript(String root,String target,String item,String source,
 	                                              boolean execute,boolean confirmReplace,String experience) throws IOException {
+		return uploadStoppedScript(root,target,item,source,execute,confirmReplace,experience,false);
+	}
+	public synchronized String uploadStoppedScript(String root,String target,String item,String source,
+	                                              boolean execute,boolean confirmReplace,String experience,boolean confirmUnbound) throws IOException {
 		if (experience!=null) {
 			experience=Reindex.id(experience);
 			if (experience.equals(Experience.ZERO)) { throw new IllegalArgumentException("Explicit Experience must be nonzero; omission preserves current association"); }
+			if (confirmUnbound) { throw new IllegalArgumentException("Select an authorized Experience or confirmUnbound, not both"); }
 		}
-		if (!execute) { return uploadStoppedScript(root,target,item,source,false,confirmReplace,false,experience); }
+		if (!execute) { return uploadStoppedScript(root,target,item,source,false,confirmReplace,false,experience,null,confirmUnbound); }
 		ReadOperation previous=readOperation.get(),operation=new ReadOperation(connection());
 		operation.scopedMigration=root.equalsIgnoreCase(target); operation.boundary=true; operation.mutableInventoryRoot=Reindex.id(root);
+		operation.stoppedInPlace=true;
 		if (!operation.scopedMigration) { migrationCaches.remove(Reindex.id(root)); }
 		operation.metrics=new MigrationMetrics();
 		readOperation.set(operation);
 		boolean complete=false;
 		try {
-			String result=uploadStoppedScript(root,target,item,source,true,confirmReplace,false,experience);
+			String result=uploadStoppedScript(root,target,item,source,true,confirmReplace,false,experience,null,confirmUnbound);
 			var receipt=Layout.JSON.fromJson(result,com.google.gson.JsonObject.class);
 			receipt.add("fingerprint",Layout.JSON.toJsonTree(migrationTag(operation)));
 			receipt.add("performance",Layout.JSON.toJsonTree(operation.metrics.snapshot()));
@@ -1538,31 +1557,47 @@ public class Prims extends Handler {
 	private String uploadStoppedScript(String root,String target,String item,String source,
 	                                   boolean execute,boolean confirmReplace,boolean migrationPrivate,String experience,
 	                                   Map<String,TaskInventory.Item> verifiedScope) throws IOException {
+		return uploadStoppedScript(root,target,item,source,execute,confirmReplace,migrationPrivate,experience,verifiedScope,false);
+	}
+	private String uploadStoppedScript(String root,String target,String item,String source,
+	                                   boolean execute,boolean confirmReplace,boolean migrationPrivate,String experience,
+	                                   Map<String,TaskInventory.Item> verifiedScope,boolean confirmUnbound) throws IOException {
 		source(source); root=Reindex.id(root); target=Reindex.id(target); item=Reindex.id(item);
 		if (!execute) { return "Preview: exact-item UpdateScriptTask is_script_running=false; source must already be stopped; root="+
-			root+" target="+target+" item="+item+" experience="+(experience==null?"preserve-fresh-observed-association":experience); }
+			root+" target="+target+" item="+item+" experience="+(confirmUnbound?"confirmed-unbound-with-readback":
+				experience==null?"preserve-fresh-observed-association":experience); }
 		require(confirmReplace,"confirmReplace"); Connection connection=connection();
 		checkStoppedUploadTarget(connection,root,target);
 		TaskInventory.Item before=requireScript(taskList(target),item);
 		if (migrationPrivate) { ScriptMigration.requirePrivateItem(before,connection.agent()); }
 		if (before.name().equals("JSLPrimCapture")) { throw new IllegalArgumentException("Stopped migration upload must not replace the capture helper"); }
-		if (!before.owner().equalsIgnoreCase(connection.agent())||before.groupOwned()||(before.baseMask()&before.ownerMask()&0x4000)==0) {
+		if (!before.parent().equalsIgnoreCase(target)||!before.owner().equalsIgnoreCase(connection.agent())||
+		    before.groupOwned()||(before.baseMask()&before.ownerMask()&0x4000)==0) {
 			throw new IllegalArgumentException("Owned task script Modify permission unavailable; no upload sent");
 		}
 		if (scriptRunning(target,item)) { throw new IllegalStateException("Source script is running; explicitly stop and verify it before replacement; no upload sent"); }
-		String experienceBefore=migrationPrivate?null:associatedExperience(connection,target,item);
-		String selectedExperience=experience==null?experienceBefore:experience;
-		if (!migrationPrivate&&!selectedExperience.equals(Experience.ZERO)) { requireAuthorizedExperience(connection,selectedExperience); }
-		Map<String,TaskInventory.Item> scope=verifiedScope==null?stoppedUploadScope(connection,root):verifiedScope;
-		String phase="upload-pending",asset=null; boolean assetReadbackVerified=false;
+		Experience.MetadataObservation beforeMetadata=null;
+		String experienceBefore=null,selectedExperience=experience;
+		Map<String,TaskInventory.Item> scope=verifiedScope==null?Map.of():verifiedScope;
+		String phase="experience-preflight",asset=null; boolean assetReadbackVerified=false;
 		String experienceObserved=null;
+		Experience.MetadataObservation observedMetadata=null;
 		TaskInventory.Item observed=null;
 		try {
+			if (!migrationPrivate) {
+				beforeMetadata=stoppedExperience(connection,target,item,confirmUnbound);
+				experienceBefore=beforeMetadata.experience();
+				if (selectedExperience==null) { selectedExperience=experienceBefore; }
+				if (!selectedExperience.equals(Experience.ZERO)) { requireAuthorizedExperience(connection,selectedExperience); }
+			}
+			phase="scope-preflight";
+			if (verifiedScope==null) { scope=stoppedUploadScope(connection,root); }
+			phase="upload-pending";
 			checkStoppedUploadTarget(connection,root,target);
 			TaskInventory.Item presend=requireScript(taskList(target),item);
 			if (migrationPrivate) { ScriptMigration.requirePrivateItem(presend,connection.agent()); }
 			if (!sameScriptItem(before,presend)||!sameAsset(before.asset(),presend.asset())||scriptRunning(target,item)) {
-				throw new IllegalStateException("Script identity/running state changed before upload; no upload sent");
+				throw new StoppedGuardFailure("Script identity/running state changed before upload; no upload sent");
 			}
 			verifyUploadScope(scope,stoppedUploadScope(connection,root),null,null);
 			LLSDMap request=new LLSDMap();
@@ -1570,47 +1605,58 @@ public class Prims extends Handler {
 			request.put("target",new LLSDString("mono")); request.put("is_script_running",new LLSDBoolean(false));
 			if (selectedExperience!=null) {
 				if (!selectedExperience.equals(Experience.ZERO)) { requireAuthorizedExperience(connection,selectedExperience); }
-				if (!migrationPrivate&&!experienceBefore.equals(associatedExperience(connection,target,item))) {
-					throw new IllegalStateException("Experience association changed before upload; no source sent");
+				if (!migrationPrivate&&!experienceBefore.equals(stoppedExperience(connection,target,item,confirmUnbound).experience())) {
+					throw new StoppedGuardFailure("Experience association changed before upload; no source sent");
 				}
 				request.put("experience",new LLSDUUID(new LLUUID(selectedExperience)));
 			}
+			MigrationCache presendCache=readOperation.get()==null?null:readOperation.get().migration;
 			checkMigrationBeforeWrite();
+			if (!migrationPrivate&&readOperation.get().migration!=presendCache) {
+				if (!experienceBefore.equals(stoppedExperience(connection,target,item,confirmUnbound).experience())) {
+					throw new StoppedGuardFailure("Experience association changed during cold revalidation; no source sent");
+				}
+				if (!selectedExperience.equals(Experience.ZERO)) { requireAuthorizedExperience(connection,selectedExperience); }
+				checkMigrationBeforeWrite();
+			}
+			phase="compile-upload";
 			if (!migrationPrivate) { readOperation.get().metrics.phase("compile-upload"); }
+			if (readOperation.get()!=null) { readOperation.get().uploadAttempted=true; }
 			LLSDMap result=uploadTaskScript(connection.region(),request,source.getBytes(StandardCharsets.UTF_8));
 			phase="compile-response"; connected(connection);
 			if (result==null||!"complete".equals(result.get("state")==null?null:result.get("state").toString())||
 			    !(result.get("compiled") instanceof LLSDBoolean compiled)||!compiled.get()) {
-				throw new IOException("Simulator did not confirm successful compilation");
+				throw new StoppedGuardFailure("Simulator did not confirm successful compilation");
 			}
-			if (!(result.get("new_asset") instanceof LLSDUUID newAsset)) { throw new IOException("Compiled asset UUID missing from simulator response"); }
+			if (!(result.get("new_asset") instanceof LLSDUUID newAsset)) { throw new StoppedGuardFailure("Compiled asset UUID missing from simulator response"); }
 			asset=Reindex.id(newAsset.toLLUUID().toUUIDString());
-			if (asset.equals("00000000-0000-0000-0000-000000000000")) { throw new IOException("Compiled asset UUID is null"); }
+			if (asset.equals("00000000-0000-0000-0000-000000000000")) { throw new StoppedGuardFailure("Compiled asset UUID is null"); }
 			String expectedAsset=asset,exactTarget=target,exactItem=item;
 			phase="inventory-readback";
 			if (!migrationPrivate) { readOperation.get().metrics.phase(phase); }
 			await(()->{
 				connected(connection);
 				TaskInventory.Item now=requireScript(taskList(exactTarget),exactItem);
-				if (!sameScriptItem(before,now)) { throw new IllegalStateException("Exact task item identity changed after upload"); }
+				if (!sameScriptItem(before,now)) { throw new StoppedGuardFailure("Exact task item identity changed after upload"); }
 				return !knownAsset(now.asset())||sameAsset(expectedAsset,now.asset());
 			},refreshTimeoutMillis,"Compiled task asset not read back; upload may have succeeded, do not retry blindly");
 			observed=requireScript(taskList(target),item);
 			if (migrationPrivate) { ScriptMigration.requirePrivateItem(observed,connection.agent()); }
 			if (!sameScriptItem(before,observed)||knownAsset(observed.asset())&&!sameAsset(asset,observed.asset())) {
-				throw new IllegalStateException("Task item/asset changed during final readback");
+				throw new StoppedGuardFailure("Task item/asset changed during final readback");
 			}
 			assetReadbackVerified=knownAsset(observed.asset());
 			phase="stopped-readback"; checkStoppedUploadTarget(connection,root,target);
 			if (!migrationPrivate) { readOperation.get().metrics.phase(phase); }
 			if (scriptRunning(target,item)) {
-				throw new IllegalStateException("Simulator reported running despite is_script_running=false; startup barrier violated, callbacks may have run");
+				throw new StoppedGuardFailure("Simulator reported running despite is_script_running=false; startup barrier violated, callbacks may have run");
 			}
 			if (!migrationPrivate) {
 				phase="experience-readback";
 				readOperation.get().metrics.phase(phase);
-				experienceObserved=associatedExperience(connection,target,item);
-				if (!selectedExperience.equals(experienceObserved)) { throw new IllegalStateException("Compiled Experience association not read back; do not retry blindly"); }
+				observedMetadata=stoppedExperience(connection,target,item,confirmUnbound);
+				experienceObserved=observedMetadata.experience();
+				if (!selectedExperience.equals(experienceObserved)) { throw new StoppedGuardFailure("Compiled Experience association not read back; do not retry blindly"); }
 			}
 			ReadOperation operation=readOperation.get();
 			if (operation!=null&&!migrationPrivate) {
@@ -1620,10 +1666,14 @@ public class Prims extends Handler {
 			Map<String,TaskInventory.Item> finalScope=stoppedUploadScope(connection,root);
 			verifyUploadScope(scope,finalScope,target+":"+item,asset);
 			if (operation!=null&&operation.scopedMigration&&!migrationPrivate) { finishMigrationCache(operation,finalScope); }
+			List<String> limitations=new ArrayList<>(uploadIdentityLimitations(scope,assetReadbackVerified));
+			if (confirmUnbound) { limitations.add("Explicit unbound mode sends zero Experience. Empty or undefined metadata is an operator-confirmed inference, not independently verified association."); }
 			return Layout.JSON.toJson(new StoppedUploadRecovery(assetReadbackVerified?"compiled-stopped-exact-item-verified":
 				"compiled-stopped-item-verified-asset-hidden",root,target,item,ScriptMigration.identity(before),ScriptMigration.identity(observed),asset,assetReadbackVerified,
-				"stopped",uploadIdentityLimitations(scope,assetReadbackVerified),null,
-				experienceBefore,selectedExperience,experienceObserved,!migrationPrivate));
+				"stopped",List.copyOf(limitations),null,
+				experienceBefore,selectedExperience,experienceObserved,!migrationPrivate&&"observed".equals(observedMetadata.category()),
+				null,confirmUnbound,beforeMetadata==null?null:beforeMetadata.category(),
+				observedMetadata==null?null:observedMetadata.category(),null));
 		} catch (IOException|RuntimeException failure) {
 			String runningState="unknown";
 			try { connected(connection); observed=requireScript(taskList(target),item); runningState=scriptRunning(target,item)?"RUNNING - barrier violated":"stopped"; }
@@ -1635,7 +1685,9 @@ public class Prims extends Handler {
 			throw new StoppedUploadFailure(new StoppedUploadRecovery(phase,root,target,item,ScriptMigration.identity(before),
 					observed==null?null:ScriptMigration.identity(observed),asset,assetReadbackVerified,
 					runningState,uploadIdentityLimitations(scope,assetReadbackVerified),failure.getClass().getSimpleName(),
-					experienceBefore,selectedExperience,experienceObserved,false));
+					experienceBefore,selectedExperience,experienceObserved,false,stoppedFailureMessage(failure,phase),confirmUnbound,
+					beforeMetadata==null?null:beforeMetadata.category(),observedMetadata==null?null:observedMetadata.category(),
+					readOperation.get()==null||readOperation.get().metrics==null?null:readOperation.get().metrics.snapshot()));
 		}
 	}
 	private static boolean sameScriptItem(TaskInventory.Item a,TaskInventory.Item b) {
@@ -1652,13 +1704,51 @@ public class Prims extends Handler {
 	}
 	private void requireAuthorizedExperience(Connection connection,String experience) throws IOException {
 		if (experience.equals(Experience.ZERO)||!authorizedExperiences(connection).contains(experience)) {
-			throw new IllegalStateException("Experience is not in the agent's fresh creator/contributor compile list");
+			throw new StoppedGuardFailure("Experience is not in the agent's fresh creator/contributor compile list");
 		}
 	}
 	private String associatedExperience(Connection connection,String root,String item) throws IOException {
 		connected(connection);
 		String id=Experience.association(experienceRequest(connection.region(),"GetMetadata","",Experience.metadataRequest(root,item)));
 		connected(connection); return id;
+	}
+	private Experience.MetadataObservation stoppedExperience(Connection connection,String target,String item,boolean confirmUnbound) throws IOException {
+		Experience.MetadataObservation observed=null;
+		CAPS.MetadataDiagnostics diagnostics=null;
+		for (int attempt=0;attempt<3;attempt++) {
+			connected(connection); countMigration("experienceMetadataReads");
+			LLSDMap response;
+			try (CAPS.MetadataTrace trace=CAPS.traceMetadata()) {
+				try { response=experienceRequest(connection.region(),"GetMetadata","",Experience.metadataRequest(target,item)); }
+				catch (IOException failure) { throw new StoppedGuardFailure("Stopped upload Experience request failed; association unknown"); }
+				diagnostics=trace.snapshot();
+			}
+			if (diagnostics!=null&&"read-error-observed".equals(diagnostics.streamRead())) {
+				throw new StoppedGuardFailure("Stopped upload Experience response had a read error; association unknown");
+			}
+			observed=Experience.observeMetadata(response);
+			if ("metadata-field-missing".equals(observed.category())&&!response.keys().isEmpty()) {
+				observed=new Experience.MetadataObservation(null,"metadata-field-missing-nonempty-response");
+			}
+			connected(connection);
+			if (!observed.category().equals("metadata-field-missing")) { break; }
+			if (attempt<2) { countMigration("experienceMetadataRetries"); sleep(100); }
+		}
+		if (observed!=null&&"observed".equals(observed.category())) {
+			if (confirmUnbound&&!Experience.ZERO.equals(observed.experience())) {
+				throw new StoppedGuardFailure("confirmUnbound cannot clear an observed bound Experience; no unbound result accepted");
+			}
+			return observed;
+		}
+		if (confirmUnbound&&observed!=null&&"metadata-field-missing".equals(observed.category())) {
+			return new Experience.MetadataObservation(Experience.ZERO,"confirmed-unbound-metadata-field-missing");
+		}
+		if (confirmUnbound&&observed!=null&&"metadata-response-missing".equals(observed.category())&&
+		    new CAPS.MetadataDiagnostics("complete","no-read-error-observed","undefined").equals(diagnostics)) {
+			return new Experience.MetadataObservation(Experience.ZERO,"confirmed-unbound-metadata-undefined");
+		}
+		throw new StoppedGuardFailure("Stopped upload Experience unavailable: "+(observed==null?"metadata-response-missing":observed.category())+
+			"; association unknown or unsupported for the selected mode");
 	}
 	private Experience.PublicInfo publicExperience(Connection connection,String id) throws IOException {
 		Experience.PublicInfo info=Experience.publicInfo(experienceRequest(connection.region(),"GetExperienceInfo",
@@ -1739,8 +1829,12 @@ public class Prims extends Handler {
 				TaskInventory.Item before=experienceInspectionItem(connection,rootObject,targetObject,rootIdentity,targetIdentity,selected,name);
 				String observed=null,observation;
 				LLSDMap metadata=null; boolean requestFailed=false;
-				try { metadata=experienceRequest(connection.region(),"GetMetadata","",Experience.metadataRequest(target,selected)); }
-				catch (IOException|RuntimeException|AssertionError failure) { requestFailed=true; }
+				CAPS.MetadataDiagnostics diagnostics;
+				try (CAPS.MetadataTrace trace=CAPS.traceMetadata()) {
+					try { metadata=experienceRequest(connection.region(),"GetMetadata","",Experience.metadataRequest(target,selected)); }
+					catch (IOException|RuntimeException|AssertionError failure) { requestFailed=true; }
+					diagnostics=trace.snapshot();
+				}
 				requireExperienceInspectionTarget(connection,rootObject,targetObject,rootIdentity,targetIdentity);
 				if (requestFailed) { observation="metadata-request-failed"; }
 				else {
@@ -1758,7 +1852,7 @@ public class Prims extends Handler {
 					throw new IllegalStateException("Task item changed during Experience inspection");
 				}
 				return new Experience.TargetPreflight(observed,observed==null?"unknown":
-					observed.equals(Experience.ZERO)?"unbound":"bound",observation,authorizationStatus,authorized);
+					observed.equals(Experience.ZERO)?"unbound":"bound",observation,authorizationStatus,authorized,diagnostics);
 			} finally { if (previous==null) { readOperation.remove(); } else { readOperation.set(previous); } }
 		} catch (RuntimeException|AssertionError failure) {
 			throw new IOException("Target Experience preflight unknown: exact owned root/target/item identity, name or freshness unavailable; no result inferred");
@@ -1796,6 +1890,161 @@ public class Prims extends Handler {
 			}
 			if (System.nanoTime()>=deadline) { throw new IllegalStateException("Stage creation response lost; inspect unique stage name, no retry"); }
 			sleep(100);
+		}
+	}
+	private static final String BLANK_CONTROL_SOURCE="default { state_entry() { } }";
+	private static final String BLANK_CONTROL_DESCRIPTION="JSLBot stopped blank control";
+	public record BlankControlResult(String phase,String root,String name,String item,boolean itemVerified,boolean complete,
+	                                 String runningState,String experienceObservation,String experienceBeforeObservation,
+	                                 String experienceInitialReadbackObservation,String experienceReadbackObservation,
+	                                 String experienceRequested,boolean experienceVerified,String compiledAsset,
+	                                 boolean assetReadbackVerified,String uploadPhase,String error,List<String> limitations) {}
+	private Experience.MetadataObservation blankControlMetadata(Connection connection,String root,String item) {
+		connected(connection); LLSDMap response;
+		try { response=experienceRequest(connection.region(),"GetMetadata","",Experience.metadataRequest(root,item)); }
+		catch (IOException failure) { return new Experience.MetadataObservation(null,"metadata-request-failed"); }
+		connected(connection);
+		Experience.MetadataObservation observation=Experience.observeMetadata(response);
+		if ("metadata-field-missing".equals(observation.category())&&!response.keys().isEmpty()) {
+			return new Experience.MetadataObservation(null,"metadata-field-missing-nonempty-response");
+		}
+		return observation;
+	}
+	private static String blankControlAssociation(Experience.MetadataObservation observation) {
+		if ("observed".equals(observation.category())) {
+			if (!Experience.ZERO.equals(observation.experience())) {
+				throw new StoppedGuardFailure("Blank control Experience is observed bound; operation refused");
+			}
+			return "observed-unbound";
+		}
+		if ("metadata-response-missing".equals(observation.category())||"metadata-field-missing".equals(observation.category())) {
+			return "unknown";
+		}
+		throw new StoppedGuardFailure("Blank control Experience metadata unavailable: "+observation.category());
+	}
+	public synchronized String createBlankControl(String root,boolean execute,boolean confirmCreate) throws IOException {
+		root=Reindex.id(root);
+		if (!execute) {
+			return Layout.JSON.toJson(new BlankControlResult("preview",root,null,null,false,false,"not-read",
+				"not-read","not-read","not-read","not-read",null,false,null,false,null,null,
+				List.of("Execution requires a standalone single prim containing only its running capture helper.",
+				"Creates one private stopped script and compiles fixed blank source; no reset, start, replacement or automatic retry.")));
+		}
+		require(confirmCreate,"confirmCreate");
+		final String target=root;
+		try {
+			return operationReads(()->{
+				try { return createBlankControlInOperation(target); }
+				catch (IOException failure) { throw new java.io.UncheckedIOException(failure); }
+			});
+		} catch (java.io.UncheckedIOException failure) { throw failure.getCause(); }
+	}
+	private String createBlankControlInOperation(String root) throws IOException {
+		String name="JSLBlank_"+UUID.randomUUID().toString().replace("-","");
+		String phase="preflight",item=null,running="unknown",association="not-read",beforeMetadata="not-read",
+			initialReadbackMetadata="not-read",readbackMetadata="not-read",requestedExperience=null,asset=null,uploadPhase=null;
+		boolean assetVerified=false,itemVerified=false;
+		Connection connection=connection();
+		ReadOperation operation=readOperation.get(); operation.mutableInventoryRoot=root;
+		try {
+			checkStoppedUploadTarget(connection,root,root);
+			Map<String,TaskInventory.Item> initial=deepStoppedUploadScope(connection,root);
+			List<TaskInventory.Item> existing=taskList(root);
+			if (migrationMembers(connection,root).size()!=1||initial.size()!=1||existing.size()!=1||
+			    !existing.get(0).name().equals("JSLPrimCapture")||
+			    !initial.containsKey(root+":"+Reindex.id(existing.get(0).id()))) {
+				throw new StoppedGuardFailure("Blank control requires one standalone prim with only the running root capture helper");
+			}
+			TaskInventory.Item helper=existing.get(0);
+			FreshPrim rootIdentity=new FreshPrim(resolve(connection.region(),root));
+			migrationCaches.remove(root);
+			phase="create-pending";
+			rootIdentity.check(connection);
+			TaskInventory.Item staged=stagePrivateStoppedScript(connection,root,name,BLANK_CONTROL_DESCRIPTION);
+			item=Reindex.id(staged.id()); itemVerified=true; running="stopped";
+			if (!staged.creator().equalsIgnoreCase(connection.agent())||!staged.description().equals(BLANK_CONTROL_DESCRIPTION)) {
+				throw new StoppedGuardFailure("Created item identity or creator not verified");
+			}
+			phase="created-verification";
+			rootIdentity.check(connection);
+			Map<String,TaskInventory.Item> created=new TreeMap<>(deepStoppedUploadScope(connection,root));
+			TaskInventory.Item scoped=created.remove(root+":"+item);
+			if (scoped==null||!sameScriptItem(staged,scoped)||!sameAsset(staged.asset(),scoped.asset())||
+			    migrationMembers(connection,root).size()!=1||taskList(root).size()!=2) {
+				throw new StoppedGuardFailure("Created item or exact single-prim inventory not verified");
+			}
+			verifyUploadScope(initial,created,null,null);
+			if (!taskList(root).contains(helper)) { throw new StoppedGuardFailure("Existing helper metadata changed"); }
+			phase="experience-before-compile";
+			association="unknown";
+			Experience.MetadataObservation observed=blankControlMetadata(connection,root,item);
+			beforeMetadata=observed.category();
+			if ("observed".equals(beforeMetadata)&&!Experience.ZERO.equals(observed.experience())) { association="observed-bound"; }
+			association=blankControlAssociation(observed);
+			phase="compile-pending";
+			rootIdentity.check(connection);
+			requestedExperience=Experience.ZERO;
+			StoppedUploadRecovery compiled=Layout.JSON.fromJson(
+				uploadStoppedScript(root,root,item,BLANK_CONTROL_SOURCE,true,true,true,Experience.ZERO),
+				StoppedUploadRecovery.class);
+			asset=compiled.compiledAsset(); assetVerified=compiled.assetReadbackVerified();
+			phase="experience-readback";
+			association="unknown";
+			observed=blankControlMetadata(connection,root,item); initialReadbackMetadata=observed.category();
+			if ("observed".equals(initialReadbackMetadata)&&!Experience.ZERO.equals(observed.experience())) { association="observed-bound"; }
+			association=blankControlAssociation(observed);
+			phase="final-verification";
+			rootIdentity.check(connection);
+			Map<String,TaskInventory.Item> finalScope=new TreeMap<>(deepStoppedUploadScope(connection,root));
+			TaskInventory.Item finalItem=finalScope.remove(root+":"+item);
+			if (finalItem==null||!sameScriptItem(staged,finalItem)||
+			    knownAsset(finalItem.asset())&&!sameAsset(asset,finalItem.asset())||
+			    migrationMembers(connection,root).size()!=1||taskList(root).size()!=2||!taskList(root).contains(helper)) {
+				throw new StoppedGuardFailure("Final item, helper or single-prim inventory not verified");
+			}
+			ScriptMigration.requirePrivateItem(finalItem,connection.agent());
+			verifyUploadScope(initial,finalScope,null,null);
+			if (scriptRunning(root,item)) { running="RUNNING - startup barrier violated"; throw new StoppedGuardFailure("Created script unexpectedly running"); }
+			phase="final-experience-readback"; association="unknown";
+			observed=blankControlMetadata(connection,root,item); readbackMetadata=observed.category();
+			if ("observed".equals(readbackMetadata)&&!Experience.ZERO.equals(observed.experience())) { association="observed-bound"; }
+			association=blankControlAssociation(observed);
+			List<String> limitations=new ArrayList<>(uploadIdentityLimitations(finalScope,assetVerified));
+			if (!"observed".equals(beforeMetadata)||!"observed".equals(initialReadbackMetadata)||!"observed".equals(readbackMetadata)) {
+				limitations.add("Zero Experience was explicitly requested on the fresh blank item; missing metadata is unknown, not independent association proof.");
+			}
+			return Layout.JSON.toJson(new BlankControlResult("complete",root,name,item,true,true,"stopped",association,
+				beforeMetadata,initialReadbackMetadata,readbackMetadata,requestedExperience,"observed-unbound".equals(association),
+				asset,assetVerified,null,null,List.copyOf(limitations)));
+		} catch (IOException|RuntimeException failure) {
+			if (failure instanceof StoppedUploadFailure upload) {
+				asset=upload.recovery.compiledAsset(); assetVerified=upload.recovery.assetReadbackVerified();
+				running=upload.recovery.runningState(); uploadPhase=upload.recovery.phase();
+			}
+			if (item==null&&phase.equals("create-pending")) {
+				try {
+					connected(connection);
+					List<TaskInventory.Item> candidates=taskList(root).stream().filter(i->i.name().equals(name)).toList();
+					if (candidates.size()==1) { item=Reindex.id(candidates.get(0).id()); }
+				} catch (RuntimeException unavailable) { running="unknown"; }
+			}
+			if (item!=null) {
+				try {
+					connected(connection);
+					boolean currentRunning=scriptRunning(root,item);
+					if (currentRunning||!running.startsWith("RUNNING")) { running=currentRunning?"RUNNING - startup barrier violated":"stopped"; }
+				}
+				catch (RuntimeException unavailable) {
+					running=running.startsWith("RUNNING")?running+"; current readback unknown":"unknown";
+				}
+			}
+			List<String> limitations=List.of("Creation or compilation may have succeeded. Inspect the exact root, unique name and item before any action.",
+				"Do not retry, remove, start or reset automatically. Missing Experience metadata is unknown, not unbound.",
+				"Independent task asset readback may be hidden; source contents are not independently fetched.");
+			BlankControlResult recovery=new BlankControlResult(phase,root,name,item,itemVerified,false,running,association,
+				beforeMetadata,initialReadbackMetadata,readbackMetadata,requestedExperience,false,asset,assetVerified,
+				uploadPhase,failure instanceof StoppedGuardFailure?failure.getMessage():failure.getClass().getSimpleName(),limitations);
+			throw new IOException("Blank control incomplete; Recovery="+Layout.JSON.toJson(recovery));
 		}
 	}
 	public record ExperienceTestResult(String root,String item,String name,String experienceId,String experienceName,
@@ -1928,17 +2177,59 @@ public class Prims extends Handler {
 		return connection.region().getObjects().stream().map(connection.region()::getObject)
 			.filter(p->p==root||p.primState!=null&&p.primState.parentId()==root.id.value).toList();
 	}
-	private static String migrationState(ObjectData object) {
-		PrimTracking.State s=object.primState;
-		return ScriptMigration.hash(Layout.JSON.toJson(new PrimTracking.State(s.uuid(),s.localId(),s.parentId(),s.pcode(),
-			s.attachmentState(),s.flags(),s.position(),s.rotation(),s.scale(),s.shape(),s.textureEntry(),s.text(),s.mediaUrl(),0))
-			.getBytes(StandardCharsets.UTF_8));
+	private static PrimTracking.State migrationState(PrimTracking.State s) {
+		// Create-selected is a delivery hint; absent compressed hover text has no transmitted style.
+		Layout.Text text=s.text().value().isEmpty()?new Layout.Text("",new Layout.Vec(0,0,0),0):s.text();
+		return new PrimTracking.State(s.uuid(),s.localId(),s.parentId(),s.pcode(),
+			s.attachmentState(),s.flags()&~2,s.position(),s.rotation(),s.scale(),s.shape(),s.textureEntry(),text,s.mediaUrl(),0);
 	}
-	private static String migrationProperties(ObjectData object) {
+	private static PrimTracking.State migrationComparableState(PrimTracking.State before,PrimTracking.RotationEncoding beforeEncoding,
+	                                                           PrimTracking.State after,PrimTracking.RotationEncoding afterEncoding) {
+		if (!before.rotation().equals(after.rotation())&&rotationQuantizationMatches(before.rotation(),beforeEncoding,
+		    after.rotation(),afterEncoding)) {
+			return new PrimTracking.State(after.uuid(),after.localId(),after.parentId(),after.pcode(),after.attachmentState(),
+				after.flags(),after.position(),before.rotation(),after.scale(),after.shape(),after.textureEntry(),after.text(),after.mediaUrl(),0);
+		}
+		return after;
+	}
+	private static boolean rotationQuantizationMatches(Layout.Rotation before,PrimTracking.RotationEncoding beforeEncoding,
+	                                                   Layout.Rotation after,PrimTracking.RotationEncoding afterEncoding) {
+		int terse=(beforeEncoding==PrimTracking.RotationEncoding.TERSE?1:0)+(afterEncoding==PrimTracking.RotationEncoding.TERSE?1:0);
+		if (terse==0||beforeEncoding==null||afterEncoding==null||
+		    beforeEncoding==PrimTracking.RotationEncoding.UNKNOWN||afterEncoding==PrimTracking.RotationEncoding.UNKNOWN) { return false; }
+		double a=Math.sqrt(before.x()*before.x()+before.y()*before.y()+before.z()*before.z()+before.w()*before.w());
+		double b=Math.sqrt(after.x()*after.x()+after.y()*after.y()+after.z()*after.z()+after.w()*after.w());
+		if (!(a>0&&b>0)) { return false; }
+		double dx=before.x()/a-after.x()/b,dy=before.y()/a-after.y()/b,dz=before.z()/a-after.z()/b,dw=before.w()/a-after.w()/b;
+		// Four unsigned 16-bit components each differ by at most one 2/65535 bin before normalization.
+		double epsilon=4.0/65535.0;
+		double bound=terse*2*Math.sin(Math.asin(epsilon)/2);
+		return Math.sqrt(dx*dx+dy*dy+dz*dz+dw*dw)<=Math.nextUp(bound);
+	}
+	private static String numericStateDrift(PrimTracking.State before,PrimTracking.State after) {
+		List<String> values=new ArrayList<>();
+		if (!before.position().equals(after.position())) { values.add("position before="+before.position()+" observed="+after.position()); }
+		if (!before.rotation().equals(after.rotation())) { values.add("rotation before="+before.rotation()+" observed="+after.rotation()); }
+		if (!before.scale().equals(after.scale())) { values.add("scale before="+before.scale()+" observed="+after.scale()); }
+		if (before.parentId()!=after.parentId()) { values.add("parentId before="+before.parentId()+" observed="+after.parentId()); }
+		if (before.pcode()!=after.pcode()) { values.add("pcode before="+before.pcode()+" observed="+after.pcode()); }
+		if (before.attachmentState()!=after.attachmentState()) { values.add("attachmentState before="+before.attachmentState()+" observed="+after.attachmentState()); }
+		if (before.flags()!=after.flags()) { values.add("flags before="+before.flags()+" observed="+after.flags()); }
+		if (!before.shape().equals(after.shape())) { values.add("shape before="+before.shape()+" observed="+after.shape()); }
+		return values.isEmpty()?"":"; "+String.join("; ",values);
+	}
+	private static ObjectData.Properties migrationProperties(ObjectData object) {
 		ObjectData.Properties p=object.fullProperties;
-		return ScriptMigration.hash(Layout.JSON.toJson(new ObjectData.Properties(p.name(),p.description(),p.owner(),p.group(),
-			p.creator(),p.lastOwner(),p.ownerMask(),p.groupMask(),p.everyoneMask(),"ObjectProperties",0,null,p.baseMask(),p.nextOwnerMask()))
-			.getBytes(StandardCharsets.UTF_8));
+		return new ObjectData.Properties(p.name(),p.description(),p.owner(),p.group(),
+			p.creator(),p.lastOwner(),p.ownerMask(),p.groupMask(),p.everyoneMask(),"ObjectProperties",0,null,p.baseMask(),p.nextOwnerMask());
+	}
+	private static String migrationFieldsChanged(Object before,Object after) {
+		var old=Layout.JSON.toJsonTree(before).getAsJsonObject(); var current=Layout.JSON.toJsonTree(after).getAsJsonObject();
+		return old.keySet().stream().filter(key->!Objects.equals(old.get(key),current.get(key))).sorted()
+			.collect(java.util.stream.Collectors.joining(","));
+	}
+	private static String fingerprintHash(Object observation) {
+		return ScriptMigration.hash(Layout.JSON.toJson(observation).getBytes(StandardCharsets.UTF_8));
 	}
 	private MigrationCache migrationCache(Connection connection,String root,Map<String,TaskInventory.Item> scripts,
 	                                     List<WarmEdits.Binding> bindings) {
@@ -1947,7 +2238,8 @@ public class Prims extends Handler {
 		for (ObjectData object:migrationMembers(connection,root)) {
 			String uuid=Reindex.id(object.fullid.toUUIDString());
 			PrimTracking.ExtraParams extraParams=object.extraParams;
-			String unavailable=object.primState==null||object.fullProperties==null?"missing-complete-observation":
+			PrimTracking.State liveState=object.primState;
+			String unavailable=liveState==null||object.fullProperties==null?"missing-complete-observation":
 				!object.crcKnown||object.crc==0?"missing-crc":extraParams==null?"missing-extra-parameters":
 				object.fullProperties.inventorySerial()==null?"missing-inventory-serial":
 				operation!=null&&operation.inventoryAnomalies.contains(uuid)?"inventory-header-serial-mismatch":null;
@@ -1960,14 +2252,15 @@ public class Prims extends Handler {
 				return null;
 			}
 			stamps.put(uuid,new MigrationPrim(new FreshPrim(object),object.crc,
-				object.fullProperties.inventorySerial(),migrationState(object),migrationProperties(object),extraParams));
+				object.fullProperties.inventorySerial(),migrationState(liveState),migrationProperties(object),extraParams,liveState.rotationEncoding()));
 		}
 		MigrationCache cache=new MigrationCache(connection,root,stamps,scripts);
 		cache.otherRootItems=operation==null?Map.of():operation.otherRootItems;
+		cache.otherTaskItems=operation==null?Map.of():operation.otherTaskItems;
 		cache.bindings=bindings==null?migrationBindings(root):bindings;
 		if (!cache.bindings.stream().map(b->Reindex.id(b.uuid())).collect(java.util.stream.Collectors.toSet()).equals(stamps.keySet())||
 		    cache.bindings.size()!=stamps.size()) {
-			throw new IllegalStateException("Fingerprint link bindings do not match refreshed membership");
+			throw new StoppedGuardFailure("Fingerprint link bindings do not match refreshed membership");
 		}
 		return cache;
 	}
@@ -1986,8 +2279,15 @@ public class Prims extends Handler {
 			if (!stamp.extraParams().equals(object.extraParams)) { return "extra-parameters-changed:"+entry.getKey(); }
 			if (object.fullProperties.inventorySerial()==null) { return "missing-inventory-serial:"+entry.getKey(); }
 			if (conflictingUpdateOwner(object,connection.agent())) { return "conflicting-update-owner:"+entry.getKey(); }
-			if (!migrationState(object).equals(stamp.state())||!migrationProperties(object).equals(stamp.properties())) {
-				return "observed-prim-drift:"+entry.getKey();
+			PrimTracking.State liveState=object.primState, state=migrationState(liveState);
+			PrimTracking.State comparable=migrationComparableState(stamp.state(),stamp.rotationEncoding(),state,liveState.rotationEncoding());
+			ObjectData.Properties properties=migrationProperties(object);
+			if (!comparable.equals(stamp.state())) {
+				return "observed-prim-drift:"+entry.getKey()+":state."+migrationFieldsChanged(stamp.state(),comparable)+
+					numericStateDrift(stamp.state(),comparable);
+			}
+			if (!properties.equals(stamp.properties())) {
+				return "observed-prim-drift:"+entry.getKey()+":properties."+migrationFieldsChanged(stamp.properties(),properties);
 			}
 			// Root inventory is intentionally mutable; its fresh item readback is checked by the orchestration.
 			if (!entry.getKey().equals(root)&&(object.crc!=stamp.crc()||
@@ -2022,11 +2322,11 @@ public class Prims extends Handler {
 				List<TaskInventory.Item> rootItems=taskList(root);
 				operation.otherRootItems=otherItems(rootItems);
 				if (!cache.otherRootItems.equals(operation.otherRootItems)||operation.inventoryAnomalies.contains(root)) {
-					throw new IllegalStateException("Root inventory changed outside the checked script mutations; full revalidation required");
+					throw new StoppedGuardFailure("Root inventory changed outside the checked script mutations; full revalidation required");
 				}
 				for (TaskInventory.Item script:rootItems) {
 					if (script.script()&&result.put(root+":"+Reindex.id(script.id()),script)!=null) {
-						throw new IllegalStateException("Duplicate root script identity during warm verification");
+						throw new StoppedGuardFailure("Duplicate root script identity during warm verification");
 					}
 				}
 				if (first) { verifyUploadScope(cache.scripts,result,null,null); }
@@ -2049,27 +2349,67 @@ public class Prims extends Handler {
 			if (operation.metrics!=null) { operation.metrics.escalations.add(mismatch); }
 		}
 		operation.migration=null; operation.batch=null;
-		Map<String,TaskInventory.Item> scope=deepStoppedUploadScope(connection,root);
+		boolean cold=canRevalidateCold(operation,cache);
+		boolean forceInventory=operation.forceInventory;
+		Map<String,TaskInventory.Item> scope;
+		try {
+			operation.forceInventory|=cold;
+			scope=deepStoppedUploadScope(connection,root);
+		} finally { operation.forceInventory=forceInventory; }
 		if (cache!=null) {
 			if (first) { verifyUploadScope(cache.scripts,scope,null,null); }
+			if (cold) {
+				verifyUploadScope(cache.scripts,scope,null,null);
+				if (!cache.otherTaskItems.equals(operation.otherTaskItems)) {
+					throw new StoppedGuardFailure("Cold fingerprint revalidation found changed non-script inventory; no upload sent");
+				}
+				MigrationCache fresh=migrationCache(connection,root,scope,null);
+				if (fresh==null||!fresh.prims.keySet().equals(cache.prims.keySet())||!fresh.bindings.equals(cache.bindings)) {
+					throw new StoppedGuardFailure("Cold fingerprint revalidation could not verify exact membership/bindings; no upload sent");
+				}
+				for (var entry:cache.prims.entrySet()) {
+					MigrationPrim old=entry.getValue(),now=fresh.prims.get(entry.getKey());
+					old.identity().check(connection);
+					PrimTracking.State comparable=migrationComparableState(old.state(),old.rotationEncoding(),now.state(),now.rotationEncoding());
+					if (old.identity().object()!=now.identity().object()||
+					    !old.state().equals(comparable)||
+					    !old.properties().equals(now.properties())||
+					    !(old.extraParams().equals(now.extraParams())||old.extraParams().types().isEmpty()&&now.extraParams().types().isEmpty())) {
+						throw new StoppedGuardFailure("Cold fingerprint revalidation found persistent property/ExtraParams drift; no upload sent: "+
+							entry.getKey()+"; initial="+mismatch+numericStateDrift(old.state(),comparable));
+					}
+				}
+				String unsettled=migrationMismatch(connection,root,fresh);
+				if (unsettled!=null) { throw new StoppedGuardFailure("Cold fingerprint did not settle after revalidation: "+unsettled); }
+				operation.coldRevalidated=true; operation.migration=fresh;
+				operation.batch=readBatch(connection,migrationMembers(connection,root));
+				countMigration("coldFingerprintRevalidations"); return scope;
+			}
 			verifyMigrationExtras(cache);
 			if (cache.baseline==null) {
-				throw new IllegalStateException("Stopped fingerprint mismatch; full registration required before retry: "+mismatch);
+				throw new StoppedGuardFailure("Stopped fingerprint mismatch; next operation requires fresh scope registration; inspect any uncertain upload before retry: "+mismatch);
 			}
 			verifyMigrationLayout(cache.baseline,operation.metrics);
 			WarmEdits.checkBindings(cache.baseline,migrationBindings(root));
 		}
 		operation.batch=readBatch(connection,migrationMembers(connection,root));
 		operation.migration=migrationCache(connection,root,scope,null);
+		if (cache==null&&operation.stoppedInPlace&&!operation.uploadAttempted&&operation.coldRegistration==null) {
+			operation.coldRegistration=operation.migration;
+		}
 		if (operation.migration!=null&&cache!=null) {
 			operation.migration.baseline=cache.baseline; operation.migration.baselineSha256=cache.baselineSha256;
 		}
 		return scope;
 	}
+	private static boolean canRevalidateCold(ReadOperation operation,MigrationCache cache) {
+		return cache!=null&&operation.stoppedInPlace&&!operation.uploadAttempted&&!operation.coldRevalidated&&
+			cache==operation.coldRegistration&&cache.baseline==null;
+	}
 	private void finishMigrationCache(ReadOperation operation,Map<String,TaskInventory.Item> scripts) {
 		if (operation.migration==null) { return; }
 		String mismatch=migrationMismatch(operation.connection,operation.migration.root,operation.migration);
-		if (mismatch!=null) { throw new IllegalStateException("Fingerprint changed before completion: "+mismatch); }
+		if (mismatch!=null) { throw new StoppedGuardFailure("Fingerprint changed before completion: "+mismatch); }
 		MigrationCache next=migrationCache(operation.connection,operation.migration.root,scripts,operation.migration.bindings);
 		if (next==null) { return; }
 		next.baseline=operation.migration.baseline; next.baselineSha256=operation.migration.baselineSha256;
@@ -2081,14 +2421,18 @@ public class Prims extends Handler {
 		ReadOperation operation=readOperation.get();
 		if (operation==null||!operation.scopedMigration||operation.migration==null) { return; }
 		String mismatch=migrationMismatch(operation.connection,operation.migration.root,operation.migration);
-		if (mismatch!=null) { throw new IllegalStateException("Fingerprint changed before mutation; full revalidation required: "+mismatch); }
+		if (mismatch!=null&&canRevalidateCold(operation,operation.migration)) {
+			Map<String,TaskInventory.Item> expected=operation.migration.scripts;
+			verifyUploadScope(expected,stoppedUploadScope(operation.connection,operation.migration.root),null,null); return;
+		}
+		if (mismatch!=null) { throw new StoppedGuardFailure("Fingerprint changed before mutation; full revalidation required: "+mismatch); }
 	}
 	private ScriptMigration.Fingerprint migrationTag(ReadOperation operation) {
 		MigrationCache cache=operation.migration;
 		if (cache==null) { return new ScriptMigration.Fingerprint(1,null,null,"unavailable-requires-full-read",null,List.of(),Map.of(),null,null); }
 		Map<String,ScriptMigration.PrimFingerprint> prims=new TreeMap<>();
 		cache.prims.forEach((id,stamp)->prims.put(id,new ScriptMigration.PrimFingerprint(Integer.toUnsignedLong(stamp.crc()),
-			stamp.serial(),stamp.state(),stamp.properties(),stamp.extraParams())));
+			stamp.serial(),fingerprintHash(stamp.state()),fingerprintHash(stamp.properties()),stamp.extraParams())));
 		return new ScriptMigration.Fingerprint(1,cache.revision,cache.parentRevision==null?"registration":cache.parentRevision,
 			"warm-observed-not-cold-trusted",cache.root,cache.bindings,prims,ScriptMigration.hash(Layout.JSON.toJson(
 				cache.scripts.entrySet().stream().collect(java.util.stream.Collectors.toMap(Map.Entry::getKey,
@@ -2105,7 +2449,7 @@ public class Prims extends Handler {
 	private static void verifyMigrationExtras(MigrationCache cache) {
 		for (var entry:cache.prims.entrySet()) {
 			if (!entry.getValue().extraParams().equals(entry.getValue().identity().object().extraParams)) {
-				throw new IllegalStateException("Extra parameters differ after deep read; full registration required before retry: "+entry.getKey());
+				throw new StoppedGuardFailure("Extra parameters differ after deep read; full registration required before retry: "+entry.getKey());
 			}
 		}
 	}
@@ -2173,27 +2517,29 @@ public class Prims extends Handler {
 		countMigration("scopeHelperProbes");
 		Capture.Meta meta=probeHelper(rootId);
 		if (meta.count()!=members.size()||meta.attachmentPoint()!=0||!meta.root().equalsIgnoreCase(rootId)) {
-			throw new IllegalStateException("Complete standalone script scope unavailable; no safe startup barrier");
+			throw new StoppedGuardFailure("Complete standalone script scope unavailable; no safe startup barrier");
 		}
 		return batchedReads(connection,members,null,()->stoppedUploadMembers(connection,rootId,members));
 	}
 	private Map<String,TaskInventory.Item> stoppedUploadMembers(Connection connection,String rootId,List<ObjectData> members) {
-		Map<String,TaskInventory.Item> result=new TreeMap<>(); int helpers=0;
+		Map<String,TaskInventory.Item> result=new TreeMap<>(),others=new TreeMap<>(); int helpers=0;
 		for (ObjectData p:members) {
 			String uuid=Reindex.id(p.fullid.toUUIDString()); checkStoppedUploadTarget(connection,rootId,uuid);
 			List<TaskInventory.Item> items=taskList(uuid);
 			ReadOperation operation=readOperation.get();
 			if (operation!=null&&operation.scopedMigration&&uuid.equals(rootId)) { operation.otherRootItems=otherItems(items); }
+			otherItems(items).forEach((id,item)->others.put(uuid+":"+id,item));
 			for (TaskInventory.Item script:items) {
 				if (!script.script()) { continue; }
 				String key=uuid+":"+Reindex.id(script.id());
-				if (result.put(key,script)!=null) { throw new IllegalStateException("Duplicate script identity in stopped-upload scope"); }
+				if (result.put(key,script)!=null) { throw new StoppedGuardFailure("Duplicate script identity in stopped-upload scope"); }
 				boolean helper=uuid.equals(rootId)&&script.name().equals("JSLPrimCapture");
 				if (helper) { helpers++; }
 			}
 		}
-		if (helpers!=1) { throw new IllegalStateException("Unique unchanged root capture helper unavailable"); }
+		if (helpers!=1) { throw new StoppedGuardFailure("Unique unchanged root capture helper unavailable"); }
 		verifyStoppedStates(rootId,result);
+		if (readOperation.get()!=null) { readOperation.get().otherTaskItems=Map.copyOf(others); }
 		return result;
 	}
 	private static Map<String,TaskInventory.Item> otherItems(List<TaskInventory.Item> items) {
@@ -2203,7 +2549,7 @@ public class Prims extends Handler {
 		}
 		return Map.copyOf(result);
 	}
-	private static final class ScopeStateFailure extends IllegalStateException {
+	private static final class ScopeStateFailure extends StoppedGuardFailure {
 		final String key;
 		final boolean runtimeRunning;
 		ScopeStateFailure(String key,Boolean running,boolean helper) {
@@ -2225,13 +2571,13 @@ public class Prims extends Handler {
 	}
 	private static void verifyUploadScope(Map<String,TaskInventory.Item> before,Map<String,TaskInventory.Item> after,
 	                                      String changed,String asset) {
-		if (!before.keySet().equals(after.keySet())) { throw new IllegalStateException("Task script membership changed during stopped upload"); }
+		if (!before.keySet().equals(after.keySet())) { throw new StoppedGuardFailure("Task script membership changed during stopped upload"); }
 		for (var entry:before.entrySet()) {
 			TaskInventory.Item now=after.get(entry.getKey());
 			boolean hiddenReplacement=entry.getKey().equals(changed)&&!knownAsset(now.asset());
 			if (!sameScriptItem(entry.getValue(),now)||!hiddenReplacement&&
 			    !sameAsset(entry.getKey().equals(changed)?asset:entry.getValue().asset(),now.asset())) {
-				throw new IllegalStateException("Unexpected script/helper identity or asset change: "+entry.getKey());
+				throw new StoppedGuardFailure("Unexpected script/helper identity or asset change: "+entry.getKey());
 			}
 		}
 	}
@@ -4631,9 +4977,10 @@ public class Prims extends Handler {
 		@Param(name="file",description="Local preprocessed LSL source") String file,
 		@Param(name="execute",description="Explicit true to upload; otherwise preview") String execute,
 		@Param(name="confirmReplace",description="Explicit true replacement confirmation") String confirm,
-		@Param(name="experience",description="Optional authorized nonzero Experience UUID; omission preserves freshly observed association") String experience) throws IOException {
+		@Param(name="experience",description="Optional authorized nonzero Experience UUID; omission preserves freshly observed association") String experience,
+		@Param(name="confirmUnbound",description="Explicit unbound mode: reject bound association; accept observed zero, empty map or fully read top-level undefined metadata") String confirmUnbound) throws IOException {
 		localFile(event); return uploadStoppedScript(root,target,item,Files.readString(Path.of(file)),flag(execute),flag(confirm),
-			experience==null||experience.isBlank()?null:experience);
+			experience==null||experience.isBlank()?null:experience,flag(confirmUnbound));
 	}
 	@CmdHelp(description="Read-only original task script Experience association and fresh creator/contributor compile authorization; no source")
 	public String primExperiencePreflightCommand(CommandEvent event,
@@ -4648,6 +4995,13 @@ public class Prims extends Handler {
 		@Param(name="item",description="Exact owned task script UUID") String item,
 		@Param(name="name",description="Exact task script name") String name) throws IOException {
 		return Layout.JSON.toJson(experienceTargetPreflight(root,target,item,name));
+	}
+	@CmdHelp(description="Create one fixed-source private unbound stopped script on a single-prim helper-only control")
+	public String primBlankControlCreateCommand(CommandEvent event,
+		@Param(name="root",description="Exact bot-owned standalone single-prim control root UUID") String root,
+		@Param(name="execute",description="Explicit true to create; otherwise preview") String execute,
+		@Param(name="confirmCreate",description="Explicit true confirmation") String confirm) throws IOException {
+		return createBlankControl(root,flag(execute),flag(confirm));
 	}
 	@CmdHelp(description="Create/compile only a new unique private stopped Experience test; never replaces, starts or deletes originals")
 	public String primExperienceTestCreateCommand(CommandEvent event,
