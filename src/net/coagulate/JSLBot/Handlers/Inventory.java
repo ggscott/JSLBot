@@ -570,17 +570,136 @@ public class Inventory extends Handler implements Runnable {
 	private InventoryItem cachePrimResponse(LLUUID id,LLSDMap reply) throws IOException {
 			if (reply==null||!(reply.get("items") instanceof LLSDArray found)) { throw new IOException("Invalid FetchInventory2 response"); }
 			if (found.get().isEmpty()) { throw new ItemUnavailableException("Inventory item not delivered/available: "+id.toUUIDString()); }
-			if (found.get().size()!=1||!(found.get().get(0) instanceof LLSDMap data)) { throw new IOException("Unexpected inventory item response"); }
-			if (!id.equals(new LLUUID(primUUID(data,"item_id")))) { throw new IOException("FetchInventory2 returned a different item; cache unchanged"); }
-			if (!(data.get("permissions") instanceof LLSDMap permissions)||
-			    !bot.getUUID().equals(new LLUUID(primUUID(permissions,"owner_id")))) {
-				throw new IOException("Returned inventory item is not owned by the bot; cache unchanged");
+			LLSDMap data=null;
+			LLUUID companion=null;
+			for (Atomic raw:found.get()) {
+				if (!(raw instanceof LLSDMap row)) { throw new IOException("Malformed FetchInventory2 item"); }
+				requireAgentItem(row);
+				LLUUID returned=new LLUUID(primUUID(row,"item_id"));
+				if (id.equals(returned)&&data==null) { data=row; }
+				else if (!id.equals(returned)&&companion==null) { companion=returned; }
+				else { throw new IOException("Unexpected/duplicate inventory item response; cache unchanged"); }
+			}
+			// A link fetch may also carry its target, in either order. Never cache or substitute the companion.
+			if (data==null||companion!=null&&(integer(data,"type")!=24||companion.equals(new LLUUID())||
+			    !companion.equals(new LLUUID(primUUID(data,"asset_id"))))) {
+				throw new IOException("FetchInventory2 returned a different item; cache unchanged");
 			}
 			if (!(data.get("name") instanceof LLSDString name)||!(data.get("desc") instanceof LLSDString desc)) {
 				throw new IOException("Returned inventory item is missing labels; cache unchanged");
 			}
 			return processItem(id,new LLUUID(primUUID(data,"parent_id")),name.toString(),
 				new LLUUID(primUUID(data,"asset_id")),integer(data,"type"),integer(data,"inv_type"),desc.toString(),data);
+	}
+	private void requireAgentItem(LLSDMap row) throws IOException {
+		if (!(row.get("permissions") instanceof LLSDMap permissions)||
+		    !bot.getUUID().equals(new LLUUID(primUUID(permissions,"owner_id")))) {
+			throw new IOException("Returned inventory item is not owned by the bot; cache unchanged");
+		}
+	}
+
+	private InventoryCategory currentOutfitFolder() throws IOException {
+		synchronized(inventory) {
+			if (!inventorycomplete) { throw new IOException("Inventory download incomplete; Current Outfit unknown"); }
+			LLUUID root=bot.getInventoryRoot();
+			if (root==null||root.equals(new LLUUID())) { throw new IOException("Inventory root unavailable"); }
+			InventoryCategory cof=null;
+			for (InventoryAtom atom:inventory.values()) {
+				if (atom instanceof InventoryCategory folder&&folder.type==46&&bot.getUUID().equals(folder.agentid)) {
+					if (cof!=null||!folder.parentid.equals(root)||folder.id.equals(root)||folder.id.equals(new LLUUID())) {
+						throw new IOException("Ambiguous or invalid system Current Outfit folder");
+					}
+					cof=folder;
+				}
+			}
+			if (cof==null) { throw new IOException("Bot-owned system Current Outfit folder unavailable"); }
+			return cof;
+		}
+	}
+	record OutfitEntry(String link,String target,String linkName,String targetName,String resolution) {}
+	record Outfit(String folder,Integer version,long observedAtMillis,List<OutfitEntry> entries) {}
+	private record OutfitTarget(int type,String name,String status) {}
+
+	Outfit readCurrentOutfit(Runnable checkConnection) throws IOException {
+		checkConnection.run();
+		InventoryCategory cof=currentOutfitFolder();
+		LLSDMap response;
+		try { response=requestPrimFolder(cof.id); }
+		catch (IOException e) { throw new IOException("Current Outfit folder request failed; no fresh listing"); }
+		checkConnection.run();
+		LLSDMap folder=exactPrimFolder(cof.id,response);
+		long observedAt=System.currentTimeMillis();
+		long deadline=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(30);
+		if (folder.get("owner_id")!=null&&!bot.getUUID().equals(new LLUUID(primUUID(folder,"owner_id")))) {
+			throw new IOException("Current Outfit folder reply owner mismatch");
+		}
+		Map<String,LLSDMap> direct=new LinkedHashMap<>(),bundled=new HashMap<>();
+		Set<String> ids=new HashSet<>(),linked=new HashSet<>();
+		for (Atomic raw:((LLSDArray)folder.get("items")).get()) {
+			if (!(raw instanceof LLSDMap row)) { throw new IOException("Malformed Current Outfit item"); }
+			String id=primUUID(row,"item_id");
+			if (!ids.add(id)||new LLUUID(id).equals(new LLUUID())) { throw new IOException("Ambiguous Current Outfit item identity"); }
+			requireAgentItem(row);
+			if (cof.id.equals(new LLUUID(primUUID(row,"parent_id")))) {
+				direct.put(id,row);
+				if (integer(row,"type")==24) { linked.add(primUUID(row,"asset_id")); }
+			} else { bundled.put(id,row); }
+		}
+		if (!linked.containsAll(bundled.keySet())) { throw new IOException("Unexpected nonmember in Current Outfit reply"); }
+		Integer version=folder.get("version")==null?null:integer(folder,"version");
+		int subfolders=0;
+		for (Atomic category:((LLSDArray)folder.get("categories")).get()) {
+			if (!(category instanceof LLSDMap row)) { throw new IOException("Malformed Current Outfit subfolder"); }
+			if (cof.id.equals(new LLUUID(primUUID(row,"parent_id")))) { subfolders++; }
+		}
+		if (version!=null&&(version<0||version<cof.version)) {
+			throw new IOException("Stale Current Outfit version "+version+" (cached "+cof.version+")");
+		}
+		if (folder.get("descendents")!=null) {
+			int expected=integer(folder,"descendents"),actual=direct.size()+subfolders;
+			if (expected!=actual) { throw new IOException("Incomplete Current Outfit listing: expected "+expected+" direct members, received "+actual); }
+		}
+		Map<String,OutfitTarget> targets=new HashMap<>();
+		List<OutfitEntry> entries=new ArrayList<>();
+		for (var member:direct.entrySet()) {
+			String id=member.getKey(); LLSDMap row=member.getValue(); int type=integer(row,"type");
+			if (type!=24&&type!=6) { continue; } // Do not traverse folder links or report non-object direct members.
+			if (!(row.get("name") instanceof LLSDString name)) { throw new IOException("Missing Current Outfit item name"); }
+			if (type==6) { entries.add(new OutfitEntry(null,id,null,name.toString(),"direct-object")); continue; }
+			String target=primUUID(row,"asset_id");
+			OutfitTarget resolved=targets.get(target);
+			if (resolved==null) {
+				checkConnection.run();
+				resolved=resolveOutfitTarget(new LLUUID(target),bundled.getOrDefault(target,direct.get(target)),deadline);
+				targets.put(target,resolved);
+			}
+			String status=switch (resolved.type()) {
+				case 6 -> "resolved";
+				case 24,25 -> "nested-link-not-followed";
+				case -1 -> resolved.status().equals("resolved")?"unknown-target-type":resolved.status();
+				default -> null;
+			};
+			if (status!=null) {
+				entries.add(new OutfitEntry(id,target,name.toString(),resolved.name(),status));
+			}
+		}
+		checkConnection.run();
+		var current=currentOutfitFolder();
+		if (!current.id.equals(cof.id)||current.version!=cof.version) { throw new IOException("Current Outfit folder changed during inspection"); }
+		return new Outfit(cof.id.toUUIDString(),version,observedAt,List.copyOf(entries));
+	}
+	private OutfitTarget resolveOutfitTarget(LLUUID id,LLSDMap included,long deadline) throws IOException {
+		if (id.equals(new LLUUID())) { return new OutfitTarget(-1,null,"missing-target-id"); }
+		if (included!=null) {
+			if (!(included.get("name") instanceof LLSDString label)) { throw new IOException("Missing bundled target name"); }
+			return new OutfitTarget(integer(included,"type"),label.toString(),"resolved");
+		}
+		if (System.nanoTime()-deadline>=0) { return new OutfitTarget(-1,null,"target-read-budget-expired"); }
+		try {
+			InventoryItem exact=refreshInventoryItem(id);
+			return new OutfitTarget(exact.type,exact.name,"resolved");
+		} catch (ItemUnavailableException e) { return new OutfitTarget(-1,null,"target-unavailable"); }
+		catch (IOException e) { return new OutfitTarget(-1,null,"target-read-unverified"); }
 	}
 	/** Resolve only the authenticated agent's system Trash. Reject stale or already trashed sources. */
 	LLUUID trashDestination(InventoryItem source) {

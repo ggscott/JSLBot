@@ -643,11 +643,14 @@ public class Prims extends Handler {
 		"Groin","Left Hind Foot","Right Hind Foot");
 	private record WornRoot(String rootUuid,long localId,long parentId,Integer attachmentPoint,String pointName,
 	                        String name,String attachmentItemId,boolean geometryFresh,boolean propertiesFresh,List<String> issues) {}
+	private record WornObservation(String scope,long observedAtMillis,boolean complete,List<String> issues,List<WornRoot> roots) {}
 
 	@CmdHelp(description="Inspect observed worn body and HUD attachment roots (read-only, local console)")
 	public String attachmentsCommand(CommandEvent event) {
 		if (!event.localConsole()) { throw new IllegalArgumentException("Attachment inspection requires the local console"); }
-		Connection connection=connection();
+		return Layout.JSON.toJsonTree(observeWornRoots(connection())).toString();
+	}
+	private WornObservation observeWornRoots(Connection connection) {
 		Regional region=connection.region();
 		ObjectData avatar=wearer(connection);
 		if (!avatar.agent) { throw new IllegalStateException("Bot avatar identity unverified; cannot inspect worn roots"); }
@@ -703,8 +706,42 @@ public class Prims extends Handler {
 		}
 		connected(connection);
 		rows.sort(Comparator.comparing(WornRoot::attachmentPoint,Comparator.nullsLast(Integer::compare)).thenComparing(WornRoot::localId));
-		return Layout.JSON.toJsonTree(Map.of("scope","observed direct roots in current circuit","observedAtMillis",System.currentTimeMillis(),
-			"complete",issues.isEmpty()&&rows.stream().allMatch(row->row.issues().isEmpty()),"issues",issues,"roots",rows)).toString();
+		return new WornObservation("observed direct roots in current circuit",System.currentTimeMillis(),
+			issues.isEmpty()&&rows.stream().allMatch(row->row.issues().isEmpty()),issues,rows);
+	}
+	private record OutfitMatch(String link,String target,String linkName,String targetName,String resolution,
+	                          boolean duplicateCofLinks,String wear,List<String> matchingRoots) {}
+	@CmdHelp(description="Compare fresh Current Outfit object links with observed attachment item IDs (local console)")
+	public String outfitInspectCommand(CommandEvent event) throws IOException {
+		if (!event.localConsole()) { throw new IllegalArgumentException("Outfit inspection requires the local console"); }
+		Connection connection=connection();
+		var outfit=inventory().readCurrentOutfit(()->connected(connection));
+		connected(connection);
+		WornObservation worn=observeWornRoots(connection);
+		Map<String,List<String>> matches=new HashMap<>();
+		for (WornRoot root:worn.roots()) {
+			if (root.attachmentItemId()!=null) {
+				matches.computeIfAbsent(root.attachmentItemId().toUpperCase(Locale.ROOT),k->new ArrayList<>()).add(root.rootUuid());
+			}
+		}
+		Map<String,Integer> links=new HashMap<>();
+		for (var entry:outfit.entries()) { if (entry.link()!=null) { links.merge(entry.target(),1,Integer::sum); } }
+		List<OutfitMatch> rows=new ArrayList<>();
+		for (var entry:outfit.entries()) {
+			boolean resolved=entry.resolution().equals("resolved")||entry.resolution().equals("direct-object");
+			List<String> roots=resolved?matches.getOrDefault(entry.target(),List.of()):List.of();
+			String wear=!resolved?"unknown":roots.isEmpty()?"no-observed-match":roots.size()>1?"ambiguous-multiple-roots":"matched";
+			rows.add(new OutfitMatch(entry.link(),entry.target(),entry.linkName(),entry.targetName(),entry.resolution(),
+				links.getOrDefault(entry.target(),0)>1,wear,roots));
+		}
+		connected(connection);
+		Map<String,Object> report=new LinkedHashMap<>();
+		report.put("folder",outfit.folder()); report.put("folderVersion",outfit.version()); report.put("cofObservedAtMillis",outfit.observedAtMillis());
+		report.put("rootsObservedAtMillis",worn.observedAtMillis()); report.put("observedRoots",worn.roots().size());
+		report.put("unmappedRoots",worn.roots().stream().filter(r->r.attachmentItemId()==null).count());
+		report.put("staleGeometryRoots",worn.roots().stream().filter(r->!r.geometryFresh()).count());
+		report.put("rootIssues",worn.issues()); report.put("objectLinks",rows);
+		return Layout.JSON.toJsonTree(report).toString();
 	}
 	private Map<String,Integer> attachmentMap(Connection connection) {
 		Map<String,Integer> result=new LinkedHashMap<>();
