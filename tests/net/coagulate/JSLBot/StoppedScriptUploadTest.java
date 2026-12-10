@@ -55,7 +55,7 @@ class StoppedScriptUploadTest {
 			objects().objectUpdateUDPImmediate(new UDPEvent(client,client.region,update,"ObjectUpdate"));
 		}
 		@Override protected LLSDMap uploadTaskScript(Regional region,LLSDMap body,byte[] source) throws IOException {
-			uploads++; request=body;
+			uploads++; request=body; this.source=source;
 			assertEquals(ROOT.toLowerCase(Locale.ROOT),((LLSDUUID)body.get("task_id")).toLLUUID().toUUIDString().toLowerCase(Locale.ROOT));
 			assertEquals(ITEM.toLowerCase(Locale.ROOT),((LLSDUUID)body.get("item_id")).toLLUUID().toUUIDString().toLowerCase(Locale.ROOT));
 			assertFalse(((LLSDBoolean)body.get("is_script_running")).get(),"False must be sent before simulator compilation");
@@ -92,6 +92,14 @@ class StoppedScriptUploadTest {
 		assertEquals("compiled-stopped-exact-item-verified",result.phase()); assertEquals("stopped",result.runningState());
 		assertEquals(ASSET.toLowerCase(Locale.ROOT),result.compiledAsset()); assertEquals(ITEM,result.observed().id());
 		assertFalse(s.running); assertEquals(0,s.callbacks); assertEquals(helper,s.items.get(1)); noStartupPackets(s);
+	}
+	@Test void editableUpdateUploadsOneCombinedAssetAndPreservesObservedExperience() throws Exception {
+		Service s=fixture(); s.association=ExperienceTest.EXP;
+		String asset=FirestormScript.pack("#include \"GPHUD/LSL/LSHUD_State.lsl\"",SOURCE);
+		var result=Layout.JSON.fromJson(s.uploadStoppedScript(ROOT,ROOT,ITEM,asset,true,true),Prims.StoppedUploadRecovery.class);
+		assertArrayEquals(asset.getBytes(java.nio.charset.StandardCharsets.UTF_8),s.source);
+		assertEquals(1,s.uploads); assertEquals("stopped",result.runningState());
+		assertEquals(Reindex.id(ExperienceTest.EXP),result.experienceObserved()); noStartupPackets(s);
 	}
 	@Test void previewMissingConfirmationRunningSourceHelperAndWornTargetNeverUpload() throws Exception {
 		Service s=fixture(); assertTrue(s.uploadStoppedScript(ROOT,ROOT,ITEM,SOURCE,false,false).startsWith("Preview"));

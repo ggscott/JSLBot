@@ -2806,10 +2806,7 @@ public class Prims extends Handler {
 		}
 	}
 	private static void source(String source) {
-		if (source.isBlank()||source.getBytes(StandardCharsets.UTF_8).length>1_000_000||
-		    java.util.regex.Pattern.compile("(?m)^\\s*#\\s*(include|define)\\b").matcher(source).find()) {
-			throw new IllegalArgumentException("Supply bounded, preprocessed LSL without #include/#define");
-		}
+		FirestormScript.validate(source);
 	}
 	private static TaskInventory.Item requireScript(List<TaskInventory.Item> items,String id) {
 		return items.stream().filter(i->i.id().equalsIgnoreCase(id)&&i.script()).findFirst()
