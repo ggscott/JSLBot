@@ -39,6 +39,9 @@ public class Objects extends Handler {
 			od.clickaction=obj.vclickaction;
 			od.parentid=obj.vparentid;
 			od.agent=(obj.vpcode.value&255)==47;
+			if (od.agent&&obj.vfullid.equals(bot.getUUID())) {
+				event.region().animations().observeParent(obj.vparentid.value);
+			}
 			od.updateOwner=obj.vownerid;
 			try {
 				od.attachmentItemId=net.coagulate.JSLBot.Prims.InventoryHandoff.attachmentItem(
@@ -74,6 +77,7 @@ public class Objects extends Handler {
 	public void killObjectUDPImmediate(@Nonnull final UDPEvent event) {
 		@Nonnull final KillObject killobject=(KillObject)event.body();
 		final List<KillObject_bObjectData> killlist=killobject.bobjectdata;
+		event.region().animations().beforeObjectsRemoved(killlist);
 		for (@Nonnull final KillObject_bObjectData kill: killlist) {
 			
 			final ObjectData object=event.region().getObject(kill.vid.value);
@@ -248,6 +252,9 @@ public class Objects extends Handler {
 				header.position(68); object.owner=new LLUUID(header);
 				object.updateOwner=object.owner;
 				object.agent=state.pcode()==47;
+				if (object.agent&&object.fullid.equals(bot.getUUID())) {
+					region.animations().observeParent(state.parentId());
+				}
 				object.scale=new LLVector3((float)state.scale().x(),(float)state.scale().y(),(float)state.scale().z());
 				object.position((float)state.position().x(),(float)state.position().y(),(float)state.position().z());
 				object.floattext=state.text().value();

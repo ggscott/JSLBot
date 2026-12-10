@@ -11,6 +11,7 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.lang.annotation.*;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Logger;
 
@@ -64,7 +65,11 @@ public class JSLBot extends Thread {
 	/**
 	 * Primary circuit, as in where the agent presence *is*
 	 */
-	@Nullable private Circuit primary;
+	@Nullable private volatile Circuit primary;
+	private record HomeSeat(Circuit circuit,String uuid,long start) {}
+	private final Object homeSeatLock=new Object();
+	@Nullable private volatile HomeSeat pendingHomeSeat;
+	private static final long HOME_SEAT_WAIT_SECONDS=15;
 	private           float   x;
 	private           float   y;
 	private           float   z;
@@ -524,8 +529,12 @@ public class JSLBot extends Thread {
 	 * @param c The new primary circuit.
 	 */
 	public void setPrimaryCircuit(final Circuit c) {
-		primary=c;
+		synchronized(homeSeatLock) {
+			primary=c;
+		}
 	}
+
+	boolean isPrimary(final Circuit c) { return primary==c; }
 	
 	/**
 	 * Resolve a UUID into a firstname, either via cache or via lookup
@@ -938,16 +947,10 @@ public class JSLBot extends Thread {
 		performLogin(firstname,lastname,password,loginlocation,loginuri);
 		if (!quit) {
 			brain.loggedIn();
-		}
-		if (!config.get("homeseat","").isBlank()) {
-			@Nonnull final Map<String,String> args=new HashMap<>();
-			args.put("uuid",config.get("homeseat"));
-			@Nonnull final CommandEvent sit=
-					new CommandEvent(this,null,"siton",args,new LLUUID(config.get("CnC.authorisation.owneruuid")));
-			brain.execute(sit);
+			deferHomeSeat();
 		}
 		while (!quit) {
-			//agentUpdate();
+			dispatchHomeSeat(System.nanoTime());
 			brain.think();
 		}
 		log.warning("Bot exited: "+quitreason);
@@ -956,6 +959,43 @@ public class JSLBot extends Thread {
 	@Nonnull
 	public String getHomeSeat() {
 		return config.get("homeseat","");
+	}
+
+	public boolean deferHomeSeat() {
+		String uuid=getHomeSeat();
+		if (uuid.isBlank()) { return false; }
+		synchronized(homeSeatLock) {
+			pendingHomeSeat=new HomeSeat(circuit(),uuid,System.nanoTime());
+		}
+		log.info("Home sit waiting for region handshake and own avatar object (up to "+HOME_SEAT_WAIT_SECONDS+" s)");
+		return true;
+	}
+
+	public void cancelHomeSeat() {
+		synchronized(homeSeatLock) { pendingHomeSeat=null; }
+	}
+
+	void dispatchHomeSeat(long now) {
+		HomeSeat seat=pendingHomeSeat;
+		if (seat==null) { return; }
+		synchronized(homeSeatLock) {
+			if (pendingHomeSeat!=seat) { return; }
+			boolean current=isPrimary(seat.circuit)&&!quitting();
+			boolean handshake=seat.circuit.handshakeComplete();
+			boolean avatar=seat.circuit.regional().animations().hasOwnAvatar();
+			long elapsed=TimeUnit.NANOSECONDS.toMillis(now-seat.start);
+			if (current&&!(handshake&&avatar)&&elapsed<TimeUnit.SECONDS.toMillis(HOME_SEAT_WAIT_SECONDS)) { return; }
+			pendingHomeSeat=null;
+			String readiness="after "+elapsed+" ms: region handshake="+handshake+", own avatar object="+avatar;
+			if (!current||!handshake) {
+				log.warning("Home sit cancelled ("+(current?"handshake timeout":"left destination")+") "+readiness);
+				return;
+			}
+			log.info("Home sit "+(avatar?"ready ":"using timeout fallback ")+readiness);
+			String result=brain.execute(new CommandEvent(this,seat.circuit.regional(),"siton",Map.of("uuid",seat.uuid),
+				new LLUUID(config.get("CnC.authorisation.owneruuid"))));
+			if (result==null||!result.startsWith("0 - ")) { log.warning("Home sit: "+result); }
+		}
 	}
 	
 	public Configuration getConfig() {

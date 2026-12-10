@@ -23,6 +23,7 @@ public class Regional {
 	
 	
 	private final     Circuit                 circuit;
+	private final SeatAnimations animations=new SeatAnimations(this);
 	// map of local object ids
 	private final     Map<Integer,ObjectData> objects               =new HashMap<>();
 	// which we allocate using this lock here
@@ -49,6 +50,13 @@ public class Regional {
 	// ---------- INSTANCE ----------
 	public Circuit circuit() {
 		return circuit;
+	}
+
+	public SeatAnimations animations() { return animations; }
+
+	@Nullable
+	ObjectData findObject(int id) {
+		synchronized(objects) { return objects.get(id); }
 	}
 	
 	public long handle() {

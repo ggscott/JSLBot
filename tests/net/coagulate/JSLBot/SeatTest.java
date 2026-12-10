@@ -1,0 +1,187 @@
+package net.coagulate.JSLBot;
+
+import net.coagulate.JSLBot.Packets.Message;
+import net.coagulate.JSLBot.Packets.Messages.*;
+import net.coagulate.JSLBot.Packets.Packet;
+import net.coagulate.JSLBot.Packets.Types.*;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.net.*;
+import java.nio.ByteBuffer;
+import java.util.*;
+import java.util.concurrent.TimeUnit;
+import java.util.logging.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+class SeatTest {
+	private static final LLUUID STAND=new LLUUID("2408fe9e-df1d-1d7d-f4ff-1384fa7b350f");
+	private final LLUUID chair=LLUUID.random(),cushion=LLUUID.random(),attachment=LLUUID.random();
+	private final List<Packet> sent=new ArrayList<>();
+	private HudReadTest.OfflineBot bot;
+	private Circuit circuit;
+	private DatagramSocket socket;
+
+	@BeforeEach void setup() throws Exception {
+		LLCATruster.doNotUse();
+		Configuration config=HudReadTest.config();
+		config.put("handlers","CnC,Objects,Agent");
+		config.put("homeseat",chair.toUUIDString());
+		bot=new HudReadTest.OfflineBot(config);
+		circuit=bot.region.circuit();
+		bot.setPrimaryCircuit(circuit);
+		bot.brain().prepare();
+		// Exercise the real encoder, reliability flags and decoder without sending any traffic.
+		socket=new DatagramSocket((SocketAddress)null) {
+			@Override public void send(DatagramPacket p) {
+				Packet decoded=Packet.decode(ByteBuffer.wrap(Arrays.copyOfRange(p.getData(),p.getOffset(),p.getOffset()+p.getLength())));
+				sent.add(Objects.requireNonNull(decoded));
+			}
+		};
+		var sock=Circuit.class.getDeclaredField("socket"); sock.setAccessible(true); sock.set(circuit,socket);
+		var addr=Circuit.class.getDeclaredField("address"); addr.setAccessible(true);
+		addr.set(circuit,new InetSocketAddress(InetAddress.getLoopbackAddress(),12345));
+	}
+
+	@AfterEach void close() { socket.close(); }
+
+	private void event(Message message) { new UDPEvent(bot,bot.region,message,message.getName()).submit(); }
+	private String command(String name) {
+		return new CommandEvent(bot,bot.region,name,Map.of(),null).execute();
+	}
+	private void object(int local,LLUUID uuid,int parent,boolean avatar) {
+		bot.region.getObject(local).requested=true;
+		var block=new ObjectUpdate_bObjectData();
+		block.vid=new U32(local); block.vfullid=uuid; block.vparentid=new U32(parent);
+		block.vpcode=new U8(avatar?47:9); block.vobjectdata.value=new byte[avatar?76:60];
+		ObjectUpdate update=new ObjectUpdate(); update.bobjectdata=List.of(block); event(update);
+	}
+	private void poseSnapshot(LLUUID sender,List<LLUUID> ids,List<LLUUID> sources,int sequence) {
+		AvatarAnimation msg=new AvatarAnimation();
+		msg.bsender.vid=sender; msg.banimationlist=new ArrayList<>(); msg.banimationsourcelist=new ArrayList<>();
+		for (LLUUID id:ids) {
+			var animation=new AvatarAnimation_bAnimationList(); animation.vanimid=id;
+			animation.vanimsequenceid=new S32(sequence); msg.banimationlist.add(animation);
+		}
+		for (LLUUID id:sources) {
+			var source=new AvatarAnimation_bAnimationSourceList(); source.vobjectid=id; msg.banimationsourcelist.add(source);
+		}
+		event(msg);
+	}
+	private void handshake() throws Exception {
+		var method=Circuit.class.getDeclaredMethod("processPacket",Packet.class); method.setAccessible(true);
+		method.invoke(circuit,new Packet(new RegionHandshake()));
+		assertTrue(circuit.handshakeComplete());
+		sent.clear();
+	}
+	private void later() { bot.dispatchHomeSeat(System.nanoTime()+TimeUnit.SECONDS.toNanos(16)); }
+	private LLUUID stopped(Packet packet) {
+		assertTrue(packet.getReliable());
+		var stop=assertInstanceOf(AgentAnimation.class,packet.message());
+		assertEquals(bot.getUUID(),stop.bagentdata.vagentid); assertEquals(bot.getSession(),stop.bagentdata.vsessionid);
+		assertEquals(1,stop.banimationlist.size()); assertEquals(0,stop.banimationlist.get(0).vstartanim.value);
+		assertEquals(1,stop.bphysicalavatareventlist.size()); assertEquals(0,stop.bphysicalavatareventlist.get(0).vtypedata.value.length);
+		return stop.banimationlist.get(0).vanimid;
+	}
+
+	@Test void standStopsOnlyUnambiguousSeatSourcesAndDoesNotInventAnimationState() {
+		object(10,chair,0,false); object(11,cushion,10,false);
+		object(12,LLUUID.random(),10,false); object(20,bot.getUUID(),12,true); object(30,attachment,20,false);
+		bot.region.getObject(10).name="Meeting chair";
+		LLUUID rootPose=LLUUID.random(),childPose=LLUUID.random(),shared=LLUUID.random(),ao=LLUUID.random();
+		List<LLUUID> motions=List.of(rootPose,childPose,ao,shared,shared,STAND);
+		poseSnapshot(LLUUID.random(),motions,List.of(chair),1);
+		assertTrue(command("animations").startsWith("No AvatarAnimation"));
+		poseSnapshot(bot.getUUID(),motions,List.of(chair,cushion,attachment,chair,attachment),7);
+		String before=command("animations");
+		assertTrue(before.contains(rootPose.toUUIDString()+" seq=7 source="+chair.toUUIDString()+" (Meeting chair)"));
+		assertTrue(before.contains(STAND.toUUIDString()+" (stand) seq=7 source=not reported"));
+		assertTrue(sent.isEmpty());
+		bot.controlflags=0x2000;
+		command("stand");
+		assertEquals(0x12000,assertInstanceOf(AgentUpdate.class,sent.get(0).message()).bagentdata.vcontrolflags.value);
+		assertEquals(0x2000,bot.controlflags);
+		assertEquals(3,sent.size());
+		assertEquals(Set.of(rootPose,childPose),Set.of(stopped(sent.get(1)),stopped(sent.get(2))));
+		assertEquals(before,command("animations")); // Report the simulator, not what we requested.
+		object(20,bot.getUUID(),0,true);
+		assertEquals(3,sent.size());
+		poseSnapshot(bot.getUUID(),List.of(STAND),List.of(),8);
+		assertEquals("Signalled animations: 1\n"+STAND.toUUIDString()+" (stand) seq=8 source=not reported",command("animations"));
+	}
+
+	@Test void observedUnparentStopsCurrentPlaybackEvenIfLatestPacketOmitsItsSource() {
+		object(1,chair,0,false); object(2,bot.getUUID(),1,true);
+		LLUUID pose=LLUUID.random(),previous=LLUUID.random();
+		poseSnapshot(bot.getUUID(),List.of(previous,pose),List.of(chair,chair),1);
+		poseSnapshot(bot.getUUID(),List.of(pose),List.of(),1);
+		object(2,bot.getUUID(),0,true);
+		assertEquals(1,sent.size()); assertEquals(pose,stopped(sent.get(0)));
+		object(2,bot.getUUID(),1,true);
+		poseSnapshot(bot.getUUID(),List.of(pose),List.of(),2); // Different playback with no attribution.
+		object(2,bot.getUUID(),0,true);
+		assertEquals(1,sent.size());
+		poseSnapshot(bot.getUUID(),List.of(),List.of(),2);
+		assertEquals("Signalled animations: 0",command("animations"));
+	}
+
+	@Test void homeSeatWaitsForHandshakeEvenIfAvatarArrivedFirstThenSendsOneReliableZeroOffsetRequest() throws Exception {
+		assertTrue(bot.deferHomeSeat());
+		object(2,bot.getUUID(),0,true);
+		bot.dispatchHomeSeat(System.nanoTime());
+		assertTrue(sent.isEmpty());
+		handshake(); bot.dispatchHomeSeat(System.nanoTime()); later();
+		assertEquals(1,sent.size()); assertTrue(sent.get(0).getReliable()); assertTrue(sent.get(0).getZeroCode());
+		var sit=assertInstanceOf(AgentRequestSit.class,sent.get(0).message());
+		assertEquals(chair,sit.btargetobject.vtargetid);
+		assertEquals("<0.0,0.0,0.0>",sit.btargetobject.voffset.toString());
+	}
+
+	@Test void removingTheSeatStopsItsChildPoseBeforeTheLocalIdsAreReused() {
+		object(10,chair,0,false); object(11,cushion,10,false); object(2,bot.getUUID(),11,true);
+		LLUUID pose=LLUUID.random();
+		poseSnapshot(bot.getUUID(),List.of(pose),List.of(cushion),3);
+		var removed=new KillObject();
+		var child=new KillObject_bObjectData(); child.vid=new U32(11);
+		var root=new KillObject_bObjectData(); root.vid=new U32(10);
+		removed.bobjectdata=List.of(child,root); event(removed);
+		assertEquals(1,sent.size()); assertEquals(pose,stopped(sent.get(0)));
+		LLUUID unrelated=LLUUID.random();
+		object(11,unrelated,0,false);
+		poseSnapshot(bot.getUUID(),List.of(LLUUID.random()),List.of(unrelated),4);
+		object(2,bot.getUUID(),0,true);
+		assertEquals(1,sent.size());
+	}
+
+	@Test void homeSeatTimeoutFallsBackOnlyOnTheOriginalHandshakenCircuit() throws Exception {
+		bot.deferHomeSeat(); later(); handshake(); later();
+		assertTrue(sent.isEmpty()); // Expired without a handshake, no delayed retry.
+		bot.deferHomeSeat(); bot.dispatchHomeSeat(System.nanoTime());
+		assertTrue(sent.isEmpty()); // Handshake alone doesn't trigger an early sit.
+		later(); later();
+		assertEquals(1,sent.size()); assertInstanceOf(AgentRequestSit.class,sent.get(0).message());
+		bot.deferHomeSeat(); bot.setPrimaryCircuit(new Circuit(bot,"127.0.0.1",0,2L,null)); later();
+		bot.setPrimaryCircuit(circuit); later(); assertEquals(1,sent.size());
+		bot.deferHomeSeat(); command("stand"); later();
+		assertEquals(2,sent.size()); assertInstanceOf(AgentUpdate.class,sent.get(1).message());
+	}
+
+	@Test void sitResponseRecordsTheReportedTransformAndStillCompletesTheSit() {
+		var response=new AvatarSitResponse(); response.bsitobject.vid=cushion;
+		response.bsittransform.vsitposition=new LLVector3(1,2,3);
+		response.bsittransform.vsitrotation.x=0.25f; response.bsittransform.vautopilot.value=1;
+		Logger log=bot.getLogger("Handler.Agent"); Level previous=log.getLevel();
+		List<String> messages=new ArrayList<>();
+		java.util.logging.Handler capture=new java.util.logging.Handler() {
+			public void publish(LogRecord record) { messages.add(record.getMessage()); }
+			public void flush() {}
+			public void close() {}
+		};
+		log.setLevel(Level.INFO); log.addHandler(capture);
+		try { event(response); } finally { log.removeHandler(capture); log.setLevel(previous); }
+		assertTrue(messages.contains("AvatarSitResponse: SitObject="+cushion.toUUIDString()+
+			" SitPosition=<1.0,2.0,3.0> SitRotation=<0.25,0.0,0.0> AutoPilot=true"));
+		assertEquals(1,sent.size()); assertInstanceOf(AgentSit.class,sent.get(0).message());
+	}
+}
