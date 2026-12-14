@@ -1181,6 +1181,16 @@ public class Prims extends Handler {
 	                                              boolean execute,boolean confirmReplace) throws IOException {
 		return uploadStoppedScript(root,target,item,source,execute,confirmReplace,false);
 	}
+	public synchronized String buildHudScript(Path includeRoot,String script,String root,String target,String item,
+	                                         boolean execute,boolean confirmReplace) throws IOException {
+		if (execute) { require(confirmReplace,"confirmReplace"); }
+		HudScriptBuild.Receipt receipt=HudScriptBuild.run(includeRoot,script,execute,file->{
+			String result=uploadStoppedScript(root,target,item,Files.readString(file),true,true);
+			StoppedUploadRecovery recovery=Layout.JSON.fromJson(result,StoppedUploadRecovery.class);
+			return recovery.assetReadbackVerified();
+		});
+		return Layout.JSON.toJson(receipt);
+	}
 	private String uploadStoppedScript(String root,String target,String item,String source,
 	                                   boolean execute,boolean confirmReplace,boolean migrationPrivate) throws IOException {
 		return uploadStoppedScript(root,target,item,source,execute,confirmReplace,migrationPrivate,null);
@@ -3902,6 +3912,17 @@ public class Prims extends Handler {
 		@Param(name="execute",description="Explicit true to upload; otherwise preview") String execute,
 		@Param(name="confirmReplace",description="Explicit true replacement confirmation") String confirm) throws IOException {
 		localFile(event); return uploadStoppedScript(root,target,item,Files.readString(Path.of(file)),flag(execute),flag(confirm));
+	}
+	@CmdHelp(description="Locally expand and optionally compile an exact stopped HUD script on an owned standalone copy")
+	public String hudScriptBuildCommand(CommandEvent event,
+		@Param(name="script",description="LSL path relative to the local include root") String script,
+		@Param(name="root",description="Exact bot-owned standalone HUD root UUID") String root,
+		@Param(name="target",description="Exact root/child prim UUID") String target,
+		@Param(name="item",description="Exact existing stopped task script UUID") String item,
+		@Param(name="execute",description="Explicit true to upload; default preview") String execute,
+		@Param(name="confirmReplace",description="Explicit true script replacement confirmation") String confirm) throws IOException {
+		localFile(event);
+		return buildHudScript(Path.of("Z:\\src\\SL-Lifestream"),script,root,target,item,flag(execute),flag(confirm));
 	}
 	@CmdHelp(description="Read-only original task script Experience association and fresh creator/contributor compile authorization; no source")
 	public String primExperiencePreflightCommand(CommandEvent event,

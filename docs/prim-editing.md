@@ -648,6 +648,48 @@ The [official viewer's legacy request](https://github.com/secondlife/viewer/blob
 
 Scripts copied from inventory start stopped. A no-copy item move additionally needs `allowNoCopy true`. Same-name replacement is never implicit. `primTaskReplace` aliases task-script source replacement through `primScriptUpload`; non-script replacements use separately confirmed removal and addition. Source must be preprocessed LSL; `#include`/`#define` input is rejected rather than silently compiled incorrectly. Upload defaults to stopped; add `running true` only intentionally. Reset is reported as submitted because the protocol has no reset-completion response.
 
+### Local HUD build
+
+`hudScriptBuild` is local-console-only. Its include root is
+`Z:\src\SL-Lifestream`; `script` is relative to that root. Preview expands
+locally and returns script/include names and SHA-256 hashes, never source:
+
+```text
+hudScriptBuild script GPHUD\LSL\LSHUD_State.lsl root <standalone-root-UUID> target <prim-UUID> item <task-script-UUID>
+hudScriptBuild script GPHUD\LSL\LSHUD_State.lsl root <standalone-root-UUID> target <prim-UUID> item <task-script-UUID> execute true confirmReplace true
+```
+
+Execution uses the stopped-upload safeguards below and does not start scripts.
+The expanded source is written only in an owner-restricted temporary directory
+outside worktrees and removed after the upload, including failures. Cleanup
+failure is reported; inspect the system temporary directory privately if it
+occurs. If an upload fails, its outcome can be uncertain: inspect the target
+before retrying. No source or compiler diagnostics are included in receipts.
+
+The local expander supports quoted root-relative `#include`, object-like
+`#define`, `#ifdef`, `#ifndef`, `#else`, and `#endif`; other directives,
+function-like macros and continued lines fail closed. It requires an active,
+used, nonempty non-placeholder string-literal `COMMS_DEVKEY` definition from
+`configuration.lsl`. Active `DEBUG_JSON`, or unsupported conditional syntax
+that prevents determining its state, is refused. This check is not a general
+analysis of every way a script could disclose its data; placeholder detection
+recognizes common patterns, not every possible dummy value. Confirm the
+configuration privately before execution.
+
+This is **not the Firestorm optimizer** and does not transform lazy-list or
+switch extensions or remove unused code. Detected lazy-list and switch syntax
+or extension-enabling defines are refused. The local `slua-compile --null`
+rejects unresolved references even in unused functions, so it is not used as a
+pre-upload gate. A preview is not a compilation or proof of Firestorm-equivalent
+output; the simulator may reject a script that Firestorm would optimize. Review
+compatibility before any live use.
+
+The uploaded script **source contains the expanded developer key**. HUD
+ownership alone does not protect it: inspect script/source and next-owner
+permissions before sharing or transferring a copy, and avoid scripts that emit
+key-bearing data in chat or logs. Avatar/character authorization remains
+separate from this developer key.
+
 ### Stopped migration uploads and protected originals
 
 Normal `primScriptUpload`/`primTaskReplace` already send `UpdateScriptTask` with `is_script_running=false` unless `running true` is explicitly requested; CAPS requires `state=complete` and `compiled=true`. This is a **compile-stopped request**, not upload-then-stop. The [official viewer request](https://github.com/secondlife/viewer/blob/cf5868712b8a6cad93f7bdca550206a318f6c7fa/indra/newview/llviewerassetupload.cpp#L831-L849) sends that same running flag together with exact `task_id`/`item_id`; [UpdateScriptTask](https://wiki.secondlife.com/wiki/UpdateScriptTask) returns the compiled source asset UUID. Neither command changes permissions; both refuse source uploads when the task script lacks Modify.

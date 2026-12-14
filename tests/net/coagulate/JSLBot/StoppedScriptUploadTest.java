@@ -6,7 +6,9 @@ import net.coagulate.JSLBot.Packets.Messages.*;
 import net.coagulate.JSLBot.Packets.Types.*;
 import net.coagulate.JSLBot.Prims.*;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
+import java.nio.file.*;
 import java.util.*;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -117,5 +119,23 @@ class StoppedScriptUploadTest {
 		var result=Layout.JSON.fromJson(execute(s),Prims.StoppedUploadRecovery.class);
 		assertFalse(result.assetReadbackVerified()); assertEquals("compiled-stopped-item-verified-asset-hidden",result.phase());
 		assertFalse(result.identityLimitations().isEmpty()); assertFalse(s.running); noStartupPackets(s);
+	}
+	@Test void hudBuildRequiresConfirmationAndStoppedOwnedTargetAndSuppressesCompileDiagnostics(@TempDir Path root) throws Exception {
+		Files.writeString(root.resolve("configuration.lsl"),"#define COMMS_DEVKEY \"synthetic-secret-42\"\n");
+		Files.writeString(root.resolve("hud.lsl"),"#include \"configuration.lsl\"\ndefault { state_entry() { string s=COMMS_DEVKEY; } }\n");
+		Service s=fixture();
+		String preview=s.buildHudScript(root,"hud.lsl",ROOT,ROOT,ITEM,false,false);
+		assertFalse(preview.contains("synthetic-secret-42")); assertEquals(0,s.uploads);
+		assertThrows(IllegalArgumentException.class,()->s.buildHudScript(root,"hud.lsl",ROOT,ROOT,ITEM,true,false));
+		s.running=true;
+		assertThrows(IOException.class,()->s.buildHudScript(root,"hud.lsl",ROOT,ROOT,ITEM,true,true));
+		assertEquals(0,s.uploads); s.running=false;
+		s.failCompile=true;
+		String error=assertThrows(IOException.class,()->s.buildHudScript(root,"hud.lsl",ROOT,ROOT,ITEM,true,true)).getMessage();
+		assertFalse(error.contains("syntax error")); assertFalse(error.contains("synthetic-secret-42"));
+		s.failCompile=false;
+		String result=s.buildHudScript(root,"hud.lsl",ROOT,ROOT,ITEM,true,true);
+		assertTrue(result.contains("compiled; stopped")); assertFalse(result.contains("synthetic-secret-42"));
+		assertFalse(s.running);
 	}
 }
