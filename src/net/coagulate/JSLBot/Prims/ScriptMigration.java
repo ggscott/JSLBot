@@ -65,6 +65,7 @@ public final class ScriptMigration {
 		public ObservationFailure(String message,List<TaskInventory.Item> observed) {
 			super(message); candidates=observed.stream().map(ScriptMigration::identity).toList();
 		}
+		public List<String> candidateIds() { return candidates.stream().map(Identity::id).toList(); }
 	}
 	public interface Backend {
 		String agent();

@@ -252,6 +252,7 @@ public class Prims extends Handler {
 	public static String commandLogText(String message) {
 		String keyword=message.stripLeading().split("\\s+",2)[0];
 		if (keyword.equalsIgnoreCase("primExperienceTestCreate")) { return "primExperienceTestCreate [private parameters omitted]"; }
+		if (keyword.equalsIgnoreCase("primRuntimeScriptCreate")) { return "primRuntimeScriptCreate [private parameters omitted]"; }
 		if (keyword.equalsIgnoreCase("hudScriptMigrate")) { return "hudScriptMigrate [private parameters omitted]"; }
 		if (keyword.equalsIgnoreCase("hudScriptMigrateFast")) { return "hudScriptMigrateFast [private parameters omitted]"; }
 		if (keyword.equalsIgnoreCase("hudRemainingScriptMigrate")) { return "hudRemainingScriptMigrate [private parameters omitted]"; }
@@ -1192,6 +1193,7 @@ public class Prims extends Handler {
 		helperChat(event.region(),Inventory.primUUID(chat,"SourceID"),message.toString(),type.get(),true);
 	}
 	private void helperChat(Regional region,String source,String message,int type,boolean xml) {
+		observePrimChat(region,source,message,type);
 		if (message.startsWith("JSLBIND|")) {
 			for (BindingRequest pending:bindingRequests.values()) {
 				pending.probe().receive(source,message,pending.region()==region,type);
@@ -1212,6 +1214,60 @@ public class Prims extends Handler {
 		}
 		for (CaptureRequest pending: captures.values()) {
 			pending.capture.receiveChat(source,message,pending.region==region,xml,type);
+		}
+	}
+	private record PrimChat(ObjectData object,String source,int type,String text,boolean truncated,long time) {}
+	private final Deque<PrimChat> recentPrimChat=new ArrayDeque<>();
+	private final Object primChatLock=new Object();
+	private Connection primChatConnection;
+	protected long primChatNow() { return System.nanoTime(); }
+	private void resetPrimChatConnection() {
+		if (bot.quitting()||bot.getRegional()==null||bot.getSession()==null||bot.getUUID()==null) {
+			recentPrimChat.clear(); primChatConnection=null; return;
+		}
+		Connection current=new Connection(bot.getRegional(),bot.getUUID().toUUIDString(),bot.getSession().toUUIDString());
+		if (!current.equals(primChatConnection)) { recentPrimChat.clear(); primChatConnection=current; }
+		long now=primChatNow();
+		recentPrimChat.removeIf(entry->now-entry.time()>60_000_000_000L);
+	}
+	private void observePrimChat(Regional region,String source,String message,int type) {
+		synchronized(primChatLock) {
+			resetPrimChatConnection();
+			if (primChatConnection==null||region!=primChatConnection.region()||(type!=8&&type!=6)) { return; }
+			ObjectData object=region.getObject(new LLUUID(source));
+			if (object==null||object.fullProperties==null||
+			    !object.fullProperties.owner().equalsIgnoreCase(primChatConnection.agent())) { return; }
+			boolean truncated=message.length()>512;
+			recentPrimChat.addLast(new PrimChat(object,source,type,truncated?message.substring(0,512):message,truncated,primChatNow()));
+			while (recentPrimChat.size()>64) { recentPrimChat.removeFirst(); }
+		}
+	}
+	@CmdHelp(description="Local-console-only bounded recent OwnerSay/debug for an exact owned prim and explicit prefix")
+	public String primChatReadCommand(CommandEvent event,
+		@Param(name="target",description="Exact currently bot-owned prim UUID") String target,
+		@Param(name="prefix",description="Nonblank exact prefix, at most 64 characters") String prefix) {
+		if (!event.localConsole()) { throw new IllegalArgumentException("primChatRead requires the local console"); }
+		if (prefix==null||prefix.isBlank()||prefix.length()>64||prefix.indexOf('\0')>=0) {
+			throw new IllegalArgumentException("Explicit nonblank prefix of at most 64 characters required");
+		}
+		Connection connection=connection();
+		String uuid=Reindex.id(target); ObjectData object=resolve(connection.region(),uuid);
+		refreshForRead(connection,object); connected(connection);
+		if (object.fullProperties==null||!object.fullProperties.owner().equalsIgnoreCase(connection.agent())) {
+			throw new IllegalArgumentException("primChatRead requires an exact bot-owned prim");
+		}
+		synchronized(primChatLock) {
+			resetPrimChatConnection(); connected(connection);
+			List<Map<String,Object>> messages=new ArrayList<>();
+			for (PrimChat entry:recentPrimChat) {
+				if (entry.object()==object&&entry.source().equalsIgnoreCase(uuid)&&entry.text().startsWith(prefix)) {
+					messages.add(Map.of("type",entry.type()==8?"OwnerSay":"debug","text",entry.text(),
+						"truncated",entry.truncated(),"ageMillis",(primChatNow()-entry.time())/1_000_000));
+				}
+			}
+			if (messages.size()>8) { messages=new ArrayList<>(messages.subList(messages.size()-8,messages.size())); }
+			return Layout.JSON.toJson(Map.of("target",uuid,"messages",messages,"maxAgeSeconds",60,"maxCount",8,
+				"observation","recent-buffer-only-not-complete-history"));
 		}
 	}
 	public List<TaskInventory.Item> taskList(String selector) {
@@ -2087,19 +2143,36 @@ public class Prims extends Handler {
 		try {
 			return operationReads(()->{
 				ReadOperation operation=readOperation.get(); String previousRoot=operation.mutableInventoryRoot;
-				try { return createExperienceTestInOperation(root,reference,experience,name,source,execute,confirmCreate); }
+				try { return createExperienceTestInOperation(root,reference,experience,name,source,execute,confirmCreate,false); }
+				catch (IOException failure) { throw new java.io.UncheckedIOException(failure); }
+				finally { operation.mutableInventoryRoot=previousRoot; }
+			});
+		} catch (java.io.UncheckedIOException failure) { throw failure.getCause(); }
+	}
+	public synchronized String createRuntimeScript(String root,String reference,String experience,String source,
+	                                               boolean execute,boolean confirmCreate) throws IOException {
+		return createRuntimeScript(root,reference,experience,"LSHUD_EquipPanel",source,execute,confirmCreate);
+	}
+	public synchronized String createRuntimeScript(String root,String reference,String experience,String name,String source,
+	                                               boolean execute,boolean confirmCreate) throws IOException {
+		try {
+			return operationReads(()->{
+				ReadOperation operation=readOperation.get(); String previousRoot=operation.mutableInventoryRoot;
+				try { return createExperienceTestInOperation(root,reference,experience,name,source,execute,confirmCreate,true); }
 				catch (IOException failure) { throw new java.io.UncheckedIOException(failure); }
 				finally { operation.mutableInventoryRoot=previousRoot; }
 			});
 		} catch (java.io.UncheckedIOException failure) { throw failure.getCause(); }
 	}
 	private String createExperienceTestInOperation(String root,String reference,String experience,String name,String source,
-	                                              boolean execute,boolean confirmCreate) throws IOException {
-		String created=null,phase="preflight";
+	                                              boolean execute,boolean confirmCreate,boolean runtime) throws IOException {
+		String created=null,phase="preflight",compiledAsset=null;
 		try {
 			root=Reindex.id(root); reference=Reindex.id(reference); experience=Reindex.id(experience);
-			if (experience.equals(Experience.ZERO)||name==null||!name.matches("JSLExpTest_[A-Za-z0-9_-]{1,80}")) {
-				throw new IllegalArgumentException("Explicit nonzero Experience and unique JSLExpTest_ name required");
+			if (experience.equals(Experience.ZERO)||name==null||
+			    !(runtime?(name.equals("LSHUD_EquipPanel")||name.equals("LSHUD_EquipPanelData")):
+			      name.matches("JSLExpTest_[A-Za-z0-9_-]{1,80}"))) {
+				throw new IllegalArgumentException("Explicit nonzero Experience and permitted unique name required");
 			}
 			if (execute) { require(confirmCreate,"confirmCreate"); source(source); }
 			Connection connection=connection(); ReadOperation operation=readOperation.get(); operation.mutableInventoryRoot=root;
@@ -2110,15 +2183,22 @@ public class Prims extends Handler {
 			}
 			if (taskList(root).stream().anyMatch(i->i.name().equals(name))) { throw new IllegalStateException("Test name already exists"); }
 			Map<String,TaskInventory.Item> originals=stoppedUploadScope(connection,root);
+			TaskInventory.Item referenceItem=originals.get(root+":"+reference);
+			if (referenceItem==null) { throw new IllegalStateException("Reference must be an exact root script in stopped scope"); }
+			if (runtime&&((referenceItem.nextOwnerMask()&0xe000)!=0xe000||
+			    referenceItem.groupMask()!=0||referenceItem.everyoneMask()!=0)) {
+				throw new IllegalStateException("Reference next-owner permissions must include Modify/Copy/Transfer with no group/everyone access");
+			}
 			if (!execute) { return Layout.JSON.toJson(new ExperienceTestResult(root,null,name,experience,preflight.associatedName(),
-				"preview-new-private-stopped-test",false,false,false,null)); }
+				runtime?"preview-new-stopped-runtime":"preview-new-private-stopped-test",false,false,false,null)); }
 			phase="create-pending";
 			verifyUploadScope(originals,stoppedUploadScope(connection,root),null,null);
 			requireAuthorizedExperience(connection,experience);
 			if (!associatedExperience(connection,root,reference).equals(experience)) { throw new IllegalStateException("Reference association changed"); }
-			TaskInventory.Item staged=stagePrivateStoppedScript(connection,root,name,"JSLBot private stopped Experience compile test");
+			String description=runtime?"JSLBot stopped runtime creation":"JSLBot private stopped Experience compile test";
+			TaskInventory.Item staged=stagePrivateStoppedScript(connection,root,name,description);
 			created=Reindex.id(staged.id()); String key=root+":"+created;
-			if (!staged.creator().equalsIgnoreCase(connection.agent())||!staged.description().equals("JSLBot private stopped Experience compile test")) {
+			if (!staged.creator().equalsIgnoreCase(connection.agent())||!staged.description().equals(description)) {
 				throw new IllegalStateException("New test creation metadata not verified");
 			}
 			Map<String,TaskInventory.Item> afterCreate=new TreeMap<>(stoppedUploadScope(connection,root));
@@ -2128,6 +2208,7 @@ public class Prims extends Handler {
 			phase="compile-pending";
 			StoppedUploadRecovery compiled=Layout.JSON.fromJson(uploadStoppedScript(root,root,created,source,true,true,true,experience),
 				StoppedUploadRecovery.class);
+			compiledAsset=compiled.compiledAsset();
 			phase="association-readback";
 			String exactRoot=root,exactItem=created,expectedExperience=experience;
 			await(()->{
@@ -2163,17 +2244,65 @@ public class Prims extends Handler {
 			if (!sameScriptItem(observed,last)||!sameAsset(observed.asset(),last.asset())||scriptRunning(root,created)) {
 				throw new IllegalStateException("Final exact item/stopped observation changed");
 			}
+			if (runtime) {
+				phase="permissions-pending";
+				int desired=referenceItem.nextOwnerMask();
+				if ((last.nextOwnerMask()&~desired)!=0||((last.baseMask()&last.ownerMask()&desired)!=desired)) {
+					throw new IllegalStateException("New item cannot match reference next-owner permissions");
+				}
+				TaskInventory.Item intended=new TaskInventory.Item(last.id(),last.parent(),compiled.compiledAsset(),last.creator(),last.owner(),last.group(),
+					last.baseMask(),last.ownerMask(),last.groupMask(),last.everyoneMask(),desired,last.groupOwned(),
+					last.type(),last.inventoryType(),last.flags(),last.saleType(),last.salePrice(),last.name(),last.description(),last.creationDate());
+				ObjectData rootObject=resolve(connection.region(),root); FreshPrim identity=new FreshPrim(rootObject);
+				String exactRootId=root,exactCreated=created;
+				guardedSend(connection,PrimPackets.taskMetadata(connection.identity(),rootObject.id.value,intended),()->{
+					identity.check(connection); checkStoppedUploadTarget(connection,exactRootId,exactRootId);
+					TaskInventory.Item current=requireScript(taskList(exactRootId),exactCreated);
+					if (!sameScriptItem(last,current)||!sameAsset(last.asset(),current.asset())||scriptRunning(exactRootId,exactCreated)) {
+						throw new IllegalStateException("New item changed before permission write");
+					}
+				},()->{ identity.check(connection); requireStoppedUploadTarget(connection,rootObject,rootObject,true); });
+				phase="permissions-readback";
+				await(()->sameScriptItem(intended,requireScript(taskList(exactRootId),exactCreated)),refreshTimeoutMillis,
+					"New item permission readback unknown or capped");
+				TaskInventory.Item permitted=requireScript(taskList(root),created);
+				if (!sameScriptItem(intended,permitted)||!sameAsset(last.asset(),permitted.asset())||scriptRunning(root,created)) {
+					throw new IllegalStateException("Final permissions or stopped state not verified");
+				}
+				boolean force=operation.forceInventory; operation.forceInventory=true;
+				try { finalScope=new TreeMap<>(stoppedUploadScope(connection,root)); }
+				finally { operation.forceInventory=force; }
+				TaskInventory.Item checked=finalScope.remove(key);
+				if (checked==null||!sameScriptItem(permitted,checked)||!sameAsset(permitted.asset(),checked.asset())) {
+					throw new IllegalStateException("Final permitted item not verified");
+				}
+				verifyUploadScope(originals,finalScope,null,null);
+				if (!associatedExperience(connection,root,created).equals(experience)||
+				    !associatedExperience(connection,root,reference).equals(experience)) {
+					throw new IllegalStateException("Final Experience association changed");
+				}
+				requireAuthorizedExperience(connection,experience);
+			}
 			connected(connection);
 			return Layout.JSON.toJson(new ExperienceTestResult(root,created,name,experience,preflight.associatedName(),
-				"compiled-private-stopped-experience-verified",true,true,compiled.assetReadbackVerified(),null));
+				runtime?"compiled-stopped-runtime-permissions-experience-verified":"compiled-private-stopped-experience-verified",
+				true,true,compiled.assetReadbackVerified(),null));
 		} catch (IOException|RuntimeException|AssertionError|StackOverflowError failure) {
 			// No source, paths, compiler diagnostics, description hashes or nested exception causes escape.
 			if (phase.equals("preflight")) { throw new IOException("Experience test preflight rejected; no writes sent; "+failure.getClass().getSimpleName()); }
 			boolean barrierViolation=failure instanceof StoppedUploadFailure upload&&upload.recovery.runningState().startsWith("RUNNING");
+			String evidence="";
+			if (runtime) {
+				List<String> candidates=failure instanceof ScriptMigration.ObservationFailure observed?observed.candidateIds():List.of();
+				String asset=failure instanceof StoppedUploadFailure upload?upload.recovery.compiledAsset():compiledAsset;
+				Map<String,Object> details=new LinkedHashMap<>();
+				details.put("candidateItems",candidates); details.put("compiledAsset",asset);
+				evidence=" RuntimeRecovery="+Layout.JSON.toJson(details);
+			}
 			throw new IOException("Experience test outcome unknown; inspect the unique test name/exact item; never blindly retry, delete or start. "+
 				(barrierViolation?"Simulator reported running despite false; callbacks may have executed. ":"")+
 				Layout.JSON.toJson(new ExperienceTestResult(root,created,name,experience,null,phase,false,false,false,
-					barrierViolation?"STARTUP_BARRIER_VIOLATION":failure.getClass().getSimpleName())));
+					barrierViolation?"STARTUP_BARRIER_VIOLATION":failure.getClass().getSimpleName()))+evidence);
 		}
 	}
 	private void checkStoppedUploadTarget(Connection connection,String rootId,String targetId) {
@@ -5053,6 +5182,25 @@ public class Prims extends Handler {
 		} catch (IOException|RuntimeException failure) {
 			if (failure instanceof IOException io&&io.getMessage()!=null&&io.getMessage().startsWith("Experience test outcome unknown;")) { throw io; }
 			throw new IOException("Private Experience test input/preflight failed; no source/path/diagnostics reported");
+		}
+	}
+	@CmdHelp(description="Create one new stopped equipment-panel script using verified reference Experience and next-owner permissions")
+	public String primRuntimeScriptCreateCommand(CommandEvent event,
+		@Param(name="root",description="Exact bot-owned standalone root UUID") String root,
+		@Param(name="reference",description="Exact stopped root script whose Experience and next-owner permissions are copied") String reference,
+		@Param(name="experience",description="Explicit authorized nonzero Experience UUID matching reference") String experience,
+		@Param(name="file",description="Private local preprocessed LSL source") String file,
+		@Param(name="execute",description="Explicit true to create and compile; default preview") String execute,
+		@Param(name="confirmCreate",description="Explicit true creation confirmation") String confirm,
+		@Param(name="name",description="LSHUD_EquipPanel or LSHUD_EquipPanelData; omitted defaults to LSHUD_EquipPanel") String name) throws IOException {
+		try {
+			localFile(event); boolean run=flag(execute),confirmed=flag(confirm);
+			if (run) { require(confirmed,"confirmCreate"); }
+			return createRuntimeScript(root,reference,experience,name==null?"LSHUD_EquipPanel":name,
+				run?Files.readString(Path.of(file)):null,run,confirmed);
+		} catch (IOException|RuntimeException failure) {
+			if (failure instanceof IOException io&&io.getMessage()!=null&&io.getMessage().startsWith("Experience test outcome unknown;")) { throw io; }
+			throw new IOException("Private runtime script input/preflight failed; no source/path/diagnostics reported");
 		}
 	}
 	@CmdHelp(description="Preview-bound protected Copy backups and stopped source staging/replacement; never starts runtime scripts")

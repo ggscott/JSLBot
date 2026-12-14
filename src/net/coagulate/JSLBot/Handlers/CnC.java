@@ -14,6 +14,7 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Parameter;
+import java.nio.charset.StandardCharsets;
 import java.text.DateFormat;
 import java.text.SimpleDateFormat;
 import java.util.*;
@@ -593,6 +594,24 @@ public class CnC extends Handler {
 	                         @Param(name="message", description="Message to say") @Nonnull final String message) {
 		return chat(1,message);
 	}
+
+	@Nonnull
+	@CmdHelp(description="Local-console-only normal say on an explicit positive channel")
+	public String channelSayCommand(final CommandEvent event,
+	                                @Param(name="channel", description="Positive channel 1..2147483647") final String channel,
+	                                @Param(name="message", description="Nonempty message, at most 1023 UTF-8 bytes") final String message) {
+		if (!event.localConsole()) { throw new IllegalArgumentException("channelSay requires the local console"); }
+		final int number;
+		try { number=Integer.parseInt(channel); }
+		catch (NumberFormatException e) { throw new IllegalArgumentException("channel must be an integer from 1 to 2147483647"); }
+		if (number<=0) { throw new IllegalArgumentException("channel must be positive"); }
+		if (message==null||message.isBlank()||message.indexOf('\0')>=0) {
+			throw new IllegalArgumentException("message must be nonempty and contain no NUL");
+		}
+		byte[] bytes=message.getBytes(StandardCharsets.UTF_8);
+		if (bytes.length>1023) { throw new IllegalArgumentException("message exceeds 1023 UTF-8 bytes"); }
+		return chat(1,number,new Variable2(Arrays.copyOf(bytes,bytes.length+1)));
+	}
 	
 	@Nonnull
 	private String chat(final int messagetype,@Nonnull final String message) {
@@ -601,10 +620,15 @@ public class CnC extends Handler {
 	
 	@Nonnull
 	private String chat(final int messagetype,final int channel,@Nonnull final String message) {
+		return chat(messagetype,channel,new Variable2(message));
+	}
+
+	@Nonnull
+	private String chat(final int messagetype,final int channel,@Nonnull final Variable2 message) {
 		@Nonnull final ChatFromViewer req=new ChatFromViewer(bot);
 		req.bchatdata.vtype=new U8(messagetype);
 		req.bchatdata.vchannel=new S32(channel);
-		req.bchatdata.vmessage=new Variable2(message);
+		req.bchatdata.vmessage=message;
 		bot.send(req,true);
 		return "0 - Sent";
 	}

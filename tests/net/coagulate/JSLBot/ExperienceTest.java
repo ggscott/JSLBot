@@ -43,6 +43,8 @@ class ExperienceTest {
 		LLSDMap authorization=list(EXP);
 		boolean missingMetadata,unbound,wrongAssociation,ambiguous,lostCreate,unsafePermissions,compileError,started,driftOriginal,hidden;
 		boolean runningOriginal,startAfterCompile,changeSession,malformedCompileResponse;
+		boolean runtime,cappedPermission;
+		String runtimeName="LSHUD_EquipPanel";
 		boolean requireReadContext;
 		int batchedInventoryReads,forcedInventoryReads,operationEntries;
 		final Set<Object> readContexts=Collections.newSetFromMap(new IdentityHashMap<>());
@@ -98,15 +100,29 @@ class ExperienceTest {
 				item.equals(NEW.toLowerCase(Locale.ROOT))&&wrongAssociation?ROOT:EXP);
 		}
 		@Override protected void send(Regional region,Message message) {
+			if (runtime&&message instanceof UpdateTaskInventory update) {
+				sent.add(message);
+				int index=-1;
+				for (int n=0;n<items.size();n++) {
+					if (new LLUUID(items.get(n).id()).equals(update.binventorydata.vitemid)) { index=n; break; }
+				}
+				assertTrue(index>=0); var old=items.get(index);
+				int next=cappedPermission?old.nextOwnerMask():update.binventorydata.vnextownermask.value;
+				items.set(index,new TaskInventory.Item(old.id(),old.parent(),old.asset(),old.creator(),old.owner(),old.group(),
+					old.baseMask(),old.ownerMask(),old.groupMask(),old.everyoneMask(),next,old.groupOwned(),
+					old.type(),old.inventoryType(),old.flags(),old.saleType(),old.salePrice(),old.name(),old.description(),old.creationDate()));
+				return;
+			}
 			if (!(message instanceof RezScript rez)) { super.send(region,message); return; }
 			sent.add(message); creates++;
 			assertEquals(0,rez.bupdateblock.venabled.value); assertEquals(42,rez.bupdateblock.vobjectlocalid.value);
-			assertEquals(NAME,PrimTracking.string(rez.binventoryblock.vname.value));
+			String expected=runtime?runtimeName:NAME;
+			assertEquals(expected,PrimTracking.string(rez.binventoryblock.vname.value));
 			assertTrue(items.stream().anyMatch(i->i.id().equalsIgnoreCase(ORIGINAL)));
 			if (lostCreate) { return; }
-			var item=HelperInstallTest.script(NEW,NAME,0x7fffffff);
+			var item=HelperInstallTest.script(NEW,expected,0x7fffffff);
 			items.add(copy(item,item.asset(),PrimTracking.string(rez.binventoryblock.vdescription.value),unsafePermissions?0x8000:0));
-			if (ambiguous) { items.add(HelperInstallTest.script(ASSET,NAME,0x7fffffff)); }
+			if (ambiguous) { items.add(HelperInstallTest.script(ASSET,expected,0x7fffffff)); }
 		}
 		@Override protected LLSDMap uploadTaskScript(Regional region,LLSDMap body,byte[] bytes) throws IOException {
 			uploads++; request=body;
@@ -260,6 +276,99 @@ class ExperienceTest {
 		return service;
 	}
 	String execute(Service s) throws IOException { return s.createExperienceTest(ROOT,ORIGINAL,EXP,NAME,SOURCE,true,true); }
+	Service runtimeFixture() throws Exception {
+		Service s=fixture(); s.runtime=true;
+		var i=s.items.get(0);
+		s.items.set(0,new TaskInventory.Item(i.id(),i.parent(),i.asset(),i.creator(),i.owner(),i.group(),
+			i.baseMask(),i.ownerMask(),i.groupMask(),i.everyoneMask(),0x8e000,i.groupOwned(),i.type(),
+			i.inventoryType(),i.flags(),i.saleType(),i.salePrice(),i.name(),i.description(),i.creationDate()));
+		return s;
+	}
+	@Test void runtimeCreatePreservesOriginalsAndVerifiesPermissionsAndExperience() throws Exception {
+		Service s=runtimeFixture(); var originals=List.copyOf(s.items);
+		assertTrue(s.createRuntimeScript(ROOT,ORIGINAL,EXP,null,false,false).contains("preview-new-stopped-runtime"));
+		var result=Layout.JSON.fromJson(s.createRuntimeScript(ROOT,ORIGINAL,EXP,SOURCE,true,true),Prims.ExperienceTestResult.class);
+		assertTrue(result.complete()); assertTrue(result.stopped());
+		assertEquals("compiled-stopped-runtime-permissions-experience-verified",result.phase());
+		assertEquals(originals,s.items.subList(0,2)); assertEquals(0x8e000,s.items.get(2).nextOwnerMask());
+		assertEquals(0,s.items.get(2).groupMask()); assertEquals(0,s.items.get(2).everyoneMask());
+		assertEquals(1,s.creates); assertEquals(1,s.uploads);
+		assertThrows(IOException.class,()->s.createRuntimeScript(ROOT,ORIGINAL,EXP,SOURCE,true,true));
+	}
+	@Test void runtimeCreateAllowsOnlyExplicitDataNameAndPreservesDefault() throws Exception {
+		Service s=runtimeFixture();
+		var preview=Layout.JSON.fromJson(s.createRuntimeScript(ROOT,ORIGINAL,EXP,null,false,false),Prims.ExperienceTestResult.class);
+		assertEquals("LSHUD_EquipPanel",preview.name());
+		s.runtimeName="LSHUD_EquipPanelData";
+		var console=new CommandEvent(s.client,s.client.region,"primRuntimeScriptCreate",Map.of(),null);
+		console.localConsole(true);
+		var commandPreview=Layout.JSON.fromJson(s.primRuntimeScriptCreateCommand(console,ROOT,ORIGINAL,EXP,"unused",null,null,s.runtimeName),
+			Prims.ExperienceTestResult.class);
+		assertEquals(s.runtimeName,commandPreview.name());
+		preview=Layout.JSON.fromJson(s.createRuntimeScript(ROOT,ORIGINAL,EXP,s.runtimeName,null,false,false),Prims.ExperienceTestResult.class);
+		assertEquals("LSHUD_EquipPanelData",preview.name());
+		var originals=List.copyOf(s.items);
+		var result=Layout.JSON.fromJson(s.createRuntimeScript(ROOT,ORIGINAL,EXP,s.runtimeName,SOURCE,true,true),Prims.ExperienceTestResult.class);
+		assertTrue(result.complete()); assertTrue(result.stopped()); assertEquals(s.runtimeName,result.name());
+		assertEquals(originals,s.items.subList(0,2)); assertEquals(0x8e000,s.items.get(2).nextOwnerMask());
+		assertEquals(1,s.creates); assertEquals(1,s.uploads);
+		assertThrows(IOException.class,()->s.createRuntimeScript(ROOT,ORIGINAL,EXP,s.runtimeName,SOURCE,true,true));
+		Service invalid=runtimeFixture();
+		for (String name:new String[]{null,"","LSHUD_EquipPaneldata","Other","JSLExpTest_data"}) {
+			assertThrows(IOException.class,()->invalid.createRuntimeScript(ROOT,ORIGINAL,EXP,name,SOURCE,true,true));
+		}
+		assertEquals(0,invalid.creates); assertEquals(0,invalid.uploads);
+	}
+	@Test void dataCreateUsesSameStoppedAndExperienceGuards() throws Exception {
+		Service running=runtimeFixture(); running.runningOriginal=true;
+		assertThrows(IOException.class,()->running.createRuntimeScript(ROOT,ORIGINAL,EXP,"LSHUD_EquipPanelData",SOURCE,true,true));
+		assertEquals(0,running.creates);
+		Service mismatch=runtimeFixture(); mismatch.runtimeName="LSHUD_EquipPanelData"; mismatch.wrongAssociation=true;
+		IOException failure=assertThrows(IOException.class,()->mismatch.createRuntimeScript(ROOT,ORIGINAL,EXP,
+			"LSHUD_EquipPanelData",SOURCE,true,true));
+		assertTrue(failure.getMessage().contains("association-readback"));
+		assertTrue(mismatch.sent.stream().noneMatch(p->p instanceof UpdateTaskInventory));
+	}
+	@Test void runtimeCreateFailsClosedOnCollisionAssociationAndCappedPermissions() throws Exception {
+		Service collision=runtimeFixture(); collision.items.add(HelperInstallTest.script(NEW,"LSHUD_EquipPanel",0x7fffffff));
+		assertThrows(IOException.class,()->collision.createRuntimeScript(ROOT,ORIGINAL,EXP,SOURCE,true,true)); assertEquals(0,collision.creates);
+		Service unbound=runtimeFixture(); unbound.unbound=true;
+		assertThrows(IOException.class,()->unbound.createRuntimeScript(ROOT,ORIGINAL,EXP,SOURCE,true,true)); assertEquals(0,unbound.creates);
+		Service capped=runtimeFixture(); capped.cappedPermission=true;
+		IOException failure=assertThrows(IOException.class,()->capped.createRuntimeScript(ROOT,ORIGINAL,EXP,SOURCE,true,true));
+		assertTrue(failure.getMessage().contains("permissions-readback")); assertFalse(failure.getMessage().contains(SOURCE));
+		assertEquals(1,capped.creates); assertEquals(1,capped.uploads);
+	}
+	@Test void runtimeCreateStopsOnAmbiguousCreationCompileFailureAndChangedAuthorization() throws Exception {
+		Service ambiguous=runtimeFixture(); ambiguous.ambiguous=true;
+		IOException creation=assertThrows(IOException.class,()->ambiguous.createRuntimeScript(ROOT,ORIGINAL,EXP,SOURCE,true,true));
+		assertTrue(creation.getMessage().contains("create-pending")); assertEquals(0,ambiguous.uploads);
+		assertTrue(creation.getMessage().toLowerCase(Locale.ROOT).contains(NEW.toLowerCase(Locale.ROOT)));
+		assertTrue(creation.getMessage().toLowerCase(Locale.ROOT).contains(ASSET.toLowerCase(Locale.ROOT)));
+		Service compile=runtimeFixture(); compile.compileError=true;
+		IOException failure=assertThrows(IOException.class,()->compile.createRuntimeScript(ROOT,ORIGINAL,EXP,SOURCE,true,true));
+		assertTrue(failure.getMessage().contains("compile-pending")); assertFalse(failure.getMessage().contains(SOURCE));
+		assertFalse(failure.getMessage().contains(PRIVATE)); assertEquals(1,compile.uploads);
+		Service unauthorized=runtimeFixture(); unauthorized.authorization=list();
+		assertThrows(IOException.class,()->unauthorized.createRuntimeScript(ROOT,ORIGINAL,EXP,SOURCE,true,true));
+		assertEquals(0,unauthorized.creates);
+		Service running=runtimeFixture(); running.runningOriginal=true;
+		assertThrows(IOException.class,()->running.createRuntimeScript(ROOT,ORIGINAL,EXP,SOURCE,true,true));
+		assertEquals(0,running.creates);
+		Service mismatch=runtimeFixture(); mismatch.wrongAssociation=true;
+		IOException association=assertThrows(IOException.class,()->mismatch.createRuntimeScript(ROOT,ORIGINAL,EXP,SOURCE,true,true));
+		assertTrue(association.getMessage().contains("association-readback")); assertEquals(1,mismatch.creates);
+		assertTrue(mismatch.sent.stream().noneMatch(p->p instanceof UpdateTaskInventory));
+		Service rights=runtimeFixture(); var old=rights.items.get(0);
+		rights.items.set(0,new TaskInventory.Item(old.id(),old.parent(),old.asset(),old.creator(),old.owner(),old.group(),
+			old.baseMask(),old.ownerMask(),old.groupMask(),old.everyoneMask(),0x80000,old.groupOwned(),
+			old.type(),old.inventoryType(),old.flags(),old.saleType(),old.salePrice(),old.name(),old.description(),old.creationDate()));
+		assertThrows(IOException.class,()->rights.createRuntimeScript(ROOT,ORIGINAL,EXP,SOURCE,true,true));
+		assertEquals(0,rights.creates);
+		var remote=new CommandEvent(rights.client,rights.client.region,"primRuntimeScriptCreate",Map.of(),null);
+		assertThrows(IOException.class,()->rights.primRuntimeScriptCreateCommand(remote,ROOT,ORIGINAL,EXP,"private", "true","true",null));
+		assertEquals(0,rights.creates);
+	}
 	void noOriginalWrites(Service s) {
 		assertTrue(s.sent.stream().noneMatch(p->p instanceof SetScriptRunning||p instanceof ScriptReset||
 			p instanceof RemoveTaskInventory||p instanceof UpdateTaskInventory||p instanceof ObjectPosition));

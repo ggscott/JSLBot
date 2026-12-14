@@ -697,6 +697,29 @@ their disappearance-only verification.
 
 ## Task inventory and scripts
 
+For isolated script diagnostics, the local console can send normal nearby say
+on an explicit positive channel:
+
+```text
+channelSay channel 7421 message "status"
+```
+
+`channelSay` rejects remote IM/chat invocation, zero/negative/out-of-range
+channels, blank or NUL-containing messages, and payloads over 1023 UTF-8 bytes.
+It sends normal `ChatFromViewer` say, not shout, without truncation or fallback.
+Submission does not prove script receipt or execution. Existing public
+`say`/`shout`/`whisper` and negative-channel helper `ScriptDialogReply` transport
+are unchanged.
+
+`primChatRead target <exact-owned-prim-UUID> prefix "[Proof]"` is local-console
+only. It returns up to eight matching recent OwnerSay/debug messages from that
+exact currently bot-owned prim in the current connection/region. The explicit
+prefix must be nonblank and at most 64 characters. The in-memory buffer retains
+at most 64 entries for 60 seconds, each capped at 512 characters with a
+`truncated` flag; connection changes clear it. Messages received before ownership
+was known may be absent. This is a bounded observational buffer, not complete
+history or proof of delivery; it adds no chat logging, sends, or files.
+
 ### Build one editable upload asset per HUD script
 
 For both new migration items and later in-place updates, upload **the original
@@ -954,6 +977,30 @@ The [official viewer's legacy request](https://github.com/secondlife/viewer/blob
 Scripts copied from inventory start stopped. A no-copy item move additionally needs `allowNoCopy true`. Same-name replacement is never implicit. `primTaskReplace` aliases task-script source replacement through `primScriptUpload`; non-script replacements use separately confirmed removal and addition. Raw `#include`/`#define` directives are rejected in compiler input; the encoded Firestorm editor comment is not compiler input. Upload defaults to stopped; add `running true` only intentionally. Reset is reported as submitted because the protocol has no reset-completion response.
 
 ### Stopped migration uploads and protected originals
+
+For the equipment-panel build, `primRuntimeScriptCreate` creates one new
+`LSHUD_EquipPanel` (default) or `LSHUD_EquipPanelData` (explicit `name`) item,
+never replaces an existing item, and leaves every runtime script stopped:
+
+```text
+primRuntimeScriptCreate root <root-UUID> reference <existing-root-script-UUID> experience <authorized-experience-UUID> file "<private-upload-file>"
+primRuntimeScriptCreate root <root-UUID> reference <existing-root-script-UUID> experience <authorized-experience-UUID> file "<private-upload-file>" execute true confirmCreate true
+primRuntimeScriptCreate root <root-UUID> reference <existing-root-script-UUID> experience <authorized-experience-UUID> name LSHUD_EquipPanelData file "<private-upload-file>"
+primRuntimeScriptCreate root <root-UUID> reference <existing-root-script-UUID> experience <authorized-experience-UUID> name LSHUD_EquipPanelData file "<private-upload-file>" execute true confirmCreate true
+```
+
+Both operations validate the owned standalone root, authenticated helper,
+complete stopped scope, unique name, fresh nonzero reference Experience and
+authorization. Creation uses `RezScript.Enabled=false`; source is compiled only
+after exact private-item/stopped verification. The new item's next-owner mask
+must match a freshly observed root reference with Modify/Copy/Transfer and zero
+group/everyone masks. Only the new item is updated, after compilation and
+positive Experience readback; permission, identity, scope, stopped state and
+Experience are checked again. Failures report phase and new-item identity or
+observed candidate IDs where available; never blindly retry, delete, start or
+reset after an uncertain creation/upload. Asset visibility can be unavailable.
+The `primExperienceTestCreate` command remains restricted to its diagnostic
+namespace and private permissions.
 
 Normal `primScriptUpload`/`primTaskReplace` already send `UpdateScriptTask` with `is_script_running=false` unless `running true` is explicitly requested; CAPS requires `state=complete` and `compiled=true`. This is a **compile-stopped request**, not upload-then-stop. The [official viewer request](https://github.com/secondlife/viewer/blob/cf5868712b8a6cad93f7bdca550206a318f6c7fa/indra/newview/llviewerassetupload.cpp#L831-L849) sends that same running flag together with exact `task_id`/`item_id`; [UpdateScriptTask](https://wiki.secondlife.com/wiki/UpdateScriptTask) returns the compiled source asset UUID. Neither command changes permissions; both refuse source uploads when the task script lacks Modify.
 
