@@ -978,8 +978,8 @@ Scripts copied from inventory start stopped. A no-copy item move additionally ne
 
 ### Stopped migration uploads and protected originals
 
-For the equipment-panel build, `primRuntimeScriptCreate` creates one new
-`LSHUD_EquipPanel` (default) or `LSHUD_EquipPanelData` (explicit `name`) item,
+`primRuntimeScriptCreate` creates one new `LSHUD_EquipPanel` (default),
+`LSHUD_EquipPanelData`, or `LSHUD_Bestiary` (explicit `name`) item,
 never replaces an existing item, and leaves every runtime script stopped:
 
 ```text
@@ -987,6 +987,8 @@ primRuntimeScriptCreate root <root-UUID> reference <existing-root-script-UUID> e
 primRuntimeScriptCreate root <root-UUID> reference <existing-root-script-UUID> experience <authorized-experience-UUID> file "<private-upload-file>" execute true confirmCreate true
 primRuntimeScriptCreate root <root-UUID> reference <existing-root-script-UUID> experience <authorized-experience-UUID> name LSHUD_EquipPanelData file "<private-upload-file>"
 primRuntimeScriptCreate root <root-UUID> reference <existing-root-script-UUID> experience <authorized-experience-UUID> name LSHUD_EquipPanelData file "<private-upload-file>" execute true confirmCreate true
+primRuntimeScriptCreate root <root-UUID> reference <existing-root-script-UUID> experience <authorized-experience-UUID> name LSHUD_Bestiary file "<private-upload-file>"
+primRuntimeScriptCreate root <root-UUID> reference <existing-root-script-UUID> experience <authorized-experience-UUID> name LSHUD_Bestiary file "<private-upload-file>" execute true confirmCreate true
 ```
 
 Both operations validate the owned standalone root, authenticated helper,

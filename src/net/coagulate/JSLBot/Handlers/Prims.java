@@ -2170,7 +2170,7 @@ public class Prims extends Handler {
 		try {
 			root=Reindex.id(root); reference=Reindex.id(reference); experience=Reindex.id(experience);
 			if (experience.equals(Experience.ZERO)||name==null||
-			    !(runtime?(name.equals("LSHUD_EquipPanel")||name.equals("LSHUD_EquipPanelData")):
+			    !(runtime?(name.equals("LSHUD_EquipPanel")||name.equals("LSHUD_EquipPanelData")||name.equals("LSHUD_Bestiary")):
 			      name.matches("JSLExpTest_[A-Za-z0-9_-]{1,80}"))) {
 				throw new IllegalArgumentException("Explicit nonzero Experience and permitted unique name required");
 			}
@@ -5184,7 +5184,7 @@ public class Prims extends Handler {
 			throw new IOException("Private Experience test input/preflight failed; no source/path/diagnostics reported");
 		}
 	}
-	@CmdHelp(description="Create one new stopped equipment-panel script using verified reference Experience and next-owner permissions")
+	@CmdHelp(description="Create one permitted new stopped runtime script using verified reference Experience and next-owner permissions")
 	public String primRuntimeScriptCreateCommand(CommandEvent event,
 		@Param(name="root",description="Exact bot-owned standalone root UUID") String root,
 		@Param(name="reference",description="Exact stopped root script whose Experience and next-owner permissions are copied") String reference,
@@ -5192,7 +5192,7 @@ public class Prims extends Handler {
 		@Param(name="file",description="Private local preprocessed LSL source") String file,
 		@Param(name="execute",description="Explicit true to create and compile; default preview") String execute,
 		@Param(name="confirmCreate",description="Explicit true creation confirmation") String confirm,
-		@Param(name="name",description="LSHUD_EquipPanel or LSHUD_EquipPanelData; omitted defaults to LSHUD_EquipPanel") String name) throws IOException {
+		@Param(name="name",description="LSHUD_EquipPanel, LSHUD_EquipPanelData or LSHUD_Bestiary; omitted defaults to LSHUD_EquipPanel") String name) throws IOException {
 		try {
 			localFile(event); boolean run=flag(execute),confirmed=flag(confirm);
 			if (run) { require(confirmed,"confirmCreate"); }
