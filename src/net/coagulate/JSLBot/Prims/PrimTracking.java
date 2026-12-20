@@ -73,7 +73,8 @@ public final class PrimTracking {
 		public Compressed(State state,String nameValues,boolean noExtraParams,ExtraParams extraParams) { this(state,nameValues,noExtraParams,extraParams,null); }
 	}
 	/**
-	 * Mesh/sculpt identity from the sculpt (0x30), extended mesh (0x70) and flexible (0x10) extra parameters.
+	 * Mesh/sculpt identity from the sculpt (0x30, or its legacy mesh alias 0x60 that viewers treat identically), extended
+	 * mesh (0x70) and flexible (0x10) extra parameters.
 	 * {@code asset} is null for an ordinary parametric prim.
 	 */
 	public record Sculpt(String asset,int type,boolean animatedMesh,boolean flexible) {
@@ -89,7 +90,7 @@ public final class PrimTracking {
 			if (length<0||length>b.remaining()) { throw new IllegalArgumentException("Invalid extra parameter length"); }
 			int end=b.position()+length;
 			if (id==0x10) { flexible=true; }
-			else if (id==0x30&&length>=17) { asset=new LLUUID(b).toUUIDString(); type=b.get()&255; }
+			else if ((id==0x30||id==0x60)&&length>=17) { asset=new LLUUID(b).toUUIDString(); type=b.get()&255; }
 			else if (id==0x70&&length>=4) { animated=(b.getInt()&1)!=0; }
 			b.position(end);
 		}

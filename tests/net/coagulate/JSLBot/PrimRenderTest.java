@@ -36,12 +36,18 @@ class PrimRenderTest {
 		b.put(0,(byte)count); return Arrays.copyOf(b.array(),b.position());
 	}
 	static byte[] meshExtras(String mesh) { return extras(mesh,5,false,false); }
+	static byte[] meshPayload(String uuid,int type) { ByteBuffer p=ByteBuffer.allocate(17).order(ByteOrder.LITTLE_ENDIAN); new LLUUID(uuid).write(p); p.put((byte)type); return p.array(); }
+	static byte[] entries(int[] ids,byte[]... payloads) {
+		ByteBuffer b=ByteBuffer.allocate(256).order(ByteOrder.LITTLE_ENDIAN); b.put((byte)payloads.length);
+		for (int i=0;i<payloads.length;i++) { b.putShort((short)ids[i]).putInt(payloads[i].length).put(payloads[i]); }
+		return Arrays.copyOf(b.array(),b.position());
+	}
 
 	static class Service extends Prims {
 		final HudReadTest.OfflineBot client;
 		final List<Message> sent=Collections.synchronizedList(new ArrayList<>());
 		final Map<Integer,Def> defs=new LinkedHashMap<>();
-		final Set<Integer> silent=new HashSet<>();
+		final Set<Integer> silent=new HashSet<>(),forgetSculpt=new HashSet<>();
 		final MockAssets assets=region();
 		Service(HudReadTest.OfflineBot bot,Configuration config) { super(bot,config); client=bot; }
 		@Override protected AssetSource assetSource(Regional region) { return assets; }
@@ -69,6 +75,7 @@ class PrimRenderTest {
 			client.region.getObject(d.local()).requested=true;
 			var packet=new ObjectUpdate(); packet.bobjectdata=List.of(data);
 			objects().objectUpdateUDPImmediate(new UDPEvent(client,client.region,packet,"ObjectUpdate"));
+			if (forgetSculpt.contains(local)) { client.region.getObject(local).sculpt=null; }
 		}
 		void properties(int local) {
 			Def d=defs.get(local); var data=new ObjectProperties_bObjectData();
@@ -193,6 +200,27 @@ class PrimRenderTest {
 	}
 	@Test void commandIsRoutedThroughThePrimWorkerSoItNeverBlocksTheNetworkThread() {
 		assertTrue(Prims.needsWorker("primRenderCommand"));
+	}
+	@Test void meshIdentityIsAlsoReadFromTheLegacyMeshExtraParameterAndRendersTheSame() throws Exception {
+		PrimTracking.Sculpt legacy=PrimTracking.sculpt(entries(new int[]{0x60},meshPayload(BOX_MESH,5)));
+		assertTrue(legacy.mesh()&&BOX_MESH.equalsIgnoreCase(legacy.asset()));
+		Service s=linkset();
+		s.add(new Def(ROOT_LOCAL,ROOT,0,9,new double[]{128,128,30},euler(0,0,57),new double[]{.4,.7,1.1},palette(6),entries(new int[]{0x60},meshPayload(BOX_MESH,5)),"Plate"));
+		var report=s.renderObject(ROOT,worldViews()).report();
+		assertEquals("complete",report.status(),report.gaps().toString()); assertEquals(2,report.primsRendered());
+	}
+	@Test void pbrRenderMaterialsAreReportedNotSilentlyDropped() throws Exception {
+		Service s=linkset();
+		s.add(new Def(ROOT_LOCAL,ROOT,0,9,new double[]{128,128,30},euler(0,0,57),new double[]{.4,.7,1.1},palette(6),
+			entries(new int[]{0x30,0x80},meshPayload(BOX_MESH,5),new byte[]{1,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16}),"Plate"));
+		var report=s.renderObject(ROOT,worldViews()).report();
+		assertEquals("partial",report.status()); assertEquals(2,report.primsRendered());
+		assertTrue(report.gaps().stream().anyMatch(g->g.code().equals("pbr-material-not-rendered")&&g.scope().startsWith("part 1")),report.gaps().toString());
+		assertTrue(report.orientationEvidence().contains("PBR"),report.orientationEvidence());
+	}
+	@Test void aRootWhoseMeshParametersAreUnknownIsRefusedInsteadOfBeingCalledParametric() throws Exception {
+		Service s=linkset(); s.forgetSculpt.add(ROOT_LOCAL); s.add(s.defs.get(ROOT_LOCAL));
+		assertTrue(assertThrows(IllegalStateException.class,()->s.renderObject(ROOT,worldViews())).getMessage().contains("not received"));
 	}
 	@Test void meshAndSculptParametersAreParsedFromFullAndCompressedUpdatesAndDroppedWhenMalformed() throws Exception {
 		var f=HudReadTest.fixture(); var handler=(Objects)f.bot().getHandler("Objects");

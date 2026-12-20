@@ -17,9 +17,17 @@ public final class ObjectRenderer {
 	public static final String BLANK_TEXTURE="5748decc-f629-461c-9a36-a35a221fe21f";
 	private static final int BACKGROUND=0xff2c323c;
 
-	/** One prim. Child position/rotation are relative to the root prim's frame; for the root (uuid equals the scene root) they are ignored. */
+	/**
+	 * One prim. Child position/rotation are relative to the root prim's frame; for the root (uuid equals the scene root) they are ignored.
+	 * {@code renderMaterial} marks a prim carrying glTF/PBR render materials, which are not drawn.
+	 */
 	public record PrimSpec(int link,String uuid,String name,Layout.Vec position,Layout.Rotation rotation,Layout.Vec scale,
-	                       String meshAsset,int sculptType,boolean animatedMesh,boolean flexible,String textureEntry) {}
+	                       String meshAsset,int sculptType,boolean animatedMesh,boolean flexible,String textureEntry,boolean renderMaterial) {
+		public PrimSpec(int link,String uuid,String name,Layout.Vec position,Layout.Rotation rotation,Layout.Vec scale,
+		                String meshAsset,int sculptType,boolean animatedMesh,boolean flexible,String textureEntry) {
+			this(link,uuid,name,position,rotation,scale,meshAsset,sculptType,animatedMesh,flexible,textureEntry,false);
+		}
+	}
 	/**
 	 * @param unresolved linkset members the caller could not describe (state not received, not a prim, ...); they are
 	 *                   reported as gaps and force a partial status
@@ -100,6 +108,9 @@ public final class ObjectRenderer {
 				continue;
 			}
 			if (prim.flexible()) { gaps.add(new Gap(scope,"flexible","Flexible-path setting present; rendered unflexed (static)")); }
+			if (prim.renderMaterial()) {
+				gaps.add(new Gap(scope,"pbr-material-not-rendered","glTF/PBR render materials are present but not drawn; only the TextureEntry colour and texture are, so surface colours can differ from a PBR viewer"));
+			}
 			List<Layout.Face> entry=textureEntry(prim,mesh,gaps,scope);
 			List<FaceReport> faceReports=new ArrayList<>();
 			boolean isRoot=prim.uuid().equalsIgnoreCase(scene.root());
@@ -156,13 +167,15 @@ public final class ObjectRenderer {
 		}
 		boolean allPrims=rendered==scene.primCount(),allTextures=decoded==requested&&reduced==0;
 		boolean unknownColours=gaps.stream().anyMatch(g->g.code().equals("texture-entry-unreadable"));
-		String status=parts.isEmpty()?"failed":allPrims&&allTextures&&!unknownColours?"complete":"partial";
+		boolean pbr=gaps.stream().anyMatch(g->g.code().equals("pbr-material-not-rendered"));
+		String status=parts.isEmpty()?"failed":allPrims&&allTextures&&!unknownColours&&!pbr?"complete":"partial";
 		String evidence=parts.isEmpty()?"none: no mesh geometry could be decoded":
 			(allPrims?"mesh geometry for all "+rendered+" prims":"mesh geometry for only "+rendered+" of "+scene.primCount()+" prims")+
 			(options.textures()?(requested==0?"; no textures needed (base colour/shading only)":
 				"; textures decoded "+decoded+"/"+requested+(allTextures?"":" (others shown as base colour only or at reduced detail)")):
-				"; textures skipped by option (base colour/shading only)")+(unknownColours?"; face colours unknown for some prims (drawn grey)":"");
-		String banner=banner(status,rendered,scene.primCount(),requested,decoded,reduced,unknownColours);
+				"; textures skipped by option (base colour/shading only)")+(unknownColours?"; face colours unknown for some prims (drawn grey)":"")+
+			(pbr?"; glTF/PBR render materials not drawn (TextureEntry colour/texture only)":"");
+		String banner=banner(status,rendered,scene.primCount(),requested,decoded,reduced,unknownColours,pbr);
 		double[][] rootMatrix=matrix(rootRotation);
 		Map<String,double[]> rootAxes=new LinkedHashMap<>();
 		rootAxes.put("+X",column(rootMatrix,0)); rootAxes.put("+Y",column(rootMatrix,1)); rootAxes.put("+Z",column(rootMatrix,2));
@@ -239,7 +252,7 @@ public final class ObjectRenderer {
 			List.copyOf(primReports),List.copyOf(viewReports),List.copyOf(gaps),policy);
 		return new Result(report,List.copyOf(images),sheet);
 	}
-	private static String banner(String status,int rendered,int prims,int requested,int decoded,int reduced,boolean unknownColours) {
+	private static String banner(String status,int rendered,int prims,int requested,int decoded,int reduced,boolean unknownColours,boolean pbr) {
 		if (status.equals("complete")) {
 			return "COMPLETE: "+rendered+"/"+prims+" PRIMS"+(requested>0?", "+decoded+"/"+requested+" TEXTURES":"");
 		}
@@ -248,6 +261,7 @@ public final class ObjectRenderer {
 		if (decoded<requested) { text.append(' ').append(requested-decoded).append(" TEXTURES MISSING (COLOUR ONLY)"); }
 		if (reduced>0) { text.append(' ').append(reduced).append(" TEXTURES REDUCED DETAIL"); }
 		if (unknownColours) { text.append(" FACE COLOURS UNKNOWN"); }
+		if (pbr) { text.append(" PBR MATERIALS NOT DRAWN"); }
 		return text.toString();
 	}
 

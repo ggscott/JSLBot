@@ -4981,10 +4981,11 @@ public class Prims extends Handler {
 	private net.coagulate.JSLBot.Render.ObjectRenderer.PrimSpec renderSpec(int link,ObjectData object,boolean root) {
 		PrimTracking.State s=object.primState; PrimTracking.Sculpt sculpt=object.sculpt;
 		String name=object.fullProperties!=null?object.fullProperties.name():object.name;
-		if (sculpt==null) { sculpt=new PrimTracking.Sculpt(null,0,false,false); }
+		if (sculpt==null) { throw new IllegalStateException("Mesh/sculpt parameters were not received for "+(root?"the root prim":"a prim")+"; a mesh cannot be told from a parametric prim"); }
+		boolean renderMaterial=object.extraParams!=null&&object.extraParams.types().contains(0x80);
 		return new net.coagulate.JSLBot.Render.ObjectRenderer.PrimSpec(link,object.fullid.toUUIDString(),name==null?"":name,
 			root?new Layout.Vec(0,0,0):s.position(),root?new Layout.Rotation(0,0,0,1):s.rotation(),s.scale(),
-			sculpt.mesh()?sculpt.asset():null,sculpt.sculpted()?sculpt.type()&7:0,sculpt.animatedMesh(),sculpt.flexible(),s.textureEntry());
+			sculpt.mesh()?sculpt.asset():null,sculpt.sculpted()?sculpt.type()&7:0,sculpt.animatedMesh(),sculpt.flexible(),s.textureEntry(),renderMaterial);
 	}
 	@CmdHelp(description="Render labelled PNG views of one rezzed object (root + linked prims) from fixed cameras into a NEW local directory; read-only, offline decode")
 	public String primRenderCommand(CommandEvent event,

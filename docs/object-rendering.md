@@ -9,7 +9,7 @@ A representative sheet (an asymmetric textured plate yawed 57° plus a pyramid p
 ## What it does
 
 - Reads the root and its children through the same fresh-read path as `primRead` (`RequestMultipleObjects` + `ObjectSelect`, then deselect). Nothing is written to the region.
-- Parses the mesh/sculpt extra parameter (`PrimTracking.Sculpt`) from `ObjectUpdate`/`ObjectUpdateCompressed`, and the face colours and texture ids from the already tracked TextureEntry.
+- Parses the mesh/sculpt extra parameter (type 0x30, or its legacy mesh alias 0x60 that viewers treat identically; `PrimTracking.Sculpt`) from `ObjectUpdate`/`ObjectUpdateCompressed`, and the face colours and texture ids from the already tracked TextureEntry.
 - Fetches mesh bytes with ranged GETs through the region's `ViewerAsset`, else `GetMesh2`/`GetMesh`, and textures through `ViewerAsset`, else `GetTexture` (`CapsAssetSource`, `CAPS.fetchAsset`). Capability URLs are never returned, logged by the renderer or written to disk.
 - Decodes LLMesh (binary LLSD header, zlib blocks, quantised positions/normals/UVs) and JPEG 2000 textures in-process (`LlMesh`, `J2cDecoder`, both pure Java; no native library, no external service).
 - Applies the viewer's transform: `world = Rroot · (childPosition + Rchild · (scale ∘ meshVertex))`; child position and rotation are relative to the root frame and unscaled.
@@ -86,6 +86,7 @@ Nothing is invented. Whatever cannot be drawn is listed in `report.json` `gaps` 
 | `not-mesh` | Parametric prim or sculpt map: path/profile and sculpt-map geometry is **not** implemented and is not replaced by a box or sphere. |
 | `animated-mesh` | Animesh (rigged): not rendered. Rigged/weighted meshes (`skin`/`Weights`) are reported as unsupported. |
 | `flexible` | Flexible prim: drawn **unflexed** and flagged. |
+| `pbr-material-not-rendered` | The prim carries glTF/PBR render materials (extra parameter 0x80). They are not decoded; only the TextureEntry colour/texture is drawn, so the render is `partial` and its colours may differ from a PBR viewer. |
 | `mesh-not-found`/`-denied`/`-unavailable`/`-unsupported`/`-malformed`/`-empty` | The mesh bytes were refused (HTTP 403/404/other), no capability was offered, the format is not supported, the data is corrupt or the LOD has no geometry. |
 | `mesh-note` | The nearest LOD was used, or normals were generated because the mesh had none. |
 | `texture-not-found`/`-denied`/`-malformed`/`-unsupported`/`-unavailable` | The face is drawn with its base colour only and a footer flag says so. |
@@ -107,6 +108,7 @@ A permission denial stops that asset: the renderer does not retry another capabi
 
 ## Limitations
 
+- A root whose mesh/sculpt parameters were never received is refused outright (it cannot be told from a parametric prim); children in that state are reported as `mesh-parameters-unknown`.
 - Only LLMesh geometry is drawn. Parametric prims, sculpt maps and animesh are reported, not rendered, so a linkset that mixes them is at best `partial`.
 - Orthographic cameras only; no perspective, shadows, materials/normal/specular maps, glow, particles, projectors, rigged deformation or flexible motion. Alpha is a 0.5 cutout, not blending.
 - Colour is base colour × texture; no sky, windlight or lighting from the region. Fullbright is respected.
