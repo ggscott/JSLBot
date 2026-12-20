@@ -32,8 +32,15 @@ public final class RemainingScriptMigration {
 	public record Recovery(String phase,String root,String target,String original,String name,String experience,String observation,
 	                       boolean confirmUnbound,String backupFolder,
 	                       String backup,String stageName,String stagedItem,String compiledAsset,Integer observedNextOwnerMask,
-	                       Integer missingNextOwnerBits,boolean complete,String errorCode,String limitations) {}
-	public interface Backend {
+	                       Integer missingNextOwnerBits,boolean complete,String errorCode,String limitations,TaskCopy.Outcome copyOutcome) {
+		public Recovery(String phase,String root,String target,String original,String name,String experience,String observation,
+		                boolean confirmUnbound,String backupFolder,String backup,String stageName,String stagedItem,String compiledAsset,
+		                Integer observedNextOwnerMask,Integer missingNextOwnerBits,boolean complete,String errorCode,String limitations) {
+			this(phase,root,target,original,name,experience,observation,confirmUnbound,backupFolder,backup,stageName,stagedItem,
+				compiledAsset,observedNextOwnerMask,missingNextOwnerBits,complete,errorCode,limitations,null);
+		}
+	}
+	public interface Backend extends TaskCopy.Sender {
 		String agent();
 		void prepare() throws Exception;
 		List<TaskInventory.Item> targetItems() throws Exception;
@@ -41,7 +48,6 @@ public final class RemainingScriptMigration {
 		boolean running(String item) throws Exception;
 		Experience.MetadataObservation association(String item) throws Exception;
 		void authorize(String experience) throws Exception;
-		void copy(String item,String folder) throws Exception;
 		void create(String name) throws Exception;
 		String compile(String item,byte[] source,String experience) throws Exception;
 		void remove(String item) throws Exception;
@@ -122,7 +128,8 @@ public final class RemainingScriptMigration {
 		Inspection inspected=inspect(plan,source,backend);
 		if (!inspected.digest().equals(expectedPreview)) { throw new IllegalArgumentException("Reviewed preview mismatch"); }
 		TaskInventory.Item old=inspected.original(); String exp=inspected.experience(),observation=inspected.observation(),
-			phase="start",backup=null,stageName=null,stage=null,asset=null;
+			phase="start",stageName=null,stage=null,asset=null;
+		TaskCopy backup=null;
 		Integer observedNext=null;
 		try {
 			backend.journal(state(plan,exp,observation,phase,null,null,null,null,null,false,null),true);
@@ -130,7 +137,9 @@ public final class RemainingScriptMigration {
 				if (!before.add(id(item.id()))) { throw new Failure("DUPLICATE_BACKUP_FOLDER_ITEM"); }
 			}
 			phase="backup-copy-pending"; backend.journal(state(plan,exp,observation,phase,null,null,null,null,null,false,null),false);
-			backend.copy(plan.item(),plan.backupFolder());
+			backup=new TaskCopy(plan.item());
+			backup.send(backend,plan.backupFolder());
+			backend.journal(state(plan,exp,observation,phase,backup,null,null,null,null,false,null),false);
 			List<TaskInventory.Item> after=await(backend,true,plan.backupFolder(),timeoutMillis,items->{
 				Set<String> ids=new HashSet<>(); for (var item:items) { if (!ids.add(id(item.id()))) { throw new Failure("AMBIGUOUS_BACKUP"); } }
 				if (!ids.containsAll(before)||ids.size()>before.size()+1) { throw new Failure("AMBIGUOUS_BACKUP_ARRIVAL"); }
@@ -141,7 +150,7 @@ public final class RemainingScriptMigration {
 			    !ScriptMigration.sameProperties(old,saved)||!compatible(old.asset(),saved.asset())) {
 				throw new Failure("BACKUP_METADATA_OR_ASSET_MISMATCH");
 			}
-			backup=id(saved.id());
+			backup.observed(saved.id());
 			phase="backup-verified"; backend.journal(state(plan,exp,observation,phase,backup,null,null,null,null,false,null),false);
 			List<TaskInventory.Item> current=backend.targetItems();
 			if (!ScriptMigration.sameItem(old,original(plan,current,backend.agent()))||
@@ -187,7 +196,7 @@ public final class RemainingScriptMigration {
 			if (!experience(liveAssociation,plan.confirmUnbound()).equals(exp)||!liveAssociation.category().equals(observation)) {
 				throw new Failure("ORIGINAL_RUNNING_OR_EXPERIENCE_CHANGED");
 			}
-			TaskInventory.Item backupAgain=exact(backend.folderItems(plan.backupFolder()),backup);
+			TaskInventory.Item backupAgain=exact(backend.folderItems(plan.backupFolder()),backup.inventoryItem());
 			if (!ScriptMigration.identity(saved).equals(ScriptMigration.identity(backupAgain))||!compatible(saved.asset(),backupAgain.asset())) {
 				throw new Failure("VERIFIED_BACKUP_CHANGED");
 			}
@@ -239,10 +248,12 @@ public final class RemainingScriptMigration {
 			Thread.sleep(100);
 		}
 	}
-	private static Recovery state(Plan plan,String exp,String observation,String phase,String backup,String stageName,String stage,String asset,
+	private static Recovery state(Plan plan,String exp,String observation,String phase,TaskCopy backup,String stageName,String stage,String asset,
 	                              Integer next,boolean complete,String error) {
-		return new Recovery(phase,plan.root(),plan.target(),plan.item(),plan.name(),exp,observation,plan.confirmUnbound(),plan.backupFolder(),backup,stageName,stage,asset,
+		return new Recovery(phase,plan.root(),plan.target(),plan.item(),plan.name(),exp,observation,plan.confirmUnbound(),plan.backupFolder(),
+			backup==null?null:backup.inventoryItem(),stageName,stage,asset,
 			next,next==null?null:RECIPIENT_BITS&~next,complete,error,
-			"Only the selected prim/item is checked; hidden assets rely on metadata/CAPS acknowledgements. No recipient object permission or delivery is implied.");
+			"Only the selected prim/item is checked; hidden assets rely on metadata/CAPS acknowledgements. No recipient object permission or delivery is implied.",
+			backup==null?null:backup.snapshot());
 	}
 }

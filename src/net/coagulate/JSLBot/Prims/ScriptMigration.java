@@ -51,7 +51,15 @@ public final class ScriptMigration {
 	                       Map<String,Identity> originalItems,List<Replacement> replacements,boolean complete,
 	                       List<String> limitations,String errorCode,List<Identity> unverifiedCandidates,
 	                       CompilationObservation compilationFailure,String experience,int nextOwnerBits,Performance performance,
-	                       Fingerprint fingerprint) {
+	                       Fingerprint fingerprint,List<TaskCopy.Outcome> copyOutcomes) {
+		public Recovery(String phase,String root,String baselineSha256,String previewHash,String backupFolder,
+		                Map<String,Identity> originalItems,List<Replacement> replacements,boolean complete,
+		                List<String> limitations,String errorCode,List<Identity> unverifiedCandidates,
+		                CompilationObservation compilationFailure,String experience,int nextOwnerBits,Performance performance,
+		                Fingerprint fingerprint) {
+			this(phase,root,baselineSha256,previewHash,backupFolder,originalItems,replacements,complete,limitations,
+				errorCode,unverifiedCandidates,compilationFailure,experience,nextOwnerBits,performance,fingerprint,null);
+		}
 		public Recovery(String phase,String root,String baselineSha256,String previewHash,String backupFolder,
 		                Map<String,Identity> originalItems,List<Replacement> replacements,boolean complete,
 		                List<String> limitations,String errorCode,List<Identity> unverifiedCandidates,
@@ -67,14 +75,13 @@ public final class ScriptMigration {
 		}
 		public List<String> candidateIds() { return candidates.stream().map(Identity::id).toList(); }
 	}
-	public interface Backend {
+	public interface Backend extends TaskCopy.Sender {
 		String agent();
 		Map<String,TaskInventory.Item> scope() throws Exception;
 		default Map<String,TaskInventory.Item> finalScope() throws Exception { return scope(); }
 		void geometry() throws Exception;
 		void createFolder(String parent,String folder,String name) throws Exception;
 		List<TaskInventory.Item> folder(String folder) throws Exception;
-		void copy(String original,String folder) throws Exception;
 		TaskInventory.Item stage(String name) throws Exception;
 		String compile(String item,byte[] source) throws Exception;
 		default String compile(String item,byte[] source,Map<String,TaskInventory.Item> verifiedScope) throws Exception {
@@ -156,17 +163,21 @@ public final class ScriptMigration {
 		String folder=UUID.randomUUID().toString(),phase="folder-create-pending";
 		List<Replacement> changes=new ArrayList<>(); Map<String,Identity> originals=new TreeMap<>();
 		before.forEach((key,value)->originals.put(key,identity(value)));
+		List<TaskCopy> copies=new ArrayList<>();
+		Progress progress=new Progress(backend,plan,digest,folder,originals,changes,copies);
 		try {
-			backend.journal(state(phase,plan,digest,folder,originals,changes,false,null),true);
+			backend.journal(progress.state(phase,false,null),true);
 			backend.createFolder(parent,folder,"JSLBot HUD backups "+folder);
 			if (!backend.folder(folder).isEmpty()) { throw new IllegalStateException("New backup folder is not empty"); }
 			for (Entry e:plan.entries()) {
-				phase="backup-copy-pending:"+Reindex.id(e.item()); save(backend,phase,plan,digest,folder,originals,changes);
+				phase="backup-copy-pending:"+Reindex.id(e.item()); progress.save(phase);
 				Map<String,TaskInventory.Item> copyScope=backend.scope();
 				verifyScope(expected,copyScope); TaskInventory.Item old=item(copyScope,plan.root(),e.item());
 				if ((old.baseMask()&old.ownerMask()&0x8000)==0) { throw new IllegalStateException("Copy permission changed before backup"); }
 				Set<String> prior=new HashSet<>(); for (TaskInventory.Item b:backend.folder(folder)) { prior.add(Reindex.id(b.id())); }
-				backend.copy(e.item(),folder);
+				TaskCopy copy=new TaskCopy(e.item()); copies.add(copy);
+				copy.send(backend,folder);
+				progress.save(phase);
 				TaskInventory.Item backup=null; long deadline=System.nanoTime()+timeoutMillis*1_000_000;
 				while (backup==null) {
 					List<TaskInventory.Item> found=backend.folder(folder);
@@ -179,19 +190,19 @@ public final class ScriptMigration {
 						if (!b.parent().equalsIgnoreCase(folder)||b.id().equalsIgnoreCase(old.id())||!sameProperties(old,b)||!compatibleAsset(old.asset(),b.asset())) {
 							throw new ObservationFailure("Backup permissions/identity not preserved",added);
 						}
-						backup=b;
-					} else if (System.nanoTime()>=deadline) { throw new IllegalStateException("Backup response lost; no removal permitted"); }
+						backup=b; copy.observed(b.id());
+					} else if (System.nanoTime()>=deadline) { throw new IllegalStateException("Backup unobserved; outcome unknown"); }
 					else { Thread.sleep(100); }
 				}
 				verifyScope(expected,backend.scope());
 				changes.add(new Replacement(Reindex.id(e.item()),e.name(),e.sha256(),identity(backup),
 					visibleAsset(backup.asset())?Reindex.id(backup.asset()):null,null,null,false,false,false,false,null,null));
-				phase="backup-verified:"+Reindex.id(e.item()); save(backend,phase,plan,digest,folder,originals,changes);
+				phase="backup-verified:"+Reindex.id(e.item()); progress.save(phase);
 			}
 			// All backups finish before staging, and all compilations finish before any removal.
 			for (int i=0;i<changes.size();i++) {
 				Replacement c=changes.get(i); String stageName="!!migration_"+UUID.randomUUID().toString();
-				phase="stage-create-pending:"+c.original()+":"+stageName; save(backend,phase,plan,digest,folder,originals,changes);
+				phase="stage-create-pending:"+c.original()+":"+stageName; progress.save(phase);
 				verifyScope(expected,backend.scope());
 				TaskInventory.Item staged=backend.stage(stageName);
 				String key=plan.root()+":"+Reindex.id(staged.id());
@@ -200,7 +211,7 @@ public final class ScriptMigration {
 				    (staged.baseMask()&staged.ownerMask()&0x4000)==0) { throw new IllegalStateException("New stopped owned script binding failed"); }
 				requirePrivateItem(staged,backend.agent());
 				expected.put(key,staged); changes.set(i,new Replacement(c.original(),c.name(),c.sourceSha256(),c.backup(),c.backupAsset(),identity(staged),null,false,false,false,false,null,null));
-				phase="compile-pending:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
+				phase="compile-pending:"+c.original(); progress.save(phase);
 				Map<String,TaskInventory.Item> compileScope=backend.scope();
 				verifyScope(expected,compileScope);
 				String asset=Reindex.id(backend.compile(staged.id(),sources.get(c.original()),compileScope));
@@ -210,24 +221,24 @@ public final class ScriptMigration {
 				if (!sameItem(expected.get(key),staged)||!compatibleAsset(asset,staged.asset())) { throw new IllegalStateException("Compiled item changed unexpectedly"); }
 				changes.set(i,new Replacement(c.original(),c.name(),c.sourceSha256(),c.backup(),c.backupAsset(),identity(staged),
 					asset,visibleAsset(staged.asset()),false,false,false,null,null));
-				phase="compiled-experience-readback:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
+				phase="compiled-experience-readback:"+c.original(); progress.save(phase);
 				if (!plan.experience().equals(Reindex.id(backend.association(staged.id())))) { throw new IllegalStateException("Compiled Experience association mismatch"); }
 				expected.put(key,staged); changes.set(i,new Replacement(c.original(),c.name(),c.sourceSha256(),c.backup(),c.backupAsset(),identity(staged),asset,visibleAsset(staged.asset()),false,true,false,null,null));
-				phase="staged-compiled-stopped:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
+				phase="staged-compiled-stopped:"+c.original(); progress.save(phase);
 			}
 			// Stages remain stopped; the first removal is gated by a fresh full geometry check.
 			for (int i=0;i<changes.size();i++) {
 				Replacement c=changes.get(i); verifyBackups(changes,backend.folder(folder));
 				verifyScope(expected,backend.scope()); backend.geometry();
 				preserveUiExperience(plan,plan.entries().get(i),backend);
-				phase="original-remove-pending:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
+				phase="original-remove-pending:"+c.original(); progress.save(phase);
 				backend.remove(c.original()); expected.remove(plan.root()+":"+c.original());
 				verifyScope(expected,backend.scope());
 				TaskInventory.Item old=item(before,plan.root(),c.original()),staged=item(expected,plan.root(),c.staged().id());
 				if (expected.entrySet().stream().anyMatch(s->s.getKey().startsWith(plan.root()+":")&&s.getValue().name().equals(c.name()))) {
 					throw new IllegalStateException("Exact replacement name collision");
 				}
-				phase="install-name-pending:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
+				phase="install-name-pending:"+c.original(); progress.save(phase);
 				backend.rename(staged,c.compiledAsset(),old.name(),old.description());
 				Map<String,TaskInventory.Item> installedScope=backend.scope();
 				TaskInventory.Item installed=item(installedScope,plan.root(),staged.id());
@@ -238,18 +249,18 @@ public final class ScriptMigration {
 				if (!sameItem(intended,installed)||!compatibleAsset(c.compiledAsset(),installed.asset())) { throw new IllegalStateException("Stopped installation identity mismatch"); }
 				changes.set(i,new Replacement(c.original(),c.name(),c.sourceSha256(),c.backup(),c.backupAsset(),identity(installed),
 					c.compiledAsset(),visibleAsset(installed.asset()),true,true,false,null,null));
-				phase="installed-experience-readback:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
+				phase="installed-experience-readback:"+c.original(); progress.save(phase);
 				if (!plan.experience().equals(Reindex.id(backend.association(installed.id())))) { throw new IllegalStateException("Installed Experience association mismatch"); }
 				expected.put(plan.root()+":"+Reindex.id(installed.id()),installed);
 				verifyScope(expected,installedScope); backend.geometry();
 				changes.set(i,new Replacement(c.original(),c.name(),c.sourceSha256(),c.backup(),c.backupAsset(),identity(installed),c.compiledAsset(),visibleAsset(installed.asset()),true,true,true,null,null));
-				phase="installed-stopped:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
+				phase="installed-stopped:"+c.original(); progress.save(phase);
 				if (plan.nextOwnerBits()!=0) {
 					int beforeMask=installed.nextOwnerMask();
 					if ((installed.baseMask()&installed.ownerMask()&plan.nextOwnerBits())!=plan.nextOwnerBits()) {
 						throw new ObservationFailure("Replacement base/owner permissions cannot grant requested next-owner bits",List.of(installed));
 					}
-					phase="replacement-next-owner-pending:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
+					phase="replacement-next-owner-pending:"+c.original(); progress.save(phase);
 					TaskInventory.Item permissionItem=backend.nextOwner(installed,c.compiledAsset(),plan.nextOwnerBits());
 					TaskInventory.Item intendedPermissions=new TaskInventory.Item(installed.id(),installed.parent(),installed.asset(),installed.creator(),
 						installed.owner(),installed.group(),installed.baseMask(),installed.ownerMask(),installed.groupMask(),installed.everyoneMask(),
@@ -260,21 +271,17 @@ public final class ScriptMigration {
 					}
 					changes.set(i,new Replacement(c.original(),c.name(),c.sourceSha256(),c.backup(),c.backupAsset(),identity(permissionItem),
 						c.compiledAsset(),visibleAsset(permissionItem.asset()),true,true,true,beforeMask,permissionItem.nextOwnerMask()));
-					phase="replacement-next-owner-readback:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
+					phase="replacement-next-owner-readback:"+c.original(); progress.save(phase);
 					expected.put(plan.root()+":"+Reindex.id(permissionItem.id()),permissionItem);
 					verifyScope(expected,backend.scope());
-					phase="replacement-next-owner-verified:"+c.original(); save(backend,phase,plan,digest,folder,originals,changes);
+					phase="replacement-next-owner-verified:"+c.original(); progress.save(phase);
 				}
 			}
 			verifyBackups(changes,backend.folder(folder)); verifyScope(expected,backend.finalScope()); backend.geometry();
-			Recovery complete=state("complete-all-runtime-scripts-remain-stopped",plan,digest,folder,originals,changes,true,null);
+			Recovery complete=progress.state("complete-all-runtime-scripts-remain-stopped",true,null);
 			backend.journal(complete,false); return complete;
 		} catch (Exception|AssertionError failure) {
-			Recovery last=state(phase,plan,digest,folder,originals,changes,false,failure.getClass().getSimpleName());
-			Recovery recovery=new Recovery(last.phase(),last.root(),last.baselineSha256(),last.previewHash(),last.backupFolder(),
-				last.originalItems(),last.replacements(),false,last.limitations(),last.errorCode(),
-				failure instanceof ObservationFailure observed?observed.candidates:List.of(),
-				failure instanceof CompilationFailure compiled?compiled.observation:null,last.experience(),last.nextOwnerBits());
+			Recovery recovery=progress.state(phase,false,failure);
 			try { backend.journal(recovery,false); }
 			catch (Exception journalFailure) { throw new java.io.IOException("Migration persistence failed; recovery="+Layout.JSON.toJson(recovery)); }
 			// Compiler exceptions may contain source lines or configuration literals: never propagate their text/cause.
@@ -296,16 +303,20 @@ public final class ScriptMigration {
 			if (!identity(b).equals(c.backup())||!compatibleAsset(c.backupAsset(),b.asset())) { throw new IllegalStateException("Verified backup changed"); }
 		}
 	}
-	private static Recovery state(String phase,Plan plan,String digest,String folder,Map<String,Identity> before,List<Replacement> changes,boolean complete,String error) {
-		return new Recovery(phase,plan.root(),plan.baselineSha256(),digest,folder,Map.copyOf(before),List.copyOf(changes),complete,
-			List.of("Hidden asset IDs are unknown. Backups bind the explicit Copy request to one exclusive-folder arrival and unchanged original.",
-				"Compiled assets bind targeted simulator CAPS acknowledgements to exact new task items; hidden task asset equality is not proof.",
-				"Only metadata/script-state readbacks and no module writes certify helper/unchanged items; unknown source identity is not independently proved.",
-				"All runtime scripts must remain stopped; a lost reply or startup-barrier violation makes state unknown and requires operator readback.",
-				"No original/backup/helper permission edits, automatic start/retry/rollback or source/configuration text logging."),error,List.of(),null,
-			plan.experience(),plan.nextOwnerBits());
-	}
-	private static void save(Backend b,String phase,Plan p,String digest,String folder,Map<String,Identity> before,List<Replacement> changes) throws Exception {
-		b.journal(state(phase,p,digest,folder,before,changes,false,null),false);
+	private record Progress(Backend backend,Plan plan,String digest,String folder,Map<String,Identity> before,
+	                        List<Replacement> changes,List<TaskCopy> copies) {
+		void save(String phase) throws Exception { backend.journal(state(phase,false,null),false); }
+		Recovery state(String phase,boolean complete,Throwable failure) {
+			return new Recovery(phase,plan.root(),plan.baselineSha256(),digest,folder,Map.copyOf(before),List.copyOf(changes),complete,
+				List.of("Hidden asset IDs are unknown. Backups bind the explicit Copy request to one exclusive-folder arrival and unchanged original.",
+					"Compiled assets bind targeted simulator CAPS acknowledgements to exact new task items; hidden task asset equality is not proof.",
+					"Only metadata/script-state readbacks and no module writes certify helper/unchanged items; unknown source identity is not independently proved.",
+					"All runtime scripts must remain stopped; a lost reply or startup-barrier violation makes state unknown and requires operator readback.",
+					"No original/backup/helper permission edits, automatic start/retry/rollback or source/configuration text logging."),
+				failure==null?null:failure.getClass().getSimpleName(),
+				failure instanceof ObservationFailure observed?observed.candidates:List.of(),
+				failure instanceof CompilationFailure compiled?compiled.observation:null,
+				plan.experience(),plan.nextOwnerBits(),null,null,copies.stream().map(TaskCopy::snapshot).toList());
+		}
 	}
 }

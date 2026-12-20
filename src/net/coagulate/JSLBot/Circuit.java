@@ -332,8 +332,7 @@ public final class Circuit extends Thread implements Closeable {
 						bytesin.getAndAdd(receive.getLength());
 						bot.bytesin.getAndAdd(receive.getLength());
 					}
-					@Nonnull final Packet p;
-					p=Packet.decode(rx);
+					Packet p=receivePacket(rx);
 					if (p!=null) {
 						if (Constants.PACKET_ACCOUNTING_BY_MESSAGE) {
 							@Nullable final JSLBot botcopy=bot;
@@ -341,11 +340,6 @@ public final class Circuit extends Thread implements Closeable {
 								botcopy.accountMessageIn(p.message().getId(),receive.getLength());
 							}
 						}
-						for (final Integer rxack: p.appendedacks) {
-							receivedAck(rxack);
-						}
-						//if (p.getReliable()) { System.out.println("ACK REQUIRED IN:"+p.getName()); }
-						//System.out.println("RX: "+p.getName());
 						processPacket(p);
 					}
 				} catch (@Nonnull final SocketTimeoutException e) {
@@ -676,9 +670,27 @@ public final class Circuit extends Thread implements Closeable {
 		lastacks=new Date();
 	}
 	
-	/**
-	 * Process a received packet
-	 */
+	@Nullable Packet receivePacket(ByteBuffer data) {
+		try {
+			Packet.Frame frame=Packet.frame(data);
+			for (int sequence:frame.appendedAcks()) { receivedAck(sequence); }
+			Packet packet=frame.decode();
+			if (packet==null) {
+				if (frame.reliable()) { queueAck(frame.sequence()); }
+				log.log(Level.FINE,"Unknown UDP message at sequence {0}",frame.sequence());
+			}
+			return packet;
+		} catch (java.nio.BufferUnderflowException malformed) {
+			log.warning("Discarding truncated UDP packet or invalid ACK trailer");
+			return null;
+		}
+	}
+
+	private void queueAck(int sequence) {
+		synchronized(ackqueue) { ackqueue.add(sequence); }
+		synchronized(acked) { acked.put(sequence,new Date()); }
+	}
+
 	private void processPacket(@Nonnull final Packet p) {
 		if (Debug.PACKET) {
 			log.log(Level.FINEST,"Received packet: {0}",p.dump());
@@ -690,12 +702,7 @@ public final class Circuit extends Thread implements Closeable {
 			if (Debug.ACK) {
 				log.log(Level.FINEST,"Requested to acknowledge packet {0}",p.getSequence());
 			}
-			synchronized(ackqueue) {
-				ackqueue.add(p.getSequence());
-			}
-			synchronized(acked) {
-				acked.put(p.getSequence(),new Date());
-			}
+			queueAck(p.getSequence());
 		}
 		if (p.getResent()) {
 			// is it already known?

@@ -4,6 +4,7 @@ import org.w3c.dom.NodeList;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
+import java.io.IOException;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -74,6 +75,12 @@ public class LLSDMap extends Container {
 	
 	public Atomic get(final String key) {
 		return data.get(key);
+	}
+
+	public LLSDMap singleBlock(String key) throws IOException {
+		if (get(key) instanceof LLSDMap block) { return block; }
+		if (get(key) instanceof LLSDArray blocks&&blocks.get().size()==1&&blocks.get().get(0) instanceof LLSDMap block) { return block; }
+		throw new IOException("EventQueue block unavailable/ambiguous: "+key);
 	}
 	
 	/**

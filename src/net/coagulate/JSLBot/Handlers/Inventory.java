@@ -8,6 +8,8 @@ import net.coagulate.JSLBot.JSLBot.CmdHelp;
 import net.coagulate.JSLBot.LLSD.*;
 import net.coagulate.JSLBot.Packets.Messages.ImprovedInstantMessage;
 import net.coagulate.JSLBot.Packets.Messages.BulkUpdateInventory;
+import net.coagulate.JSLBot.Packets.Messages.GenericMessage;
+import net.coagulate.JSLBot.Packets.Messages.LargeGenericMessage;
 import net.coagulate.JSLBot.Packets.Messages.RezMultipleAttachmentsFromInv;
 import net.coagulate.JSLBot.Packets.Messages.UpdateCreateInventoryItem;
 import net.coagulate.JSLBot.Packets.Block;
@@ -17,11 +19,13 @@ import net.coagulate.JSLBot.Regional;
 import net.coagulate.JSLBot.Prims.TaskInventory;
 import net.coagulate.JSLBot.Prims.InventoryHandoff;
 import net.coagulate.JSLBot.Prims.PrimPackets;
+import net.coagulate.JSLBot.Prims.PrimTracking;
 import net.coagulate.JSLBot.Packets.Types.*;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 import com.google.gson.GsonBuilder;
 
@@ -278,6 +282,10 @@ public class Inventory extends Handler implements Runnable {
 	                             final String name,
 	                             final int version) {
 		synchronized(inventory) {
+			if (inventory.get(id) instanceof InventoryCategory old&&!java.util.Objects.equals(old.parentid,parentid)) {
+				Set<LLUUID> children=inventorytree.get(old.parentid);
+				if (children!=null) { children.remove(id); }
+			}
 			inventory.put(id,new InventoryCategory(type,agentid,id,parentid,name,version));
 			addInventoryChild(parentid,id);
 		}
@@ -898,12 +906,32 @@ public class Inventory extends Handler implements Runnable {
 	}
 	public void bulkUpdateInventoryUDPImmediate(UDPEvent event) throws IOException {
 		BulkUpdateInventory packet=(BulkUpdateInventory)event.body();
-		inventoryUpdate(event.region(),packet.bagentdata.vagentid,packet.bagentdata.vtransactionid,true,packet.bitemdata);
+		if (!currentUpdate(event.region(),packet.bagentdata.vagentid)) { return; }
+		List<InventoryCategory> folders=new ArrayList<>();
+		if (packet.bfolderdata!=null) {
+			for (var block:packet.bfolderdata) {
+				if (!block.vfolderid.equals(new LLUUID())) {
+					folders.add(new InventoryCategory(block.vtype.value,packet.bagentdata.vagentid,block.vfolderid,
+						block.vparentid,PrimTracking.string(block.vname.value),-1));
+				}
+			}
+		}
+		inventoryUpdate(packet.bagentdata.vtransactionid,packet.bitemdata,folders);
+	}
+	private boolean currentUpdate(Regional region,LLUUID agent) {
+		return region==bot.getRegional()&&agent!=null&&agent.equals(bot.getUUID());
 	}
 	public void updateCreateInventoryItemUDPImmediate(UDPEvent event) throws IOException {
 		UpdateCreateInventoryItem packet=(UpdateCreateInventoryItem)event.body();
-		inventoryUpdate(event.region(),packet.bagentdata.vagentid,packet.bagentdata.vtransactionid,
-			packet.bagentdata.vsimapproved!=null&&packet.bagentdata.vsimapproved.value!=0,packet.binventorydata);
+		if (!currentUpdate(event.region(),packet.bagentdata.vagentid)||packet.bagentdata.vsimapproved.value==0) { return; }
+		inventoryUpdate(packet.bagentdata.vtransactionid,packet.binventorydata,List.of());
+	}
+	// Service reads must not block the circuit or EventQueue receive threads.
+	public void updateCreateInventoryItemUDPDelayed(UDPEvent event) throws IOException {
+		UpdateCreateInventoryItem packet=(UpdateCreateInventoryItem)event.body();
+		if (!currentUpdate(event.region(),packet.bagentdata.vagentid)||packet.bagentdata.vsimapproved.value!=0) { return; }
+		reconcileCreation(packet.bagentdata.vtransactionid.toUUIDString(),packet.binventorydata==null?List.of():
+			packet.binventorydata.stream().map(block->block.vitemid).toList());
 	}
 	public void bulkUpdateInventoryXMLImmediate(XMLEvent event) throws IOException {
 		inventoryUpdateXML(event,"ItemData",false);
@@ -911,29 +939,139 @@ public class Inventory extends Handler implements Runnable {
 	public void updateCreateInventoryItemXMLImmediate(XMLEvent event) throws IOException {
 		inventoryUpdateXML(event,"InventoryData",true);
 	}
+	public void updateCreateInventoryItemXMLDelayed(XMLEvent event) throws IOException {
+		if (event.region()!=bot.getRegional()||!(event.body() instanceof LLSDMap body)) { return; }
+		LLSDMap agent=body.singleBlock("AgentData");
+		if (!(agent.get("SimApproved") instanceof LLSDBoolean approved)||approved.get()||
+			!bot.getUUID().equals(new LLUUID(primUUID(agent,"AgentID")))) { return; }
+		List<LLUUID> ids=new ArrayList<>();
+		for (LLSDMap row:rows(body,"InventoryData")) { ids.add(new LLUUID(primUUID(row,"ItemID"))); }
+		reconcileCreation(primUUID(agent,"TransactionID"),ids);
+	}
+	private void reconcileCreation(String transaction,List<LLUUID> ids) throws IOException {
+		Set<LLUUID> candidates=new LinkedHashSet<>(ids);
+		candidates.remove(new LLUUID());
+		if (candidates.isEmpty()) {
+			log.warning("Inventory creation approval ambiguous; no item ID to verify, outcome unknown");
+			return;
+		}
+		log.warning("Inventory creation approval ambiguous; verifying against inventory service");
+		for (LLUUID id:candidates) {
+			try {
+				TaskInventory.Item item=refreshPrimItem(id);
+				for (CopyReceipt receipt:copyReceipts.values()) { receipt.observe(transaction,item); }
+			} catch (ItemUnavailableException e) {
+				log.warning("Inventory creation still unobserved; outcome unknown");
+			}
+		}
+	}
+	private static List<LLSDMap> rows(LLSDMap body,String key) throws IOException {
+		if (!body.containsKey(key)) { return List.of(); }
+		if (!(body.get(key) instanceof LLSDArray blocks)) { throw new IOException("Invalid inventory array: "+key); }
+		List<LLSDMap> result=new ArrayList<>();
+		for (Atomic node:blocks) {
+			if (!(node instanceof LLSDMap block)) { throw new IOException("Invalid inventory block: "+key); }
+			result.add(block);
+		}
+		return result;
+	}
+	public void genericMessageUDPImmediate(UDPEvent event) throws IOException {
+		GenericMessage packet=(GenericMessage)event.body();
+		if (!currentUpdate(event.region(),packet.bagentdata.vagentid)||
+			!"BulkUpdateInventory".equals(PrimTracking.string(packet.bmethoddata.vmethod.value))) { return; }
+		if (packet.bparamlist==null||packet.bparamlist.size()!=1) { throw new IOException("Expected one bulk inventory parameter"); }
+		genericBulk(packet.bagentdata.vtransactionid.toUUIDString(),packet.bparamlist.get(0).vparameter.value);
+	}
+	public void largeGenericMessageUDPImmediate(UDPEvent event) throws IOException {
+		LargeGenericMessage packet=(LargeGenericMessage)event.body();
+		if (!currentUpdate(event.region(),packet.bagentdata.vagentid)||
+			!"BulkUpdateInventory".equals(PrimTracking.string(packet.bmethoddata.vmethod.value))) { return; }
+		if (packet.bparamlist==null||packet.bparamlist.size()!=1) { throw new IOException("Expected one bulk inventory parameter"); }
+		genericBulk(packet.bagentdata.vtransactionid.toUUIDString(),packet.bparamlist.get(0).vparameter.value);
+	}
+	public void largeGenericMessageXMLImmediate(XMLEvent event) throws IOException { genericMessageXMLImmediate(event); }
+	public void genericMessageXMLImmediate(XMLEvent event) throws IOException {
+		if (event.region()!=bot.getRegional()||!(event.body() instanceof LLSDMap body)) { return; }
+		LLSDMap agent=body.singleBlock("AgentData");
+		if (!bot.getUUID().equals(new LLUUID(primUUID(agent,"AgentID")))||
+			!"BulkUpdateInventory".equals(PrimTracking.string(genericBytes(body.singleBlock("MethodData").get("Method"))))) { return; }
+		String tx=agent.containsKey("TransactionID")?primUUID(agent,"TransactionID"):new LLUUID().toUUIDString();
+		genericBulk(tx,genericBytes(body.singleBlock("ParamList").get("Parameter")));
+	}
+	private static byte[] genericBytes(Atomic value) throws IOException {
+		if (value instanceof LLSDString text) { return text.toString().getBytes(StandardCharsets.UTF_8); }
+		if (value instanceof LLSDBinary binary) {
+			try { return binary.toByte(); }
+			catch (IllegalArgumentException e) { throw new IOException("Invalid generic inventory binary",e); }
+		}
+		throw new IOException("Missing generic inventory parameter");
+	}
+	private List<InventoryCategory> bulkFolders(LLSDMap body,boolean generic) throws IOException {
+		List<InventoryCategory> folders=new ArrayList<>();
+		for (LLSDMap row:rows(body,generic?"folder_data":"FolderData")) {
+			String key=generic?(row.containsKey("category_id")?"category_id":"folder_id"):"FolderID";
+			LLUUID id=new LLUUID(primUUID(row,key));
+			if (id.equals(new LLUUID())) { continue; }
+			if (row.containsKey("agent_id")&&!bot.getUUID().equals(new LLUUID(primUUID(row,"agent_id")))) {
+				throw new IOException("Foreign inventory folder");
+			}
+			LLUUID parent=new LLUUID(primUUID(row,generic?"parent_id":"ParentID"));
+			if (!(row.get(generic?"name":"Name") instanceof LLSDString name)) { throw new IOException("Missing inventory folder name"); }
+			int type=integer(row,generic?(row.containsKey("type_default")?"type_default":"type"):"Type");
+			int version=row.containsKey("version")?integer(row,"version"):-1;
+			folders.add(new InventoryCategory(type,bot.getUUID(),id,parent,name.toString(),version));
+		}
+		return folders;
+	}
+	private void genericBulk(String transaction,byte[] parameter) throws IOException {
+		LLSDMap body=LLSDNotation.parseMap(parameter);
+		if (!body.containsKey("item_data")&&!body.containsKey("folder_data")) { throw new IOException("Missing generic bulk data"); }
+		List<LLSDMap> items=new ArrayList<>();
+		for (LLSDMap item:rows(body,"item_data")) {
+			if (!bot.getUUID().equals(new LLUUID(primUUID(item,"agent_id")))) { throw new IOException("Foreign generic inventory item"); }
+			if (new LLUUID(primUUID(item,"item_id")).equals(new LLUUID())) { continue; }
+			requireAgentItem(item);
+			if (!(item.get("permissions") instanceof LLSDMap permissions)||!(item.get("sale_info") instanceof LLSDMap sale)) {
+				throw new IOException("Incomplete generic inventory metadata");
+			}
+			if (!permissions.containsKey("is_owner_group")) { permissions.put("is_owner_group",new LLSDBoolean(false)); }
+			for (String mask:List.of("base_mask","owner_mask","group_mask","everyone_mask","next_owner_mask")) {
+				permissions.put(mask,new LLSDInteger(inventoryWireInteger(permissions,mask)));
+			}
+			item.put("flags",new LLSDInteger(inventoryWireInteger(item,"flags")));
+			try {
+				if (item.get("type") instanceof LLSDString type) { item.put("type",new LLSDInteger(TaskInventory.assetType(type.toString()))); }
+				if (item.get("inv_type") instanceof LLSDString type) { item.put("inv_type",new LLSDInteger(TaskInventory.inventoryType(type.toString()))); }
+				if (sale.get("sale_type") instanceof LLSDString type) { sale.put("sale_type",new LLSDInteger(TaskInventory.sale(type.toString()))); }
+			} catch (IllegalArgumentException e) { throw new IOException("Invalid generic inventory type",e); }
+			if (!item.containsKey("asset_id")&&item.containsKey("shadow_id")) {
+				primUUID(item,"shadow_id");
+				item.put("asset_id",new LLSDUUID());
+			}
+			items.add(item);
+		}
+		publishInventoryItems(transaction,items,bulkFolders(body,true));
+	}
 	private void inventoryUpdateXML(XMLEvent event,String itemBlock,boolean approvalRequired) throws IOException {
 		if (event.region()!=bot.getRegional()) { return; }
 		if (!(event.body() instanceof LLSDMap body)) { throw new IOException("Inventory EventQueue body unavailable"); }
-		LLSDMap agent;
-		if (body.get("AgentData") instanceof LLSDArray blocks&&blocks.get().size()==1&&blocks.get().get(0) instanceof LLSDMap block) { agent=block; }
-		else if (body.get("AgentData") instanceof LLSDMap block) { agent=block; }
-		else { throw new IOException("Inventory EventQueue AgentData unavailable/ambiguous"); }
+		LLSDMap agent=body.singleBlock("AgentData");
 		if (!bot.getUUID().equals(new LLUUID(primUUID(agent,"AgentID")))) { return; }
 		String transaction=primUUID(agent,"TransactionID"); CopyReceipt receipt=copyReceipts.get(transaction.toLowerCase(Locale.ROOT));
 		try {
-			if (approvalRequired&&(!(agent.get("SimApproved") instanceof LLSDBoolean approved)||!approved.get())) {
-				throw new IOException("Inventory creation approval missing/rejected");
+			if (approvalRequired) {
+				if (!(agent.get("SimApproved") instanceof LLSDBoolean approved)) { throw new IOException("Inventory creation approval missing"); }
+				if (!approved.get()) { return; }
 			}
-			if (!(body.get(itemBlock) instanceof LLSDArray blocks)) { throw new IOException("Inventory EventQueue item blocks unavailable"); }
+			if (!body.containsKey(itemBlock)&&(approvalRequired||!body.containsKey("FolderData"))) {
+				throw new IOException("Inventory EventQueue blocks unavailable");
+			}
 			List<LLSDMap> items=new ArrayList<>();
-			for (Atomic node:blocks.get()) {
-				if (!(node instanceof LLSDMap block)) { throw new IOException("Inventory EventQueue item block invalid"); }
-				items.add(inventoryMetadataXML(block));
-			}
-			publishInventoryItems(transaction,items);
+			for (LLSDMap block:rows(body,itemBlock)) { items.add(inventoryMetadataXML(block)); }
+			publishInventoryItems(transaction,items,approvalRequired?List.of():bulkFolders(body,false));
 		} catch (IOException e) {
 			if (receipt!=null&&receipt.current()) {
-				synchronized(receipt) { if (receipt.failure==null) { receipt.failure="Invalid/rejected inventory EventQueue response"; } }
+				synchronized(receipt) { if (receipt.failure==null) { receipt.failure="Invalid inventory EventQueue response"; } }
 			}
 			throw e;
 		}
@@ -973,19 +1111,12 @@ public class Inventory extends Handler implements Runnable {
 		sale.put("sale_price",new LLSDInteger(inventoryWireInteger(block,"SalePrice")));
 		item.put("permissions",permissions); item.put("sale_info",sale); return item;
 	}
-	private void inventoryUpdate(Regional region,LLUUID agent,LLUUID transaction,boolean approved,List<? extends Block> blocks) throws IOException {
-		if (region!=bot.getRegional()||bot.getUUID()==null||!bot.getUUID().equals(agent)) { return; }
+	private void inventoryUpdate(LLUUID transaction,List<? extends Block> blocks,List<InventoryCategory> folders) throws IOException {
 		CopyReceipt receipt=copyReceipts.get(transaction.toUUIDString().toLowerCase(Locale.ROOT));
-		if (!approved) {
-			if (receipt!=null&&receipt.current()) {
-				synchronized(receipt) { if (receipt.failure==null) { receipt.failure="Simulator rejected inventory creation"; } }
-			}
-			return;
-		}
 		try {
 			List<LLSDMap> items=new ArrayList<>();
-			for (Block block:blocks) { items.add(inventoryMetadata(block)); }
-			publishInventoryItems(transaction.toUUIDString(),items);
+			if (blocks!=null) { for (Block block:blocks) { items.add(inventoryMetadata(block)); } }
+			publishInventoryItems(transaction.toUUIDString(),items,folders);
 		} catch (IOException e) {
 			if (receipt!=null&&receipt.current()) {
 				synchronized(receipt) { if (receipt.failure==null) { receipt.failure="Invalid inventory response"; } }
@@ -993,15 +1124,30 @@ public class Inventory extends Handler implements Runnable {
 			throw e;
 		}
 	}
-	private void publishInventoryItems(String transaction,List<LLSDMap> items) throws IOException {
+	private void publishInventoryItems(String transaction,List<LLSDMap> items,List<InventoryCategory> folders) throws IOException {
+		Set<LLUUID> categories=new HashSet<>();
+		for (InventoryCategory folder:folders) {
+			if (!categories.add(folder.id)||folder.id.equals(folder.parentid)) { throw new IOException("Invalid bulk folder identity"); }
+		}
 		List<TaskInventory.Item> decoded=new ArrayList<>();
 		for (LLSDMap data:items) {
 			TaskInventory.Item item=metadataItem(data);
 			if (!new LLUUID(item.id()).equals(new LLUUID())&&!item.owner().equalsIgnoreCase(bot.getUUID().toUUIDString())) { throw new IOException("Unowned inventory update"); }
-			synchronized(inventory) {
-				if (inventory.get(new LLUUID(item.id())) instanceof InventoryCategory) { throw new IOException("Inventory item/category identity collision"); }
-			}
 			decoded.add(item);
+		}
+		synchronized(inventory) {
+			for (LLUUID id:categories) {
+				if (inventory.get(id) instanceof InventoryItem) { throw new IOException("Inventory folder/item identity collision"); }
+			}
+			for (TaskInventory.Item item:decoded) {
+				LLUUID id=new LLUUID(item.id());
+				if (categories.contains(id)||inventory.get(id) instanceof InventoryCategory) { throw new IOException("Inventory item/category identity collision"); }
+			}
+			for (InventoryCategory folder:folders) {
+				int version=folder.version;
+				if (version<0&&inventory.get(folder.id) instanceof InventoryCategory old) { version=old.version; }
+				processCategory(folder.type,folder.agentid,folder.id,folder.parentid,folder.name,version);
+			}
 		}
 		int index=0;
 		for (LLSDMap data:items) {

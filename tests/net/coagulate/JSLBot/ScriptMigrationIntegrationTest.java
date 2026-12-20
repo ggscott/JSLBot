@@ -529,8 +529,16 @@ class ScriptMigrationIntegrationTest {
 		String json=s.migrateScripts(m,InventoryHandoffTest.FOLDER,true,true,digest(s,m),journal);
 		var result=Layout.parse(json,ScriptMigration.Recovery.class);
 		var legacy=Layout.JSON.fromJson(json,com.google.gson.JsonObject.class); legacy.remove("performance");
+		legacy.remove("copyOutcomes");
 		assertNull(Layout.parse(Layout.JSON.toJson(legacy),ScriptMigration.Recovery.class).performance());
 		assertTrue(result.complete()); assertEquals(2,result.replacements().size()); assertEquals(unchanged,s.items.subList(0,3));
+		assertEquals(2,result.copyOutcomes().size());
+		for (int i=0;i<2;i++) {
+			var copy=result.copyOutcomes().get(i);
+			assertEquals(result.replacements().get(i).backup().id(),copy.inventoryItem());
+			assertTrue(copy.inventoryObserved()); assertFalse(copy.outcomeUnknown());
+			assertNull(copy.submitted()); assertNull(copy.circuitAckObserved());
+		}
 		assertTrue(result.replacements().stream().allMatch(ScriptMigration.Replacement::assetReadbackVerified));
 		assertEquals(children,s.children); assertEquals(2,s.folder.backups.size());
 		assertEquals(6,s.captures,"Two-script batch formerly required eight complete captures");

@@ -15,6 +15,7 @@ import java.util.*;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.concurrent.ThreadLocalRandom;
 import java.nio.charset.StandardCharsets;
 import net.coagulate.JSLBot.LLSD.*;
@@ -41,7 +42,7 @@ public class Prims extends Handler {
 	private record ListenerWindow(Connection connection,Capture trace,long expires) {}
 	private final Map<String,ListenerWindow> listenerWindows=new ConcurrentHashMap<>();
 	private final Object sendLock=new Object();
-	private final ThreadLocal<java.util.function.Consumer<Packet.Transmission>> sendObserver=new ThreadLocal<>();
+	private final ThreadLocal<Consumer<Packet.Transmission>> sendObserver=new ThreadLocal<>();
 	private record FreshPrim(ObjectData object,String uuid,int local,long prim,long properties) {
 		FreshPrim(ObjectData object) {
 			this(object,object.fullid.toUUIDString(),object.id.value,object.completePrimRevision,object.fullPropertiesRevision);
@@ -486,6 +487,15 @@ public class Prims extends Handler {
 			beforeSend.set(guard);
 			send(connection.region(),message);
 		} finally { if (previous==null) { beforeSend.remove(); } else { beforeSend.set(previous); } }
+	}
+	private void moveTaskInventory(Connection connection,U32 local,String item,String folder,Runnable guard,
+	                               Consumer<Packet.Transmission> observer) {
+		MoveTaskInventory packet=new MoveTaskInventory(bot); packet.bagentdata.vfolderid=new LLUUID(folder);
+		packet.binventorydata.vlocalid=local; packet.binventorydata.vitemid=new LLUUID(item);
+		var previous=sendObserver.get();
+		sendObserver.set(observer);
+		try { guardedSend(connection,packet,guard); }
+		finally { if (previous==null) { sendObserver.remove(); } else { sendObserver.set(previous); } }
 	}
 	private void validateSend(SendGuard guard) {
 		SendGuard previous=beforeSend.get();
@@ -2806,10 +2816,9 @@ public class Prims extends Handler {
 					try { guard(); requireAuthorizedExperience(connection,experience); guard(); }
 					catch (IOException|RuntimeException failure) { throw new RemainingScriptMigration.Failure("EXPERIENCE_AUTHORIZATION_UNKNOWN_OR_DENIED"); }
 				}
-				public void copy(String item,String folder) {
-					MoveTaskInventory packet=new MoveTaskInventory(bot); packet.bagentdata.vfolderid=new LLUUID(folder);
-					packet.binventorydata.vlocalid=target.id; packet.binventorydata.vitemid=new LLUUID(item);
-					guardedSend(connection,packet,this::guard);
+				public void copy(String item,String folder) { copy(item,folder,null); }
+				public void copy(String item,String folder,Consumer<Packet.Transmission> observer) {
+					moveTaskInventory(connection,target.id,item,folder,this::guard,observer);
 				}
 				public void create(String name) {
 					guardedSend(connection,PrimPackets.newScript(connection.identity(),target.id.value,plan.target(),name,
@@ -3044,13 +3053,12 @@ public class Prims extends Handler {
 					sleep(100);
 				}
 			}
-			public void copy(String item,String folder) {
+			public void copy(String item,String folder) { copy(item,folder,null); }
+			public void copy(String item,String folder,Consumer<Packet.Transmission> observer) {
 				checkStoppedUploadTarget(connection,root,root);
 				TaskInventory.Item original=requireScript(taskList(root),item);
 				if ((original.baseMask()&original.ownerMask()&0x8000)==0) { throw new IllegalStateException("Fresh Copy permission missing"); }
-				MoveTaskInventory packet=new MoveTaskInventory(bot); packet.bagentdata.vfolderid=new LLUUID(folder);
-				packet.binventorydata.vlocalid=resolve(connection.region(),root).id; packet.binventorydata.vitemid=new LLUUID(item);
-				guardedSend(connection,packet,()->connected(connection));
+				moveTaskInventory(connection,resolve(connection.region(),root).id,item,folder,()->connected(connection),observer);
 			}
 			public TaskInventory.Item stage(String name) {
 				return stagePrivateStoppedScript(connection,root,name,"JSLBot stopped migration staging");

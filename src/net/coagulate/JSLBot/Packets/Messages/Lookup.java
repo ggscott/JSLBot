@@ -377,6 +377,7 @@ public class Lookup {
 		if (v==0xffff000c) { return "SimulatorLoad"; }
 		if (v==0xffff0190) { return "UserInfoReply"; }
 		if (v==0xffff0105) { return "GenericMessage"; }
+		if (v==0xffff01ae) { return "LargeGenericMessage"; }
 		if (v==0xffff00de) { return "RemoveParcel"; }
 		if (v==0xffff009c) { return "RequestXfer"; }
 		if (v==0xffff0070) { return "ObjectAttach"; }

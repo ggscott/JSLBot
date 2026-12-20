@@ -154,13 +154,28 @@ class PacketInventoryTest {
 		bad.accept(0x80000000,ByteBuffer.allocate(5).order(ByteOrder.LITTLE_ENDIAN).putInt(2).put((byte)1).array());
 		assertThrows(IllegalStateException.class,()->bad.await(1));
 	}
-	@Test void inventoryRetainsNestedPermissionsAndRejectsIncompleteItems() {
-		String text="inv_item 0\n{\nitem_id "+LayoutTest.CHILD+"\nparent_id "+LayoutTest.ROOT+
+	private static String inventoryText() {
+		return "inv_item 0\n{\nitem_id "+LayoutTest.CHILD+"\nparent_id "+LayoutTest.ROOT+
 		            "\npermissions 0\n{\ncreator_id "+LayoutTest.ROOT+"\nowner_id "+LayoutTest.ROOT+
 		            "\ngroup_id "+LayoutTest.ROOT+"\nbase_mask 0000ffff\nowner_mask 0000c000\n"+
 		            "group_mask 00000000\neveryone_mask 00000000\nnext_owner_mask 00004000\n}\n"+
 		            "asset_id "+LayoutTest.ROOT+"\ntype lsltext\ninv_type lsl\nflags 00000000\n"+
 		            "sale_info 0\n{\nsale_type not\nsale_price 0\n}\nname helper|\ndesc read only|\ncreation_date 1\n}\n";
+	}
+	@Test void taskTypesUseIndependentViewerDictionaries() {
+		record Pair(String asset,String inventory,int type,int invType) {}
+		for (var pair:List.of(new Pair("animatn","animation",20,19),new Pair("gesture","gesture",21,20),
+				new Pair("settings","settings",56,25),new Pair("material","material",57,26),
+				new Pair("gltf","gltf",58,27),new Pair("glbin","glbin",59,28),new Pair("script","script",4,10))) {
+			String text=inventoryText().replace("type lsltext\ninv_type lsl","type "+pair.asset()+"\ninv_type "+pair.inventory());
+			var item=TaskInventory.parse(text).get(0);
+			assertEquals(pair.type(),item.type()); assertEquals(pair.invType(),item.inventoryType());
+			assertFalse(item.script());
+		}
+		assertThrows(IllegalArgumentException.class,()->TaskInventory.parse(inventoryText().replace("inv_type lsl","inv_type animatn")));
+	}
+	@Test void inventoryRetainsNestedPermissionsAndRejectsIncompleteItems() {
+		String text=inventoryText();
 		var item=TaskInventory.parse(text).get(0);
 		assertTrue(item.script()); assertEquals("read only",item.description()); assertEquals(0xc000,item.ownerMask());
 		RezScript packet=(RezScript)PrimPackets.taskAdd(identity(),42,item,false);

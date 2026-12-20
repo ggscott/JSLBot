@@ -8,6 +8,7 @@ import net.coagulate.JSLBot.JSLBot.Param;
 import net.coagulate.JSLBot.LLSD.*;
 import net.coagulate.JSLBot.Packets.Messages.*;
 import net.coagulate.JSLBot.Packets.Types.*;
+import net.coagulate.JSLBot.Prims.PrimTracking;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
@@ -62,9 +63,24 @@ public class CnC extends Handler {
 	}
 	
 	// ---------- INSTANCE ----------
+	private void logAlert(Event event,String message) {
+		log.warning("Simulator "+event.region().circuit()+" sends Alert, data message: "+message);
+	}
+	public void agentAlertMessageUDPDelayed(UDPEvent event) {
+		AgentAlertMessage msg=(AgentAlertMessage)event.body();
+		if (msg.bagentdata.vagentid.equals(bot.getUUID())) { logAlert(event,PrimTracking.string(msg.balertdata.vmessage.value)); }
+	}
+	public void agentAlertMessageXMLDelayed(XMLEvent event) throws IOException {
+		LLSDMap body=event.map();
+		if (!new LLUUID(Inventory.primUUID(body.singleBlock("AgentData"),"AgentID")).equals(bot.getUUID())) { return; }
+		if (!(body.singleBlock("AlertData").get("Message") instanceof LLSDString message)) {
+			throw new IOException("Missing agent alert text");
+		}
+		logAlert(event,message.toString());
+	}
 	public void alertMessageUDPDelayed(@Nonnull final UDPEvent event) {
 		@Nonnull final AlertMessage msg=(AlertMessage)event.body();
-		log.warning("Simulator "+event.region().circuit()+" sends Alert, data message: "+msg.balertdata.vmessage);
+		logAlert(event,PrimTracking.string(msg.balertdata.vmessage.value));
 		for (@Nonnull final AlertMessage_bAlertInfo info: msg.balertinfo) {
 			@Nonnull final String infotype=info.vmessage.toString();
 			boolean handled=infotype.toLowerCase().contains("home");

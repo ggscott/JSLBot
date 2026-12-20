@@ -61,7 +61,7 @@ public final class TaskInventory {
 		                required(v,"creator_id"),required(v,"owner_id"),required(v,"group_id"),
 		                hex(v,"base_mask"),hex(v,"owner_mask"),hex(v,"group_mask"),hex(v,"everyone_mask"),
 		                hex(v,"next_owner_mask"),groupOwned(v),
-		                type(required(v,"type")),type(required(v,"inv_type")),hex(v,"flags"),
+		                assetType(required(v,"type")),inventoryType(required(v,"inv_type")),hex(v,"flags"),
 		                sale(required(v,"sale_type")),Integer.parseInt(required(v,"sale_price")),
 		                required(v,"name"),required(v,"desc"),Integer.parseInt(required(v,"creation_date")));
 	}
@@ -78,16 +78,30 @@ public final class TaskInventory {
 		if (value.equals("1")) { return true; }
 		throw new IllegalArgumentException("Unknown task inventory group ownership");
 	}
-	private static int type(String name) {
+	public static int assetType(String name) {
 		return switch (name) {
 			case "texture"->0; case "sound"->1; case "callcard"->2; case "landmark"->3;
-			case "object"->6; case "notecard"->7; case "lsltext","script","lsl"->10; case "lslbyte"->11;
-			case "bodypart"->13; case "clothing"->5; case "animation"->20; case "gesture"->21;
-			case "category"->8; case "root"->9; case "wearable"->18; case "attach"->17; case "snapshot"->15;
-			default->throw new IllegalArgumentException("Unsupported task item type "+name);
+			case "script"->4; case "clothing"->5; case "object"->6; case "notecard"->7; case "category"->8;
+			case "lsltext","lsl"->10; case "lslbyte"->11; case "txtr_tga"->12; case "bodypart"->13;
+			case "snd_wav"->17; case "img_tga"->18; case "jpeg"->19; case "animatn","animation"->20;
+			case "gesture"->21; case "simstate"->22; case "link"->24; case "link_f"->25;
+			case "widget"->40; case "person"->45; case "mesh"->49; case "settings"->56;
+			case "material"->57; case "gltf"->58; case "glbin"->59;
+			default->throw new IllegalArgumentException("Unsupported task asset type "+name);
 		};
 	}
-	private static int sale(String name) {
+	public static int inventoryType(String name) {
+		return switch (name) {
+			case "texture"->0; case "sound"->1; case "callcard"->2; case "landmark"->3;
+			case "object"->6; case "notecard"->7; case "category"->8; case "root"->9;
+			case "script","lsl","lsltext"->10; case "snapshot"->15; case "attach"->17;
+			case "wearable"->18; case "animation"->19; case "gesture"->20; case "mesh"->22;
+			case "widget"->23; case "person"->24; case "settings"->25; case "material"->26;
+			case "gltf"->27; case "glbin"->28;
+			default->throw new IllegalArgumentException("Unsupported task inventory type "+name);
+		};
+	}
+	public static int sale(String name) {
 		return switch (name) { case "not"->0; case "orig"->1; case "copy"->2; case "cntn"->3;
 			default->throw new IllegalArgumentException("Unknown sale type "+name); };
 	}

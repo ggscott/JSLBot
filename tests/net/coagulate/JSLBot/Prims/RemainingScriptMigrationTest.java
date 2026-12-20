@@ -1,5 +1,6 @@
 package net.coagulate.JSLBot.Prims;
 
+import net.coagulate.JSLBot.Packets.Packet;
 import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -92,6 +93,25 @@ class RemainingScriptMigrationTest {
 			assertEquals(plan.name(),sim.target.get(0).name()); assertEquals(plan.target(),sim.target.get(0).parent());
 			assertEquals(1,sim.folder.size()); assertFalse(Layout.JSON.toJson(result).contains("secret description"));
 			assertFalse(Layout.JSON.toJson(sim.journal).contains("private source sentinel"));
+		}
+	}
+	@Test void verifiedInventoryDoesNotRequireAnAckAndAckDoesNotProveReceipt() throws Exception {
+		for (boolean ack:new boolean[]{false,true}) {
+			var sim=new Sim(CHILD,"Floating text") {
+				@Override public void copy(String original,String folder,java.util.function.Consumer<Packet.Transmission> observer) {
+					var trace=new Packet.Transmission(); observer.accept(trace); trace.succeeded();
+					if (ack) { trace.acknowledged(); }
+					missingBackup=ack; copy(original,folder);
+				}
+			};
+			var plan=plan(CHILD,"Floating text");
+			if (ack) {
+				assertThrows(IOException.class,()->run(plan,sim));
+				assertEquals(List.of("copy"),sim.events);
+			} else { assertTrue(run(plan,sim).complete()); }
+			var last=sim.journal.get(sim.journal.size()-1);
+			assertEquals(new TaskCopy.Outcome(ITEM,true,ack,!ack,ack?null:id(21),ack),last.copyOutcome());
+			assertEquals(last.copyOutcome().inventoryItem(),last.backup());
 		}
 	}
 	@Test void namesTargetsAndCopyRightsAreStrictlyScoped() {

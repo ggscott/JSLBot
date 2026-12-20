@@ -3,6 +3,7 @@ package net.coagulate.JSLBot.Packets;
 import net.coagulate.JSLBot.Circuit;
 import net.coagulate.JSLBot.Debug;
 import net.coagulate.JSLBot.Packets.Messages.Lookup;
+import net.coagulate.JSLBot.Packets.Messages.PacketAck;
 import net.coagulate.JSLBot.Packets.Types.U16BE;
 import net.coagulate.JSLBot.Packets.Types.U32BE;
 import net.coagulate.JSLBot.Packets.Types.U8;
@@ -12,6 +13,7 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
+import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
@@ -56,6 +58,8 @@ public class Packet {
 		public synchronized void succeeded() { successes++; }
 		public synchronized void failed(IOException error) { failures++; lastFailure=error.getClass().getSimpleName(); }
 		public synchronized void acknowledged() { acknowledged=true; }
+		public synchronized boolean submitted() { return successes>0; }
+		public synchronized boolean circuitAckObserved() { return acknowledged; }
 		public synchronized String describe() {
 			if (attempts==0) { return "packetTx{not attempted; circuit ACK not observed}"; }
 			return "packetTx{attempts="+attempts+", socketSuccesses="+successes+", socketFailures="+failures+
@@ -89,52 +93,42 @@ public class Packet {
 	 */
 	@Nullable
 	public static Packet decode(@Nonnull ByteBuffer source) {
-		String commentary="";
-		
-		if (!source.hasRemaining()) {
-			return null;
+		return source.hasRemaining()?frame(source).decode():null;
+	}
+
+	/** The ACK trailer is uncompressed and independent of the message schema. */
+	public static Frame frame(ByteBuffer source) {
+		ByteBuffer data=source.slice().order(ByteOrder.BIG_ENDIAN);
+		byte flags=data.get();
+		int sequence=data.getInt(),extra=Byte.toUnsignedInt(data.get());
+		Set<Integer> acks=new HashSet<>();
+		int end=data.limit();
+		if ((flags&0x10)!=0) {
+			if (!data.hasRemaining()) { throw new BufferUnderflowException(); }
+			int count=Byte.toUnsignedInt(data.get(--end));
+			end-=count*Integer.BYTES;
+			if (end<=data.position()+extra) { throw new BufferUnderflowException(); }
+			for (int i=0;i<count;i++) { acks.add(data.getInt(end+i*Integer.BYTES)); }
 		}
-		String prezc="RX/DBG/PreZC:";
-		for (final Byte b: source.array()) {
-			prezc=prezc+Integer.toHexString(Byte.toUnsignedInt(b))+" ";
-		}
+		if (end<=data.position()+extra) { throw new BufferUnderflowException(); }
+		data.limit(end).position(data.position()+extra);
+		return new Frame(flags,sequence,acks,data.slice());
+	}
+
+	public record Frame(byte flags,int sequence,Set<Integer> appendedAcks,ByteBuffer body) {
+		public boolean reliable() { return (flags&0x40)!=0; }
+		@Nullable public Packet decode() { return decodeBody(this); }
+	}
+
+	@Nullable private static Packet decodeBody(Frame frame) {
+		ByteBuffer source=frame.body().duplicate();
+		byte flags=frame.flags();
 		try {
-			final byte flags=source.get();
-			source.order(ByteOrder.BIG_ENDIAN);
-			final int sequence=source.getInt();
-			final byte extralen=source.get();
-			@Nonnull final byte[] extra=new byte[extralen];
-			if (extralen>0) {
-				source.get(extra,0,extralen);
-			}
-			
-			// STOP - everything from here on in MIGHT be zerocoded
 			if ((flags&0x80)!=0) {
-				commentary+="ZeroDecoded ";
-				// okay well this is a bit garbage :P
 				@Nonnull final List<Byte> uncoded=new ArrayList<>();
-				// zero run length encoding.  a zero byte is followed by a "qty" byte, how many zeros there were.  e.g. 00 01 means 1 zero :P
-				// all other bytes are preserved.
-				final int pos=source.position();
-				final byte lastbyte=source.get(source.capacity()-1);
-				source.position(pos);
-				int bodylength=source.capacity()-pos;
-				// ACKS are NOT NOT NOT ZERO CODED.
-				// only way to deal with this, since we dont have a body length marker, is to rely on the ack flag
-				// acks are 4 byte acks followed by 1 byte quantity so...
-				// we have to read the last byte and work out tbe body length based on that, zero decode that, and keep everything else verbatim...
-				// this stuff actually works though.
-				final boolean acks=(flags&0x10)!=0;
-				//System.out.println("Last byte is "+lastbyte+", body length is "+bodylength+" acks is "+acks);
-				if (acks) {
-					bodylength-=1;
-					bodylength-=(4*lastbyte);
-				}
-				while (bodylength>0) {
-					bodylength--;
+				while (source.hasRemaining()) {
 					final byte b=source.get();
 					if (b==0) {
-						bodylength--;
 						final int qty=source.get()&0xff;
 						for (int i=0;i<qty;i++) {
 							uncoded.add((byte)0);
@@ -142,10 +136,6 @@ public class Packet {
 					} else {
 						uncoded.add(b);
 					}
-				}
-				while (source.hasRemaining()) {
-					final byte b=source.get();
-					uncoded.add(b);
 				}
 				source=ByteBuffer.allocate(uncoded.size());
 				for (final Byte b: uncoded) {
@@ -186,24 +176,7 @@ public class Packet {
 
 			@Nonnull final String messagetype=Lookup.lookup(code);
 			if (Debug.PACKET) {
-					String output="RX/DBG:";
-					for (final Byte b: source.array()) {
-						output=output+Integer.toHexString(Byte.toUnsignedInt(b))+" ";
-					}
-				
-				System.out.println(prezc+"\n"+output+"\nMessage is "+codebyte+" (0x"+Integer.toHexString(codebyte)+") "+Integer.toHexString(code)+" (len:"+codesize+").  Lookup is "+messagetype+". Commentary is "+commentary);
-			}
-			//System.out.println("Message type is "+messagetype);
-			if ("TestMessage".equals(messagetype)) { // seems unlikely, debug it ...
-				System.err.println("Decoded a message to TestMessage - decoder error???");
-				@Nonnull final byte[] array=source.array();
-				for (int i=0;i<array.length;i++) {
-					System.err.print(Integer.toHexString(Byte.toUnsignedInt(array[i]))+" ");
-					if (i%16==0) {
-						System.out.println();
-					}
-				}
-				// this occured once, because I hadn't written the zerocoding decoder ;)
+				System.out.println("Message ID "+Integer.toHexString(code)+" (len:"+codesize+"). Lookup is "+messagetype);
 			}
 			final Packet response;
 			final Message message;
@@ -212,30 +185,20 @@ public class Packet {
 			try {
 				messageclass=Class.forName("net.coagulate.JSLBot.Packets.Messages."+messagetype);
 			} catch (final ClassNotFoundException e) {
-				@Nonnull final NullPointerException npe=
-						new NullPointerException("Unable to create a message wrapper for message type "+messagetype);
-				npe.initCause(e);
 				return null;
 			}
 			@Nonnull final Constructor<?> messageconstructor=messageclass.getConstructor();
 			message=(Message)messageconstructor.newInstance(new Object[0]);
 			response=new Packet(message);
 			response.flags=flags;
-			response.sequence=sequence;
-			response.messageNullable().readBytes(source);
-			//System.out.println(source.position()+"/"+source.capacity()+" (ZC:"+response.getZeroCode());
-			// appended acks? :P
-			if (response.getAck()) {
-				int remain=source.capacity()-source.position();
-				remain--;
-				//if (remain>0) { System.out.println("Appended ack bytes corrected "+remain); }
-				remain=remain/4;
-				for (int i=0;i<remain;i++) {
-					@Nonnull final U32BE ack=new U32BE(source);
-					//System.out.println("READ ACK "+ack);
-					response.appendedacks.add(ack.value);
-				}
+			response.sequence=frame.sequence();
+			response.appendedacks.addAll(frame.appendedAcks());
+			// Block tolerates missing optional fields, but a partial PacketAck must never supply default IDs.
+			if (message instanceof PacketAck&&(!source.hasRemaining()||
+				source.remaining()<1+Byte.toUnsignedInt(source.get(source.position()))*Integer.BYTES)) {
+				throw new BufferUnderflowException();
 			}
+			response.messageNullable().readBytes(source);
 			return response;
 		} catch (@Nonnull final NoSuchMethodException|
 		                        SecurityException|

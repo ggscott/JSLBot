@@ -70,11 +70,14 @@ an explicit cached owned Objects/custom folder, and `execute true`; it does
 stops scripts, or sends an offer automatically. Initial inventory download must
 be complete. A fresh folder baseline precedes the single DeRez request.
 
-`BulkUpdateInventory` and simulator-approved `UpdateCreateInventoryItem` replies
-(UDP or EventQueue) populate the existing item cache with observed metadata and
+`BulkUpdateInventory` (including `GenericMessage` and `LargeGenericMessage`)
+updates cached folders and items over UDP or EventQueue. `SimApproved=false`
+on `UpdateCreateInventoryItem` is ambiguous, not a refusal: the bot checks
+nonzero item IDs with `FetchInventory2` rather than trusting the notification.
+Bulk items, approved creations and service-confirmed items can
 correlate the new item by DeRez transaction, agent, session, region, folder,
 identity, object types and labels. Identical repeated notifications are harmless;
-conflicting/multiple items, rejected or incomplete evidence are errors. If that
+conflicting/multiple items or incomplete evidence are errors. If that
 notification is absent, one folder fetch allows only a sole matching new arrival,
 preserved existing items and no contradictory known transaction. Subfolders in
 Objects are allowed; exclusive script-backup folder checks remain unchanged.
@@ -1289,6 +1292,14 @@ Preview reads local files only. Omit `nextOwner` and `confirmNextOwner` for the 
 Use the actual post-topology capture tagged `reindexed-awaiting-script-migration`, not the pre-link 78-prim capture or guessed indices. Rebuild and audit every affected constants consumer against its measured UUID/link map. Entries may select only root `HUD`, `UI`, `Attacher`, `LSHUD_Avatar`, `LSHUD_FX`, `LSHUD_Inventory`, `LSHUD_Layout`, `LSHUD_Materia`, `LSHUD_State`, `LSHUD_Stats`, and `LSHUD_Zone`; select every consumer requiring replacement. The helper and child items cannot be replacement entries. All unselected scripts remain in the complete inventory/running-state barrier and are not written.
 
 Execute requires an initialized agent inventory, bot-owned Modify standalone root and children, exactly one running root helper, all other runtime scripts already stopped, and fresh Copy on every selected bot-owned original. A new exclusive owned child folder is created under `backupParent`. Each [MoveTaskInventory](https://wiki.secondlife.com/wiki/MoveTaskInventory) request copies one original: the [viewer retains Copy items](https://github.com/secondlife/viewer/blob/cf5868712b8a6cad93f7bdca550206a318f6c7fa/indra/newview/llviewerobject.cpp#L2953-L2978). The module verifies one attributable folder arrival, all permissions/metadata preserved, and the original still present. Hidden asset IDs are unknown: the explicit request, exclusive folder and unchanged original bind the copy, not `zero == zero`. No no-Copy fallback exists.
+
+Results and recovery journals report `copyOutcomes` per original (`copyOutcome`
+for `hudRemainingScriptMigrate`). `submitted` means a successful local socket
+send; `circuitAckObserved` means a matching transport ACK. Both are `null` if
+the sender provided no transport evidence. Neither proves inventory delivery.
+Only a matching new folder item sets `inventoryObserved` and `inventoryItem`.
+Until then `outcomeUnknown` is true, even after an ACK. Missing or ambiguous
+readback stops the migration without inferring refusal or submitting a new copy.
 
 **All backups finish before staging; all compilations finish before any removal.** The viewer Contents/New Script path creates uniquely named `!!migration_<UUID>` bot-owned task items with `RezScript.Enabled=false`. An explicit nonzero `experience` is required; the authenticated creator/contributor list is freshly checked before each upload. When replacing `UI`, the original item's observed Experience must also match the selected Experience before backup and again before removal; unknown, unbound or different associations stop the migration. Supplied preprocessed source is compiled onto those exact items using `UpdateScriptTask.experience` and `is_script_running=false`, acknowledged `compiled=true`/non-null `new_asset`, unchanged task identity, and stopped readback. Independent `GetMetadata` must report the exact Experience after compile and again after rename; missing, unbound, invalid or mismatched results stop the migration and never fall back to an unbound compile. Failures after journal creation retain recovery evidence; preflight failures send no writes. The fast path applies the same original-UI and installed-UI Experience checks. This creates new task-inventory scripts directly; it does not need `NewFileAgentInventory`, agent source asset uploads, texture uploads, or a paid-upload fallback.
 

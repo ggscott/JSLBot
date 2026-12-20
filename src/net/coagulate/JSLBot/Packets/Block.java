@@ -238,7 +238,7 @@ public abstract class Block {
 					//System.out.println("Exception reading qty ; default zero");
 				}
 				@Nonnull final List<Block> list=new ArrayList<>();
-				for (int i=0;i<qty.value;i++) {
+				for (int i=0;i<qty.integer();i++) {
 					@Nonnull final Class<?> listtype=
 							(Class)((ParameterizedType)(f.getGenericType())).getActualTypeArguments()[0];
 					if (debug) {

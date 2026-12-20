@@ -4,11 +4,13 @@ import net.coagulate.JSLBot.*;
 import net.coagulate.JSLBot.LLSD.*;
 import net.coagulate.JSLBot.Packets.Block;
 import net.coagulate.JSLBot.Packets.Message;
+import net.coagulate.JSLBot.Packets.Packet;
 import net.coagulate.JSLBot.Packets.Messages.*;
 import net.coagulate.JSLBot.Packets.Types.*;
 import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -67,6 +69,31 @@ class InventoryCopyTest {
 		var item=InventoryUUIDTest.objectMetadata(id,OWNER); item.put("parent_id",new LLSDUUID(new LLUUID(FOLDER)));
 		item.put("name",new LLSDString("HUD")); item.put("desc",new LLSDString("synthetic")); return item;
 	}
+	@Test void agentAlertsUseTheSimulatorWarningLogOnlyForTheAddressedAgent() throws Exception {
+		var f=fixture(); CnC cnc=(CnC)f.bot.getHandler("CnC");
+		var logger=f.bot.getLogger("Handler.CnC"); var previous=logger.getLevel();
+		List<String> messages=new ArrayList<>();
+		var capture=new java.util.logging.Handler() {
+			public void publish(java.util.logging.LogRecord record) {
+				if (record.getLevel()==java.util.logging.Level.WARNING) { messages.add(record.getMessage()); }
+			}
+			public void flush() {}
+			public void close() {}
+		};
+		logger.addHandler(capture); logger.setLevel(java.util.logging.Level.WARNING);
+		try {
+			AgentAlertMessage alert=new AgentAlertMessage();
+			alert.bagentdata.vagentid=f.bot.getUUID(); alert.balertdata.vmessage=new Variable1("Inventory notice");
+			cnc.agentAlertMessageUDPDelayed(wire(f,alert));
+			alert.bagentdata.vagentid=new LLUUID(OTHER); cnc.agentAlertMessageUDPDelayed(wire(f,alert));
+			var body=new LLSDMap(); var agent=new LLSDMap(); var data=new LLSDMap();
+			agent.put("AgentID",new LLSDUUID(OWNER)); body.put("AgentData",agent);
+			data.put("Message",new LLSDString("Inventory notice")); body.put("AlertData",data);
+			cnc.agentAlertMessageXMLDelayed(new XMLEvent(f.bot,f.bot.region,body,"AgentAlertMessage"));
+			String expected="Simulator "+f.bot.region.circuit()+" sends Alert, data message: Inventory notice";
+			assertEquals(List.of(expected,expected),messages);
+		} finally { logger.removeHandler(capture); logger.setLevel(previous); }
+	}
 	@Test void bothUdpMessagesCorrelateObservedMasksCacheItemAndOfferReturnsTheWireTransaction() throws Exception {
 		for (boolean create:new boolean[]{false,true}) {
 			var f=fixture();
@@ -117,20 +144,106 @@ class InventoryCopyTest {
 			f.bot.session=LLUUID.random(); f.bulk(bulk(ITEM,TX)); assertThrows(IOException.class,receipt::item);
 		}
 	}
-	@Test void duplicateIdentitiesAreIdempotentButMultipleItemsAndSimulatorRejectionFailClosed() throws Exception {
+	@Test void multipleTransactionItemsFailClosed() throws Exception {
 		var f=fixture();
 		try(var receipt=f.receipt()) {
 			f.bulk(bulk(ITEM,TX)); assertThrows(IOException.class,()->f.bulk(bulk(OTHER,TX)));
 			String failure=assertThrows(IOException.class,receipt::item).getMessage();
 			assertTrue(failure.contains("Ambiguous transaction items")); assertTrue(failure.contains(ITEM)); assertTrue(failure.contains(OTHER));
 		}
-		final Fixture rejected=fixture();
-		try(var receipt=rejected.receipt()) {
-			var packet=new UpdateCreateInventoryItem(); packet.bagentdata.vagentid=new LLUUID(OWNER); packet.bagentdata.vtransactionid=TX;
-			var item=new UpdateCreateInventoryItem_bInventoryData(); fields(item,ITEM); packet.binventorydata=List.of(item);
-			rejected.store.updateCreateInventoryItemUDPImmediate(new UDPEvent(rejected.bot,rejected.bot.region,packet,"UpdateCreateInventoryItem"));
-			assertThrows(IOException.class,receipt::item); assertTrue(rejected.store.inventoryDetailCommand(null,ITEM).startsWith("1 -"));
+	}
+	@Test void ambiguousApprovalIsReconciledOffTheReceiverAndOnlyServiceDataCanBind() throws Exception {
+		for (boolean xml:new boolean[]{false,true}) {
+			var f=fixture();
+			try (var receipt=f.receipt()) {
+				var packet=new UpdateCreateInventoryItem(f.bot); packet.bagentdata.vtransactionid=TX;
+				var block=new UpdateCreateInventoryItem_bInventoryData(); fields(block,ITEM); packet.binventorydata=List.of(block);
+				var udp=new UDPEvent(f.bot,f.bot.region,packet,packet.getName());
+				var body=new LLSDMap(); var agent=new LLSDMap(); var items=new LLSDArray();
+				agent.put("AgentID",new LLSDUUID(OWNER)); agent.put("TransactionID",new LLSDUUID(TX));
+				agent.put("SimApproved",new LLSDBoolean(false)); body.put("AgentData",agent);
+				items.add(xmlItem()); body.put("InventoryData",items);
+				var event=new XMLEvent(f.bot,f.bot.region,body,packet.getName());
+				if (xml) { f.store.updateCreateInventoryItemXMLImmediate(event); }
+				else { f.store.updateCreateInventoryItemUDPImmediate(udp); }
+				assertNull(receipt.item()); assertEquals(0,f.store.itemReads);
+				assertTrue(f.store.inventoryDetailCommand(null,ITEM).startsWith("1 -"));
+				f.store.itemReply=new LLSDMap(); var rows=new LLSDArray(); f.store.itemReply.put("items",rows);
+				if (xml) { f.store.updateCreateInventoryItemXMLDelayed(event); }
+				else { f.store.updateCreateInventoryItemUDPDelayed(udp); }
+				assertNull(receipt.item()); assertEquals(1,f.store.itemReads);
+				rows.add(item(ITEM));
+				if (xml) { f.store.updateCreateInventoryItemXMLDelayed(event); }
+				else { f.store.updateCreateInventoryItemUDPDelayed(udp); }
+				assertEquals(0xe000,receipt.item().nextOwnerMask()); assertEquals(2,f.store.itemReads);
+			}
 		}
+	}
+	@Test void bulkFoldersAreReflectedInTheCacheForUdpAndEventQueueEvenWithoutItems() throws Exception {
+		var f=fixture();
+		var packet=new BulkUpdateInventory(f.bot); var folder=new BulkUpdateInventory_bFolderData();
+		folder.vfolderid=new LLUUID(OTHER); folder.vparentid=new LLUUID(FOLDER); folder.vtype.value=-1;
+		folder.vname=new Variable1("New folder"); packet.bfolderdata=List.of(new BulkUpdateInventory_bFolderData(),folder);
+		f.bulk(packet); f.store.requireOwnedFolder(folder.vfolderid);
+		assertTrue(f.store.inventoryFoldersCommand(null).contains("New folder"));
+		var body=new LLSDMap(); var agent=new LLSDMap(); var folders=new LLSDArray(); var row=new LLSDMap();
+		agent.put("AgentID",new LLSDUUID(OWNER)); agent.put("TransactionID",new LLSDUUID(TX)); body.put("AgentData",agent);
+		row.put("FolderID",new LLSDUUID(OTHER)); row.put("ParentID",new LLSDUUID(OWNER));
+		row.put("Type",new LLSDInteger(-1)); row.put("Name",new LLSDString("Renamed")); folders.add(row); body.put("FolderData",folders);
+		f.store.bulkUpdateInventoryXMLImmediate(new XMLEvent(f.bot,f.bot.region,body,"BulkUpdateInventory"));
+		String cached=f.store.inventoryFoldersCommand(null);
+		assertTrue(cached.contains("Renamed")); assertFalse(cached.contains("New folder"));
+	}
+	private static UDPEvent wire(Fixture f,Message message) {
+		ByteBuffer data=ByteBuffer.allocate(10+message.size());
+		data.put((byte)0x40).putInt(1).put((byte)0).putInt(0xffff0000|message.getId());
+		message.writeBytes(data);
+		Packet decoded=Packet.decode(data.flip());
+		assertEquals(message.getClass(),decoded.message().getClass());
+		return new UDPEvent(f.bot,f.bot.region,decoded.message(),message.getName());
+	}
+	@Test void genericBulkUsesRealVariableWidthsNotationAndAgentBinding() throws Exception {
+		var f=fixture();
+		String folder="{'folder_data':[{'category_id':u"+OTHER+",'parent_id':u"+FOLDER+",'name':'L\\'ami \\xc3\\xa9','type_default':i-1}]}";
+		var small=new GenericMessage(f.bot); small.bmethoddata.vmethod=new Variable1("BulkUpdateInventory");
+		var part=new GenericMessage_bParamList(); part.vparameter=new Variable1(folder); small.bparamlist=List.of(part);
+		small.bagentdata.vagentid=new LLUUID(OTHER);
+		f.store.genericMessageUDPImmediate(wire(f,small));
+		assertFalse(f.store.inventoryFoldersCommand(null).contains("ami"));
+		small.bagentdata.vagentid=f.bot.getUUID(); f.store.genericMessageUDPImmediate(wire(f,small));
+		assertTrue(f.store.inventoryFoldersCommand(null).contains("ami \u00e9"));
+		var large=new LargeGenericMessage(); large.bagentdata=small.bagentdata; large.bagentdata.vtransactionid=TX;
+		large.bmethoddata=small.bmethoddata;
+		var parameter=new LargeGenericMessage_bParamList(); large.bparamlist=List.of(parameter);
+		String item="<? llsd/notation ?>\n{'item_data':[{'agent_id':u"+OWNER+",'item_id':u"+ITEM+",'parent_id':u"+FOLDER+",'asset_id':u"+OTHER+
+			",'type':'object','inv_type':'object','flags':b(4)\"\0\0\0\u0001\",'created_at':i123,'name':'HUD','desc':'synthetic',"+
+			"'permissions':{'creator_id':u"+OWNER+",'owner_id':u"+OWNER+",'group_id':u"+OWNER+",'is_owner_group':0,"+
+			"'base_mask':i57344,'owner_mask':i57344,'next_owner_mask':i8192,'group_mask':i0,'everyone_mask':i0},"+
+			"'sale_info':{'sale_type':'not','sale_price':i0}}]}\0";
+		try (var receipt=f.receipt()) {
+			parameter.vparameter=new Variable2(item.replace("'agent_id':u"+OWNER,"'agent_id':u"+OTHER).getBytes(StandardCharsets.UTF_8));
+			assertThrows(IOException.class,()->f.store.largeGenericMessageUDPImmediate(wire(f,large)));
+			assertNull(receipt.item());
+			parameter.vparameter=new Variable2(item.getBytes(StandardCharsets.UTF_8));
+			f.store.largeGenericMessageUDPImmediate(wire(f,large));
+			assertEquals(1,receipt.item().flags()); assertEquals(0x2000,receipt.item().nextOwnerMask());
+			assertEquals(0,f.store.itemReads);
+		}
+	}
+	@Test void genericEventQueueAcceptsBinaryNotationAndRejectsMalformedInputBeforePublishing() throws Exception {
+		var f=fixture(); var body=new LLSDMap(); var agent=new LLSDMap(); var method=new LLSDMap(); var param=new LLSDMap();
+		body.put("AgentData",agent); agent.put("AgentID",new LLSDUUID(OWNER)); body.put("MethodData",method);
+		method.put("Method",new LLSDString("BulkUpdateInventory")); body.put("ParamList",param);
+		var event=new XMLEvent(f.bot,f.bot.region,body,"LargeGenericMessage");
+		String data="{'folder_data':[{'category_id':u"+OTHER+",'parent_id':u"+FOLDER+",'name':'Inbox','type':i-1}]}";
+		for (String invalid:List.of(data+"junk",data.replace("'type':i-1","'type':i-1,'type':i6"),"{'folder_data':b(250)\"a\"}")) {
+			param.put("Parameter",new LLSDString(invalid));
+			assertThrows(IOException.class,()->f.store.largeGenericMessageXMLImmediate(event));
+			assertFalse(f.store.inventoryFoldersCommand(null).contains("Inbox"));
+		}
+		param.put("Parameter",new LLSDBinary(Base64.getEncoder().encodeToString(data.getBytes(StandardCharsets.UTF_8))));
+		f.store.largeGenericMessageXMLImmediate(event);
+		f.store.requireOwnedFolder(new LLUUID(OTHER));
 	}
 	@Test void folderFallbackRequiresOneNewMatchingItemAndPreservesExistingItemsWhileAllowingSubfolders() throws Exception {
 		for (int scenario=0;scenario<4;scenario++) {

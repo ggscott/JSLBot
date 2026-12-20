@@ -73,6 +73,42 @@ class CircuitChatTest {
 		DatagramPacket datagram=new DatagramPacket(new byte[4096],4096); receiver.receive(datagram);
 		return Arrays.copyOf(datagram.getData(),datagram.getLength());
 	}
+	@Test void unsignedAckTrailerIsExcludedFromZerocodingAndLimitedToTheDatagram() {
+		ByteBuffer data=ByteBuffer.allocate(2048).put((byte)0x90).putInt(7).put((byte)0);
+		data.putInt(0xfffffffb).put((byte)0).put((byte)1); // PacketAck, zero blocks
+		for (int i=0;i<255;i++) { data.putInt(0x12340000+i); }
+		Packet packet=Packet.decode(data.put((byte)255).flip());
+		assertTrue(((PacketAck)packet.message()).bpackets.isEmpty());
+		assertEquals(255,packet.appendedacks.size());
+		assertTrue(packet.appendedacks.contains(0x123400fe));
+	}
+	@Test void standaloneAckCountIsUnsignedAndMissingIdsAreNotSubstituted() {
+		ByteBuffer data=ByteBuffer.allocate(11+255*4).put((byte)0).putInt(7).put((byte)0);
+		data.putInt(0xfffffffb).put((byte)255).order(ByteOrder.LITTLE_ENDIAN);
+		for (int i=0;i<255;i++) { data.putInt(0x12340000+i); }
+		PacketAck ack=assertInstanceOf(PacketAck.class,Packet.decode(data.flip()).message());
+		assertEquals(255,ack.bpackets.size()); assertEquals(0x123400fe,ack.bpackets.get(254).vid.value);
+		data.rewind().limit(data.limit()-1);
+		assertThrows(BufferUnderflowException.class,()->Packet.decode(data));
+	}
+	@Test void unknownReliableMessagesAreAckedAndValidTrailersSurviveUndecodableBodies() throws Exception {
+		var f=InventoryHandoffTest.fixture();
+		Circuit circuit=new Circuit(f.bot(),"127.0.0.1",12345,1L,null);
+		var ackField=Circuit.class.getDeclaredField("ackqueue"); ackField.setAccessible(true);
+		for (int mode=0;mode<3;mode++) {
+			Packet sent=new Packet(new PacketAck()); sent.setReliable(true);
+			((PacketAck)sent.message()).bpackets=List.of();
+			var trace=sent.trackTransmission();
+			ByteBuffer bytes=ByteBuffer.allocate(sent.size()); sent.write(circuit,bytes);
+			trace.attempted(bytes.array(),bytes.position(),0,"loopback");
+			ByteBuffer data=ByteBuffer.allocate(32).put((byte)0x50).putInt(77+mode).put((byte)0);
+			if (mode==1) { data.put((byte)0xff); } // truncated message ID
+			else { data.putInt(0xffff7ffe); }
+			assertNull(circuit.receivePacket(data.putInt(sent.getSequence()).put((byte)(mode==2?2:1)).flip()));
+			assertTrue(trace.describe().contains("circuitAckObserved="+(mode!=2)));
+			assertEquals(List.of(77),ackField.get(circuit));
+		}
+	}
 	@Test void productionMessageSendObservesWireSocketAndOnlyTheMatchingAckWithoutPayloads() throws Exception {
 		var fixture=InventoryHandoffTest.fixture();
 		try (DatagramSocket receiver=new DatagramSocket(0,InetAddress.getLoopbackAddress());

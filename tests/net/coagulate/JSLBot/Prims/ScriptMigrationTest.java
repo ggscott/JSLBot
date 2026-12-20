@@ -1,5 +1,6 @@
 package net.coagulate.JSLBot.Prims;
 
+import net.coagulate.JSLBot.Packets.Packet;
 import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -139,6 +140,29 @@ class ScriptMigrationTest {
 		var plan=plan(); byte[] source="approved source".getBytes(StandardCharsets.UTF_8);
 		return ScriptMigration.run(plan,id(3),ScriptMigration.previewHash(plan,id(3)),
 			Map.of(id(1001),source,id(1002),source),sim,10);
+	}
+	@Test void circuitAckWithoutInventoryIsUnknownAndCannotAuthorizeASecondCopy() {
+		for (boolean socketSuccess:new boolean[]{true,false}) {
+			Sim sim=new Sim() {
+				final Packet.Transmission trace=new Packet.Transmission();
+				@Override public void copy(String original,String folder,java.util.function.Consumer<Packet.Transmission> observer) {
+					observer.accept(trace);
+					if (socketSuccess) { trace.succeeded(); } else { trace.failed(new IOException()); }
+					lostBackup=true; copy(original,folder);
+				}
+				@Override public List<TaskInventory.Item> folder(String folder) {
+					if (copies>0&&socketSuccess) { trace.acknowledged(); }
+					return super.folder(folder);
+				}
+			};
+			IOException failure=assertThrows(IOException.class,()->run(sim));
+			var result=sim.journal.get(sim.journal.size()-1).copyOutcomes();
+			assertEquals(List.of(new TaskCopy.Outcome(id(1001),socketSuccess,socketSuccess,false,null,true)),result);
+			var pending=sim.journal.get(sim.journal.size()-2).copyOutcomes().get(0);
+			assertFalse(pending.circuitAckObserved()); assertTrue(pending.outcomeUnknown());
+			assertTrue(failure.getMessage().contains("\"outcomeUnknown\": true"));
+			assertEquals(1,sim.copies); assertEquals(0,sim.stages); assertEquals(0,sim.removes);
+		}
 	}
 	@Test void copyProtectedOriginalsCompileAllStagesThenInstallStoppedAndPreserveEveryUnmentionedItem() throws Exception {
 		Sim sim=new Sim(); var result=run(sim);
