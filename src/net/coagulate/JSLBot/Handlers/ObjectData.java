@@ -37,6 +37,8 @@ public class ObjectData {
 	public volatile String attachmentItemId;
 	public volatile net.coagulate.JSLBot.Prims.PrimTracking.State primState;
 	public volatile net.coagulate.JSLBot.Prims.PrimTracking.ExtraParams extraParams;
+	/** Mesh/sculpt identity from the same extra parameters; null until a complete update has been decoded. */
+	public volatile net.coagulate.JSLBot.Prims.PrimTracking.Sculpt sculpt;
 	public volatile boolean noExtraParams;
 	public volatile long propertiesAt;
 	public volatile long completePrimAt;

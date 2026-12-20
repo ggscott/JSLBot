@@ -341,6 +341,51 @@ public final class CAPS extends Thread {
 		} finally { connection.disconnect(); }
 	}
 	
+	/** Result of {@link #fetchAsset}; {@code httpStatus} is 0 when no request could be made. Never contains a capability URL. */
+	public record AssetBytes(int httpStatus,byte[] data,long offset,String detail) {}
+	/**
+	 * Read-only ranged GET of a mesh or texture through this region's own capability, exactly as a viewer does.
+	 * No authentication is added or bypassed; any refusal is returned as an HTTP status for the caller to report.
+	 *
+	 * @param capname capability to use (GetMesh2, GetMesh, GetTexture or ViewerAsset)
+	 * @param query   asset selector appended to the capability, e.g. {@code mesh_id=...} or {@code texture_id=...}
+	 * @param length  bytes requested from {@code offset}; at most this many are read from a partial response and at most
+	 *                {@code offset+length} from a server that ignores ranges
+	 */
+	public AssetBytes fetchAsset(final String capname,final String query,final long offset,final int length) {
+		final Atomic rawcap=capabilities().get(capname);
+		if (rawcap==null) { return new AssetBytes(0,new byte[0],0,"Capability "+capname+" is not offered by this region"); }
+		return getAsset(rawcap.toString(),query,offset,length);
+	}
+	static AssetBytes getAsset(final String base,final String query,final long offset,final int length) {
+		if (offset<0||length<=0||length>64_000_000) { throw new IllegalArgumentException("Invalid asset range"); }
+		HttpURLConnection connection=null;
+		try {
+			connection=(HttpURLConnection)new URL(base+(base.contains("?")?"&":base.endsWith("/")?"?":"/?")+query).openConnection();
+			connection.setRequestMethod("GET"); connection.setUseCaches(false);
+			connection.setConnectTimeout(15000); connection.setReadTimeout(30000);
+			connection.setRequestProperty("Range","bytes="+offset+"-"+(offset+length-1));
+			connection.setRequestProperty("Accept",query.startsWith("mesh_id")?"application/vnd.ll.mesh":"image/x-j2c");
+			final int code=connection.getResponseCode();
+			if (code!=200&&code!=206) { return new AssetBytes(code,new byte[0],0,"HTTP "+code); }
+			long start=code==206?offset:0;
+			final String range=connection.getHeaderField("Content-Range");
+			if (code==206&&range!=null) {
+				final java.util.regex.Matcher m=java.util.regex.Pattern.compile("bytes\\s+(\\d+)-").matcher(range);
+				if (m.find()) { start=Long.parseLong(m.group(1)); }
+			}
+			final long limit=code==206?length:offset+length;
+			try (InputStream in=connection.getInputStream()) {
+				return new AssetBytes(code,in.readNBytes((int)Math.min(limit,Integer.MAX_VALUE-8)),start,"");
+			}
+		} catch (IOException|RuntimeException e) {
+			// Transport exceptions can embed the capability URL.
+			return new AssetBytes(0,new byte[0],0,scriptDetail(e.getClass().getSimpleName()+": "+e.getMessage()));
+		} finally { if (connection!=null) { connection.disconnect(); } }
+	}
+	/** True when this region's capability list includes {@code capname}. */
+	public boolean hasCapability(final String capname) { return capabilities().get(capname)!=null; }
+
 	@Nonnull
 	Circuit circuit() {
 		return circuit;

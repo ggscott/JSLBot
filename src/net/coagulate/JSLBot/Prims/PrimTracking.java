@@ -67,9 +67,33 @@ public final class PrimTracking {
 		for (int i=0;i<count;i++) { types.add(b.getShort()&65535); skip(b,b.getInt()); }
 		return new ExtraParams(ScriptMigration.hash(Arrays.copyOfRange(b.array(),start,b.position())),types);
 	}
-	public record Compressed(State state,String nameValues,boolean noExtraParams,ExtraParams extraParams) {
-		public Compressed(State state,String nameValues) { this(state,nameValues,false,null); }
-		public Compressed(State state,String nameValues,boolean noExtraParams) { this(state,nameValues,noExtraParams,null); }
+	public record Compressed(State state,String nameValues,boolean noExtraParams,ExtraParams extraParams,Sculpt sculpt) {
+		public Compressed(State state,String nameValues) { this(state,nameValues,false,null,null); }
+		public Compressed(State state,String nameValues,boolean noExtraParams) { this(state,nameValues,noExtraParams,null,null); }
+		public Compressed(State state,String nameValues,boolean noExtraParams,ExtraParams extraParams) { this(state,nameValues,noExtraParams,extraParams,null); }
+	}
+	/**
+	 * Mesh/sculpt identity from the sculpt (0x30), extended mesh (0x70) and flexible (0x10) extra parameters.
+	 * {@code asset} is null for an ordinary parametric prim.
+	 */
+	public record Sculpt(String asset,int type,boolean animatedMesh,boolean flexible) {
+		public boolean mesh() { return asset!=null&&(type&7)==5; }
+		public boolean sculpted() { return asset!=null&&(type&7)!=5&&(type&7)!=0; }
+	}
+	public static Sculpt sculpt(byte[] raw) {
+		ByteBuffer b=ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
+		if (!b.hasRemaining()) { return new Sculpt(null,0,false,false); }
+		int count=b.get()&255; String asset=null; int type=0; boolean animated=false,flexible=false;
+		for (int i=0;i<count;i++) {
+			int id=b.getShort()&65535,length=b.getInt();
+			if (length<0||length>b.remaining()) { throw new IllegalArgumentException("Invalid extra parameter length"); }
+			int end=b.position()+length;
+			if (id==0x10) { flexible=true; }
+			else if (id==0x30&&length>=17) { asset=new LLUUID(b).toUUIDString(); type=b.get()&255; }
+			else if (id==0x70&&length>=4) { animated=(b.getInt()&1)!=0; }
+			b.position(end);
+		}
+		return new Sculpt(asset,type,animated,flexible);
 	}
 	public static State compressed(ObjectUpdateCompressed_bObjectData data) { return decodeCompressed(data).state(); }
 	public static Compressed decodeCompressed(ObjectUpdateCompressed_bObjectData data) {
@@ -90,7 +114,9 @@ public final class PrimTracking {
 		}
 		String media=(flags&0x200)!=0?zero(b):"";
 		if ((flags&8)!=0) { skip(b,86); }
+		int extraStart=b.position();
 		ExtraParams extras=readExtraParams(b);
+		Sculpt sculpt=sculpt(Arrays.copyOfRange(b.array(),extraStart,b.position()));
 		if ((flags&0x10)!=0) { skip(b,25); }
 		String nameValues=(flags&0x100)!=0?zero(b):null;
 		Map<String,Integer> shape=new LinkedHashMap<>();
@@ -107,7 +133,7 @@ public final class PrimTracking {
 		byte[] texture=new byte[length]; b.get(texture);
 		return new Compressed(new State(uuid,id,parent,pcode,state,data.vupdateflags.value,position,rotation,scale,Map.copyOf(shape),
 		                 Base64.getEncoder().encodeToString(texture),text,media,System.currentTimeMillis(),RotationEncoding.COMPRESSED),nameValues,
-		                 extras.types().isEmpty(),extras);
+		                 extras.types().isEmpty(),extras,sculpt);
 	}
 	public static State terse(State old,byte[] raw,byte[] texture) {
 		if (old==null) { return null; }

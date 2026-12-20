@@ -45,6 +45,7 @@ public class Objects extends Handler {
 					net.coagulate.JSLBot.Prims.PrimTracking.string(obj.vnamevalue.value));
 				od.primState=net.coagulate.JSLBot.Prims.PrimTracking.full(obj);
 				od.extraParams=net.coagulate.JSLBot.Prims.PrimTracking.extraParams(obj.vextraparams.value);
+				od.sculpt=net.coagulate.JSLBot.Prims.PrimTracking.sculpt(obj.vextraparams.value);
 				od.noExtraParams=od.extraParams.types().isEmpty();
 				od.completePrimAt=od.primState.updatedAt();
 				od.primError=null;
@@ -54,6 +55,7 @@ public class Objects extends Handler {
 			} catch (IllegalArgumentException|java.nio.BufferUnderflowException e) {
 				od.primState=null;
 				od.extraParams=null;
+				od.sculpt=null;
 				od.noExtraParams=false;
 				od.completePrimAt=0;
 				od.primError=e.getMessage();
@@ -237,6 +239,7 @@ public class Objects extends Handler {
 				if (decoded.nameValues()!=null) { object.attachmentItemId=net.coagulate.JSLBot.Prims.InventoryHandoff.attachmentItem(decoded.nameValues()); }
 				object.primState=state;
 				object.extraParams=decoded.extraParams();
+				object.sculpt=decoded.sculpt();
 				object.noExtraParams=decoded.noExtraParams();
 				object.completePrimAt=state.updatedAt();
 				object.primError=null;
@@ -261,7 +264,7 @@ public class Objects extends Handler {
 					int id=header.getInt(16);
 					if (region.hasObject(id)) {
 						ObjectData object=region.getObject(id);
-						object.primState=null; object.extraParams=null; object.noExtraParams=false;
+						object.primState=null; object.extraParams=null; object.sculpt=null; object.noExtraParams=false;
 						object.completePrimAt=0; object.primError=e.getMessage();
 						if (object.fullid!=null&&object.parentid!=null) { region.animations().observeObject(object); }
 					}

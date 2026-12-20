@@ -4917,6 +4917,109 @@ public class Prims extends Handler {
 	public String primReadCommand(CommandEvent event,@Param(name="target",description="Prim selector") String target) {
 		refresh(event.region(),List.of(resolve(event.region(),target))); return primFindCommand(event,target);
 	}
+	/** Where the renderer gets viewer-permitted mesh/texture bytes; tests override this to mock the region. */
+	protected net.coagulate.JSLBot.Render.AssetSource assetSource(Regional region) {
+		return new net.coagulate.JSLBot.Render.CapsAssetSource(region.circuit().getCAPS());
+	}
+	/**
+	 * Renders one rezzed static linkset from fixed virtual cameras. Read-only: it refreshes the linkset like primRead
+	 * does, fetches only the mesh/texture bytes the region capabilities return, and writes nothing.
+	 */
+	public net.coagulate.JSLBot.Render.ObjectRenderer.Result renderObject(String selector,net.coagulate.JSLBot.Render.ObjectRenderer.Options options) {
+		Connection connection=connection();
+		Regional region=connection.region();
+		ObjectData root=resolve(region,selector);
+		refresh(region,List.of(root));
+		connected(connection);
+		PrimTracking.State rootState=root.primState;
+		if (rootState==null) { throw new IllegalStateException("Complete geometry unavailable for the target"+(root.primError==null?"":": "+root.primError)); }
+		if (rootState.parentId()!=0) {
+			throw new IllegalArgumentException("Target is a child prim or an attachment (parent local:"+Integer.toUnsignedString(rootState.parentId())+
+				"); choose the root prim of a rezzed object");
+		}
+		if (rootState.pcode()!=9) { throw new IllegalArgumentException("Target is not a prim (pcode "+rootState.pcode()+")"); }
+		List<ObjectData> children=new ArrayList<>();
+		for (int id: region.getObjects()) {
+			ObjectData child=region.getObject(id);
+			if (child==root||child.agent||child.fullid==null) { continue; }
+			boolean linked=child.parentid!=null&&child.parentid.value==root.id.value||
+				child.primState!=null&&child.primState.parentId()==root.id.value;
+			if (linked) { children.add(child); }
+		}
+		children.sort(Comparator.comparingInt(c->c.id.value));
+		Map<ObjectData,Long> before=new HashMap<>();
+		for (ObjectData child: children) { before.put(child,child.completePrimRevision); }
+		String refreshFailure=null;
+		if (!children.isEmpty()) {
+			try { refresh(region,children); }
+			catch (IllegalStateException e) { connected(connection); refreshFailure=e.getMessage(); }
+		}
+		String rootId=root.fullid.toUUIDString();
+		List<net.coagulate.JSLBot.Render.ObjectRenderer.PrimSpec> prims=new ArrayList<>();
+		List<net.coagulate.JSLBot.Render.ObjectRenderer.Gap> unresolved=new ArrayList<>();
+		prims.add(renderSpec(1,root,true));
+		int link=1;
+		for (ObjectData child: children) {
+			link++;
+			String scope="part "+link+" ("+child.fullid.toUUIDString()+")";
+			PrimTracking.State s=child.primState;
+			if (s==null||child.completePrimRevision<=before.get(child)) {
+				unresolved.add(new net.coagulate.JSLBot.Render.ObjectRenderer.Gap(scope,"prim-not-refreshed",
+					"Child update was not freshly received"+(refreshFailure==null?"":" ("+refreshFailure+")")+"; its geometry is not drawn"));
+			} else if (s.pcode()!=9) {
+				unresolved.add(new net.coagulate.JSLBot.Render.ObjectRenderer.Gap(scope,"not-prim","Child is not a prim (pcode "+s.pcode()+")"));
+			} else if (child.sculpt==null) {
+				unresolved.add(new net.coagulate.JSLBot.Render.ObjectRenderer.Gap(scope,"mesh-parameters-unknown","Mesh/sculpt parameters were not received"));
+			} else { prims.add(renderSpec(link,child,false)); }
+		}
+		connected(connection);
+		if (resolve(region,rootId)!=root) { throw new IllegalStateException("Connection/identity changed during render read"); }
+		String name=root.fullProperties!=null?root.fullProperties.name():root.name;
+		var scene=new net.coagulate.JSLBot.Render.ObjectRenderer.Scene(rootId,name==null?"":name,rootState.position(),rootState.rotation(),prims,unresolved);
+		return net.coagulate.JSLBot.Render.ObjectRenderer.render(scene,options,assetSource(region));
+	}
+	private net.coagulate.JSLBot.Render.ObjectRenderer.PrimSpec renderSpec(int link,ObjectData object,boolean root) {
+		PrimTracking.State s=object.primState; PrimTracking.Sculpt sculpt=object.sculpt;
+		String name=object.fullProperties!=null?object.fullProperties.name():object.name;
+		if (sculpt==null) { sculpt=new PrimTracking.Sculpt(null,0,false,false); }
+		return new net.coagulate.JSLBot.Render.ObjectRenderer.PrimSpec(link,object.fullid.toUUIDString(),name==null?"":name,
+			root?new Layout.Vec(0,0,0):s.position(),root?new Layout.Rotation(0,0,0,1):s.rotation(),s.scale(),
+			sculpt.mesh()?sculpt.asset():null,sculpt.sculpted()?sculpt.type()&7:0,sculpt.animatedMesh(),sculpt.flexible(),s.textureEntry());
+	}
+	@CmdHelp(description="Render labelled PNG views of one rezzed object (root + linked prims) from fixed cameras into a NEW local directory; read-only, offline decode")
+	public String primRenderCommand(CommandEvent event,
+	                                @Param(name="target",description="Root prim UUID, local:id or name:exact") String target,
+	                                @Param(name="dir",description="New local output directory (must not exist); receives view PNGs, sheet.png, report.json") String dir,
+	                                @Param(name="frame",description="world (default), root or both") String frame,
+	                                @Param(name="views",description="Comma list: north,south,east,west,top,bottom (world) or +x,-x,+y,-y,+z,-z,+x+y+z (root); default all six") String views,
+	                                @Param(name="size",description="Tile size 256..1024 pixels (default 512)") String size,
+	                                @Param(name="lod",description="high (default), medium, low or lowest mesh detail") String lod,
+	                                @Param(name="textures",description="true (default) decodes face textures; false uses base colour only") String textures,
+	                                @Param(name="backfaces",description="true (default) tints back-facing triangles magenta; false culls them") String backfaces) throws IOException {
+		localFile(event);
+		if (dir==null||dir.isBlank()) { throw new IllegalArgumentException("Supply dir, a new local output directory"); }
+		var defaults=net.coagulate.JSLBot.Render.ObjectRenderer.Options.defaults();
+		var options=new net.coagulate.JSLBot.Render.ObjectRenderer.Options(frame==null?defaults.frame():frame.toLowerCase(Locale.ROOT),
+			views==null||views.isBlank()?null:views,size==null?defaults.size():Integer.parseInt(size),
+			net.coagulate.JSLBot.Render.ObjectRenderer.Options.lod(lod),textures==null||flag(textures),backfaces==null||flag(backfaces),defaults.textureBytes());
+		Path output=Path.of(dir);
+		if (Files.exists(output)) { throw new IllegalArgumentException("Output directory already exists; choose a new one"); }
+		var result=renderObject(target,options);
+		if (result.views().isEmpty()) {
+			return "No image produced: "+result.report().status()+"; "+result.report().orientationEvidence()+"; gaps="+Layout.JSON.toJson(result.report().gaps());
+		}
+		Files.createDirectory(output);
+		var report=result.report();
+		for (var view: result.views()) { writePng(output.resolve(view.id()+".png"),view.image()); }
+		writePng(output.resolve("sheet.png"),result.sheet());
+		Files.writeString(output.resolve("report.json"),Layout.JSON.toJson(report),StandardOpenOption.CREATE_NEW);
+		return "Render "+report.status()+": "+report.orientationEvidence()+"; wrote "+result.views().size()+" views, sheet.png and report.json to "+output;
+	}
+	private static void writePng(Path file,java.awt.image.BufferedImage image) throws IOException {
+		try (var out=Files.newOutputStream(file,StandardOpenOption.CREATE_NEW)) {
+			if (!javax.imageio.ImageIO.write(image,"png",out)) { throw new IOException("No PNG writer available"); }
+		}
+	}
 	@CmdHelp(description="Preview a declarative layout against a measured snapshot; no grid connection needed")
 	public String hudDiffCommand(CommandEvent event,@Param(name="baseline",description="Measured snapshot file") String baseline,
 	                             @Param(name="layout",description="Layout patch file") String layout) throws IOException {
