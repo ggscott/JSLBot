@@ -982,7 +982,8 @@ Scripts copied from inventory start stopped. A no-copy item move additionally ne
 ### Stopped migration uploads and protected originals
 
 `primRuntimeScriptCreate` creates one new `LSHUD_EquipPanel` (default),
-`LSHUD_EquipPanelData`, or `LSHUD_Bestiary` (explicit `name`) item,
+`LSHUD_EquipPanelData`, `LSHUD_Bestiary`, `LSHUD_MainPanel`, or
+`LSHUD_MainPanelData` (explicit `name`) item,
 never replaces an existing item, and leaves every runtime script stopped:
 
 ```text

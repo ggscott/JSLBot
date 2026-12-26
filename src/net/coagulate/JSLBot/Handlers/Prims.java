@@ -2174,14 +2174,15 @@ public class Prims extends Handler {
 			});
 		} catch (java.io.UncheckedIOException failure) { throw failure.getCause(); }
 	}
+	private static final Set<String> RUNTIME_SCRIPT_NAMES=Set.of(
+		"LSHUD_EquipPanel","LSHUD_EquipPanelData","LSHUD_Bestiary","LSHUD_MainPanel","LSHUD_MainPanelData");
 	private String createExperienceTestInOperation(String root,String reference,String experience,String name,String source,
 	                                              boolean execute,boolean confirmCreate,boolean runtime) throws IOException {
 		String created=null,phase="preflight",compiledAsset=null;
 		try {
 			root=Reindex.id(root); reference=Reindex.id(reference); experience=Reindex.id(experience);
 			if (experience.equals(Experience.ZERO)||name==null||
-			    !(runtime?(name.equals("LSHUD_EquipPanel")||name.equals("LSHUD_EquipPanelData")||name.equals("LSHUD_Bestiary")):
-			      name.matches("JSLExpTest_[A-Za-z0-9_-]{1,80}"))) {
+			    !(runtime?RUNTIME_SCRIPT_NAMES.contains(name):name.matches("JSLExpTest_[A-Za-z0-9_-]{1,80}"))) {
 				throw new IllegalArgumentException("Explicit nonzero Experience and permitted unique name required");
 			}
 			if (execute) { require(confirmCreate,"confirmCreate"); source(source); }
@@ -5304,7 +5305,7 @@ public class Prims extends Handler {
 		@Param(name="file",description="Private local preprocessed LSL source") String file,
 		@Param(name="execute",description="Explicit true to create and compile; default preview") String execute,
 		@Param(name="confirmCreate",description="Explicit true creation confirmation") String confirm,
-		@Param(name="name",description="LSHUD_EquipPanel, LSHUD_EquipPanelData or LSHUD_Bestiary; omitted defaults to LSHUD_EquipPanel") String name) throws IOException {
+		@Param(name="name",description="LSHUD_EquipPanel, LSHUD_EquipPanelData, LSHUD_Bestiary, LSHUD_MainPanel or LSHUD_MainPanelData; omitted defaults to LSHUD_EquipPanel") String name) throws IOException {
 		try {
 			localFile(event); boolean run=flag(execute),confirmed=flag(confirm);
 			if (run) { require(confirmed,"confirmCreate"); }

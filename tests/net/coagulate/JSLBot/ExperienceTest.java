@@ -299,7 +299,7 @@ class ExperienceTest {
 		Service s=runtimeFixture();
 		var preview=Layout.JSON.fromJson(s.createRuntimeScript(ROOT,ORIGINAL,EXP,null,false,false),Prims.ExperienceTestResult.class);
 		assertEquals("LSHUD_EquipPanel",preview.name());
-		for (String name:new String[]{"LSHUD_EquipPanelData","LSHUD_Bestiary"}) {
+		for (String name:new String[]{"LSHUD_EquipPanelData","LSHUD_Bestiary","LSHUD_MainPanel","LSHUD_MainPanelData"}) {
 			Service selected=runtimeFixture(); selected.runtimeName=name;
 			var console=new CommandEvent(selected.client,selected.client.region,"primRuntimeScriptCreate",Map.of(),null);
 			console.localConsole(true);
@@ -316,7 +316,8 @@ class ExperienceTest {
 			assertThrows(IOException.class,()->selected.createRuntimeScript(ROOT,ORIGINAL,EXP,name,SOURCE,true,true));
 		}
 		Service invalid=runtimeFixture();
-		for (String name:new String[]{null,"","LSHUD_EquipPaneldata","LSHUD_bestiary","LSHUD_Bestiary ","LSHUD_Bestiary2","Other","JSLExpTest_data"}) {
+		for (String name:new String[]{null,"","LSHUD_EquipPaneldata","LSHUD_bestiary","LSHUD_Bestiary ","LSHUD_Bestiary2",
+		                              "LSHUD_Mainpanel","LSHUD_MainPanelData2","Other","JSLExpTest_data"}) {
 			assertThrows(IOException.class,()->invalid.createRuntimeScript(ROOT,ORIGINAL,EXP,name,SOURCE,true,true));
 		}
 		assertEquals(0,invalid.creates); assertEquals(0,invalid.uploads);
